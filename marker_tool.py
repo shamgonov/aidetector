@@ -1313,6 +1313,7 @@ class App:
         self._base_text_cache = {}
         self._clip_after = None
         self._counter_after = None
+        self._hint_after = None
         self.base_search_var = None
         self.base_reports_list = None
         self.base_report_view = None
@@ -3590,7 +3591,7 @@ class App:
             self._save_settings()
         except Exception:
             pass
-        for attr in ("_clip_after", "_counter_after"):
+        for attr in ("_clip_after", "_counter_after", "_hint_after"):
             aid = getattr(self, attr, None)
             if aid:
                 try:
@@ -3635,7 +3636,20 @@ class App:
     def _flash_status(self, msg):
         if hasattr(self, "hint_bar"):
             self.hint_bar.config(text=msg)
-        self.root.after(4000, self._restore_hints)
+
+        # Не накапливать отложенные callbacks подсказки.
+        old_after = getattr(self, "_hint_after", None)
+        if old_after is not None:
+            try:
+                self.root.after_cancel(old_after)
+            except Exception:
+                pass
+            self._hint_after = None
+
+        try:
+            self._hint_after = self.root.after(4000, self._restore_hints)
+        except Exception:
+            self._hint_after = None
 
     def _restore_hints(self):
         if not hasattr(self, "hint_bar"):
@@ -3644,6 +3658,7 @@ class App:
             "Ctrl+V вставить текст · 1–9 категория · клик — метка · Ctrl+клик — снять · правый клик — пара · "
             "Esc — снять пару · Ctrl+Z откат · Ctrl+S сохранить · Ctrl+1–4 — вердикт · Ctrl+Alt+1–4 — буфер в базу · "
             "2x клик по отчёту — удалить метку"))
+        self._hint_after = None
 
     # --- хоткеи ------------------------------------------------------------
 
