@@ -1,0 +1,12 @@
+﻿{
+  "version": 3,
+  "markers": [
+    {"id": "grid-no-rhyme", "name": "ровная сетка без рифмы", "type": "combo",
+     "all": [
+       {"feature": "std_line_chars", "op": "below", "threshold": 6.0},
+       {"feature": "rhyme_ratio", "op": "below", "threshold": 0.15}
+     ],
+     "min_lines": 6, "weight": 1.0,
+     "comment": "строки одной длины, но рифма не слышна"}
+  ]
+}

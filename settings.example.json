@@ -1,0 +1,50 @@
+﻿{
+    "categories":  [
+                       {
+                           "name":  "Клише",
+                           "color":  "#ffe066"
+                       },
+                       {
+                           "name":  "ИИ-маркер",
+                           "color":  "#ff6b6b"
+                       },
+                       {
+                           "name":  "Моветон",
+                           "color":  "#ffa94d"
+                       },
+                       {
+                           "name":  "Тупая рифма",
+                           "color":  "#74c0fc"
+                       },
+                       {
+                           "name":  "Сбой строки",
+                           "color":  "#a5d8ff"
+                       },
+                       {
+                           "name":  "Бред",
+                           "color":  "#fcc2d7"
+                       }
+                   ],
+    "click_word":  true,
+    "topmost":  false,
+    "hints":  false,
+    "clip":  true,
+    "alpha":  0.97,
+    "theme":  "light",
+    "font_family":  "Consolas",
+    "font_size":  12,
+    "warmth":  76,
+    "tray":  false,
+    "custom_verdicts":  [
+
+                        ],
+    "last_title":  "неизвестный",
+    "last_author":  "неизвестный",
+    "last_comment":  "",
+    "reviewer_comments":  [
+                              "Нейротекст...Оценка ниже",
+                              "тупое гавно"
+                          ],
+    "brand_line":  "Рецензия создана в \"SLOPOBLUD\"",
+    "crafted_by":  "ПараТел"
+}

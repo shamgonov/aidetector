@@ -1,0 +1,3698 @@
+# -*- coding: utf-8 -*-
+"""Станок разметки — детектор ИИ-песен.
+
+Полная сборка: категории, метки, пары, строка/строфа, undo, отчёт,
+библиотека фраз, окно «База» с вердиктами и импортом папки, слежение
+за буфером обмена с окном быстрой сортировки, глобальные хоткеи.
+"""
+import ast
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import traceback
+import datetime
+from bisect import bisect_right
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import font as tkfont
+
+try:
+    import keyboard as _kb  # noqa: N811
+except Exception:
+    _kb = None
+
+try:  # трей: необязательная зависимость, при отсутствии тихо деградируем
+    import pystray as _pystray  # noqa: N811
+    from PIL import Image as _PILImage  # noqa: N811
+    _TRAY_OK = True
+except Exception:
+    _pystray = None
+    _PILImage = None
+    _TRAY_OK = False
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+QUEUE_DIR = DATA_DIR / "texts"
+LABELED_DIR = DATA_DIR / "labeled"
+MARKERS_DIR = DATA_DIR / "markers"
+MARKS_DIR = MARKERS_DIR / "marks"
+SETTINGS_FILE = MARKERS_DIR / "settings.json"
+LIBRARY_FILE = MARKERS_DIR / "library.json"
+LABELS_CSV = DATA_DIR / "labels.csv"
+REPORTS_DIR = DATA_DIR / "reports"
+CUSTOM_VERDICTS_FILE = MARKERS_DIR / "custom_verdicts.json"
+
+DEFAULT_DATASET_DIR = r"C:\dev\datasets"
+
+# Темы: имя -> (background, foreground, field, active_bg, select_bg, select_fg, trough)
+THEMES = {
+    "light": {
+        "name": "светлая", "bg": "#F2F2F2", "fg": "#111111", "field": "#FFFFFF",
+        "active": "#DDE6F0", "sel_bg": "#4FC3F7", "sel_fg": "#000000", "trough": "#D9D9D9",
+    },
+    "dark": {
+        "name": "тёмная", "bg": "#1E1E1E", "fg": "#E6E6E6", "field": "#2A2A2A",
+        "active": "#3A3A3A", "sel_bg": "#4FC3F7", "sel_fg": "#000000", "trough": "#303030",
+    },
+    "sepia": {
+        "name": "сепия", "bg": "#F5EBD8", "fg": "#3B2F2F", "field": "#FBF4E4",
+        "active": "#E8D9BC", "sel_bg": "#D9A441", "sel_fg": "#3B2F2F", "trough": "#E0D0B0",
+    },
+}
+THEME_ORDER = ["light", "dark", "sepia"]
+ACCENT_COLD = (79, 195, 247)   # голубой
+ACCENT_WARM = (255, 183, 77)   # оранжевый
+
+VERDICTS = ["ИИ", "человек", "на разбор", "пропуск"]
+VERDICT_DIRS = {
+    "ИИ": LABELED_DIR / "ИИ",
+    "человек": LABELED_DIR / "человек",
+    "на разбор": LABELED_DIR / "на разбор",
+    "пропуск": LABELED_DIR / "пропуск",
+}
+VERDICT_COLORS = {
+    "ИИ": "#EF5350",
+    "человек": "#66BB6A",
+    "на разбор": "#FFB74D",
+    "пропуск": "#B0BEC5",
+}
+VERDICT_SLUGS = {
+    "ИИ": "ai",
+    "человек": "human",
+    "на разбор": "review",
+    "пропуск": "skip",
+}
+# Обратная совместимость чтения: labels.csv мог быть записан скриптами
+# (send_to_base.py и др.) с английскими слагами — приводим к русским вердиктам.
+VERDICT_ALIASES = {
+    "ai": "ИИ",
+    "human": "человек",
+    "review": "на разбор",
+    "skip": "пропуск",
+    "skipped": "пропуск",
+    "на_разбор": "на разбор",
+}
+LEGACY_DIRS = {
+    "карантин": "на разбор",
+    "спорно": "на разбор",
+    "na_razbor": "на разбор",
+    "review": "на разбор",
+    "BaseAI": "ИИ",
+    "BaseHuman": "человек",
+    "BaseReview": "на разбор",
+}
+EXT_FILTERS = re.compile(
+    r"\.(txt|pdf|docx?|xlsx?|py|pyc|ps1|bat|exe|zip|rar|7z|json|csv|md|png|jpe?g|mp3|mp4|wav)$",
+    re.IGNORECASE,
+)
+
+DEFAULT_CATEGORIES = [
+    {"name": "Клише", "color": "#FFD54F"},
+    {"name": "ИИ-маркер", "color": "#EF5350"},
+    {"name": "Моветон", "color": "#FFB74D"},
+    {"name": "Тупая рифма", "color": "#4FC3F7"},
+    {"name": "Сбой строк", "color": "#81D4FA"},
+    {"name": "Квадрат", "color": "#B39DDB"},
+    {"name": "Бред", "color": "#F48FB1"},
+]
+
+PALETTE = [
+    "#FFD54F", "#EF5350", "#FFB74D", "#4FC3F7", "#81D4FA", "#B39DDB",
+    "#F48FB1", "#A5D6A7", "#FFF176", "#FF8A65", "#90CAF9", "#CE93D8",
+]
+
+PATH_HINT = re.compile(
+    r"^(?:[a-zA-Z]:[\\/]|\\\\|/|\.{1,2}/|\~)"
+)
+
+
+# ---------------------------------------------------------------- утилиты
+
+def is_path_like(text):
+    """True, если в буфере оказался путь/ссылка/мелочь, а не текст песни."""
+    if not text:
+        return True
+    t = text.strip()
+    if len(t) < 4:
+        return True
+    if t.startswith(("http://", "https://", "www.", "file://")):
+        return True
+    lines = [ln for ln in t.splitlines() if ln.strip()]
+    if len(lines) == 1:
+        one = lines[0]
+        if PATH_HINT.match(one) and ("/" in one or "\\" in one):
+            return True
+        if EXT_FILTERS.search(one):
+            return True
+    return False
+
+
+def normalize_categories(raw):
+    """Приводит категории из settings.json к единому формату списка словарей."""
+    if raw is None:
+        return [dict(c) for c in DEFAULT_CATEGORIES]
+    if isinstance(raw, dict):
+        raw = raw.get("categories")
+    if not isinstance(raw, (list, tuple)):
+        return [dict(c) for c in DEFAULT_CATEGORIES]
+    out = []
+    for item in raw:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip() or "Без имени"
+            color = item.get("color") or PALETTE[len(out) % len(PALETTE)]
+            out.append({"name": name, "color": color})
+        elif isinstance(item, (list, tuple)) and item:
+            name = str(item[0])
+            color = str(item[1]) if len(item) > 1 else PALETTE[len(out) % len(PALETTE)]
+            out.append({"name": name, "color": color})
+        elif isinstance(item, str) and item.strip():
+            out.append({"name": item.strip(),
+                        "color": PALETTE[len(out) % len(PALETTE)]})
+    return out if out else [dict(c) for c in DEFAULT_CATEGORIES]
+
+
+def ensure_dirs():
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    for d in VERDICT_DIRS.values():
+        d.mkdir(parents=True, exist_ok=True)
+    MARKS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def migrate_legacy_folders():
+    """Переносит старые папки вердиктов в актуальные имена."""
+    moved = []
+    if not LABELED_DIR.exists():
+        return moved
+    for old_name, new_verdict in LEGACY_DIRS.items():
+        old = LABELED_DIR / old_name
+        new = VERDICT_DIRS[new_verdict]
+        if old.exists() and old.is_dir():
+            new.mkdir(parents=True, exist_ok=True)
+            for f in old.iterdir():
+                if f.is_file():
+                    target = new / f.name
+                    if target.exists():
+                        stem, suffix = f.stem, f.suffix
+                        target = new / ("%s_%s%s" % (stem, datetime.datetime.now().strftime("%Y%m%d_%H%M%S"), suffix))
+                    shutil.move(str(f), str(target))
+                    moved.append((old_name, new_verdict, f.name))
+            try:
+                old.rmdir()
+            except OSError:
+                pass
+    return moved
+
+
+def load_labels():
+    """Читает data/labels.csv -> {имя_файла: вердикт}."""
+    reg = {}
+    if LABELS_CSV.exists():
+        try:
+            with open(LABELS_CSV, "r", encoding="utf-8-sig", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    name = (row.get("filename") or row.get("file") or "").strip()
+                    verdict = (row.get("verdict") or "").strip()
+                    if name:
+                        if verdict not in VERDICTS:
+                            verdict = VERDICT_ALIASES.get(verdict, "на разбор")
+                        reg[name] = verdict
+        except Exception:
+            reg = {}
+    return reg
+
+
+def save_labels(reg):
+    rows = sorted(reg.items())
+    with open(LABELS_CSV, "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["filename", "verdict", "ts"])
+        for name, verdict in rows:
+            w.writerow([name, verdict, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
+
+
+def upsert_label(name, verdict):
+    reg = load_labels()
+    reg[name] = verdict
+    save_labels(reg)
+
+
+def drop_label(name):
+    reg = load_labels()
+    if name in reg:
+        del reg[name]
+        save_labels(reg)
+
+
+def read_text_file(path):
+    """Читает файл с перебором кодировок utf-8 -> cp1251 -> latin-1."""
+    data = Path(path).read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("не удалось определить кодировку файла: %s" % path)
+
+
+def load_library():
+    if LIBRARY_FILE.exists():
+        try:
+            data = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x) for x in data if str(x).strip()]
+        except Exception:
+            pass
+    return []
+
+
+def save_library(items):
+    MARKERS_DIR.mkdir(parents=True, exist_ok=True)
+    LIBRARY_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def marks_path(name):
+    return MARKS_DIR / (Path(name).stem + ".json")
+
+
+def load_marks(name):
+    p = marks_path(name)
+    if p.exists():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            marks = {int(k): int(v) for k, v in (d.get("marks") or {}).items()}
+            pairs = [tuple(map(int, pr)) for pr in (d.get("pairs") or [])]
+            return marks, pairs
+        except Exception:
+            pass
+    return {}, []
+
+
+def save_marks(name, marks, pairs):
+    MARKS_DIR.mkdir(parents=True, exist_ok=True)
+    d = {"marks": {str(k): v for k, v in marks.items()},
+         "pairs": [list(pr) for pr in pairs]}
+    marks_path(name).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def drop_marks(name):
+    p = marks_path(name)
+    if p.exists():
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def unique_name(folder, name):
+    target = folder / name
+    if not target.exists():
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    return "%s_%s%s" % (stem, datetime.datetime.now().strftime("%Y%m%d_%H%M%S"), suffix)
+
+
+# ---------------------------------------------------------------- дедупликация
+
+def normalize_for_dedup(text):
+    """Нормализация текста для дедупликации: lower, без пунктуации, схлопнутые
+    пробелы. Та же схема, что в dedup_lyrics.py."""
+    t = (text or "").lower()
+    t = re.sub(r"[^\w\s]+", " ", t, flags=re.UNICODE)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def text_hash(text):
+    """SHA-256 по нормализованному тексту."""
+    norm = normalize_for_dedup(text)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def build_dedup_index():
+    """Хэши всех .txt, уже лежащих в базе: очередь data\\texts + все вердикты."""
+    idx = set()
+    dirs = [QUEUE_DIR] + list(VERDICT_DIRS.values())
+    for d in dirs:
+        if not d.exists():
+            continue
+        for f in d.glob("*.txt"):
+            try:
+                h = text_hash(read_text_file(f))
+            except Exception:
+                continue
+            idx.add(h)
+    return idx
+
+
+def import_dataset_files(src, verdict, to_queue, index=None):
+    """Копирует .txt из папки src в data\\texts (очередь) или в
+    data\\labeled\\<verdict>, пропуская дубли по SHA-256 нормализованного
+    текста. Возвращает (скопировано, пропущено_дублей, всего_найдено)."""
+    src = Path(src)
+    files = sorted(src.rglob("*.txt")) if src.exists() else []
+    idx = build_dedup_index() if index is None else index
+    if to_queue:
+        target_dir = QUEUE_DIR
+    else:
+        target_dir = VERDICT_DIRS[verdict]
+    target_dir.mkdir(parents=True, exist_ok=True)
+    copied = skipped = 0
+    for f in files:
+        try:
+            text = read_text_file(f)
+        except Exception:
+            skipped += 1
+            continue
+        if not text.strip():
+            skipped += 1
+            continue
+        h = text_hash(text)
+        if h in idx:
+            skipped += 1
+            continue
+        idx.add(h)
+        name = unique_name(target_dir, f.name)
+        (target_dir / name).write_text(text, encoding="utf-8")
+        if not to_queue:
+            upsert_label(name, verdict)
+        copied += 1
+    return copied, skipped, len(files)
+
+
+# ---------------------------------------------------------------- отчёты-рецензии
+
+def report_slug(title, fallback="report"):
+    s = re.sub(r"[^\w]+", "_", (title or fallback or "report").strip().lower(),
+               flags=re.UNICODE).strip("_")
+    return (s or "report")[:80]
+
+
+def report_path(slug):
+    return REPORTS_DIR / (slug + ".json")
+
+
+def report_html_path(slug):
+    return REPORTS_DIR / (slug + ".html")
+
+
+def save_report_record(rec):
+    """Сохраняет запись отчёта в data\\reports\\<slug>.json."""
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    p = report_path(rec["slug"])
+    p.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+    return p
+
+
+def save_report_html(slug, html_text):
+    """Сохраняет HTML-версию рецензии в data\\reports\\<slug>.html (utf-8)."""
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    p = report_html_path(slug)
+    p.write_text(html_text or "", encoding="utf-8")
+    return p
+
+
+def load_reports():
+    """Список сохранённых отчётов (новые сверху)."""
+    out = []
+    if not REPORTS_DIR.exists():
+        return out
+    for p in sorted(REPORTS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and "slug" in d:
+                out.append(d)
+        except Exception:
+            continue
+    return out
+
+
+def drop_report(slug):
+    p = report_path(slug)
+    if p.exists():
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    hp = report_html_path(slug)
+    if hp.exists():
+        try:
+            hp.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- свои вердикты
+
+def load_custom_verdicts():
+    """{имя_файла: пользовательский вердикт} из data\\markers\\custom_verdicts.json."""
+    if CUSTOM_VERDICTS_FILE.exists():
+        try:
+            d = json.loads(CUSTOM_VERDICTS_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return {str(k): str(v) for k, v in d.items() if str(v).strip()}
+        except Exception:
+            pass
+    return {}
+
+
+def save_custom_verdicts(d):
+    MARKERS_DIR.mkdir(parents=True, exist_ok=True)
+    CUSTOM_VERDICTS_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def set_custom_verdict(name, verdict):
+    d = load_custom_verdicts()
+    if verdict:
+        d[name] = verdict
+    else:
+        d.pop(name, None)
+    save_custom_verdicts(d)
+    return d
+
+
+# ---------------------------------------------------------------- темы и акцент
+
+def accent_color(warmth):
+    """Ползунок «теплота» 0..100: интерполяция холодный -> тёплый акцент."""
+    try:
+        w = max(0.0, min(100.0, float(warmth))) / 100.0
+    except Exception:
+        w = 0.5
+    r = int(round(ACCENT_COLD[0] + (ACCENT_WARM[0] - ACCENT_COLD[0]) * w))
+    g = int(round(ACCENT_COLD[1] + (ACCENT_WARM[1] - ACCENT_COLD[1]) * w))
+    b = int(round(ACCENT_COLD[2] + (ACCENT_WARM[2] - ACCENT_COLD[2]) * w))
+    return "#%02X%02X%02X" % (r, g, b)
+
+
+def theme_palette(name):
+    return THEMES.get(name if name in THEMES else "light")
+
+
+def apply_theme(root, theme_name, warmth=50):
+    """Применяет тему к tkinter через tk_setPalette (влияет на существующие и
+    будущие виджеты) и стили ttk. Возвращает палитру."""
+    pal = theme_palette(theme_name)
+    accent = accent_color(warmth)
+    try:
+        root.configure(bg=pal["bg"])
+    except Exception:
+        pass
+    try:
+        root.tk.call(
+            "tk_setPalette",
+            "background", pal["bg"], "foreground", pal["fg"],
+            "activeBackground", pal["active"], "activeForeground", pal["fg"],
+            "highlightBackground", pal["bg"], "highlightColor", accent,
+            "selectBackground", pal["sel_bg"], "selectForeground", pal["sel_fg"],
+            "troughColor", pal["trough"], "fieldBackground", pal["field"],
+            "selectColor", pal["field"],
+        )
+    except Exception:
+        pass
+    try:
+        style = ttk.Style(root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("TNotebook", background=pal["bg"], borderwidth=0)
+        style.configure("TNotebook.Tab", background=pal["active"],
+                        foreground=pal["fg"], padding=(10, 4))
+        style.map("TNotebook.Tab",
+                  background=[("selected", pal["field"])],
+                  foreground=[("selected", pal["fg"])])
+        style.configure("TCombobox", fieldbackground=pal["field"],
+                        background=pal["active"], foreground=pal["fg"])
+    except Exception:
+        pass
+    return pal
+
+
+# ---------------------------------------------------------------- рецензия
+#
+# ГЕНЕРАТОР РЕЦЕНЗИЙ: ТОЛЬКО ФАКТОЛОГИЧНЫЕ УТВЕРЖДЕНИЯ.
+# Каждое утверждение выводится из данных: разметки (marks: слово→категория,
+# pairs), категорий (имя/цвет/описание из settings), счётчиков текста (слова,
+# строки, символы, уникальные словоформы, повторы строк), вердикта и ручного
+# вердикта. ЗАПРЕЩЕНЫ общие оценки не из данных («ровный ритм», «читается
+# гладко», «образы не шаблонные», «переписать сценарий» и т.п.) и любые
+# противоречия (нельзя утверждать отсутствие отмеченного признака).
+
+TEXT_VERDICT_COLORS = {
+    "ИИ": "#E53935",
+    "человек": "#2E7D32",
+    "на разбор": "#EF6C00",
+    "пропуск": "#757575",
+}
+SCORE_MIN_WORDS = 20  # меньше — формула оценки не осмысленна, оценку не выводим
+
+# Бренд-подпись: самая последняя строка всех выгрузок и панели.
+# brand_line — основная часть (пусто → подписи нет), crafted_by — вторая часть.
+DEFAULT_BRAND_LINE = 'Рецензия создана в "SLOPOBLUD"'
+DEFAULT_CRAFTED_BY = "ПараТел"
+
+
+def brand_signature(brand_line, crafted_by=""):
+    """Итоговая строка бренд-подписи. Пустой brand_line → пустая строка
+    (подпись не выводится нигде)."""
+    bl = (brand_line or "").strip()
+    if not bl:
+        return ""
+    cb = (crafted_by or "").strip()
+    return ("%s · crafted by %s" % (bl, cb)) if cb else bl
+
+
+def mix_hex(color_a, color_b, t):
+    """Смешивает два HEX-цвета: t=0 → a, t=1 → b (приглушённые тона для тегов)."""
+    try:
+        a = str(color_a).lstrip("#")
+        b = str(color_b).lstrip("#")
+        ra, ga, ba = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
+        rb, gb, bb = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+        r = int(round(ra + (rb - ra) * t))
+        g = int(round(ga + (gb - ga) * t))
+        bl = int(round(ba + (bb - ba) * t))
+        return "#%02X%02X%02X" % (r, g, bl)
+    except Exception:
+        return "#888888"
+
+
+def _norm_ws(s):
+    """Схлопывает пробелы/переносы в один пробел — для проверки цитат в тексте."""
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def _context_quote(words, idx, radius=2):
+    """Цитата вокруг слова: до radius слов слева + слово + до radius справа.
+    Слова токенизированы по \\S+, поэтому склейка через пробел совпадает с
+    текстом, в котором схлопнуты пробелы (проверяется в review_facts)."""
+    if not words or idx < 0 or idx >= len(words):
+        return ""
+    a = max(0, idx - radius)
+    b = min(len(words), idx + radius + 1)
+    return " ".join(words[a:b])
+
+
+def _quote_for_word(idx, words, line_ranges):
+    """Цитата размеченного слова: строка целиком (если в ней <= 10 слов),
+    иначе окно ±2 слова в пределах строки. Всегда подстрока текста."""
+    if not words or idx < 0 or idx >= len(words):
+        return ""
+    for a, b, ltext in line_ranges:
+        if a <= idx < b:
+            if b - a <= 10:
+                return _norm_ws(ltext)
+            lo = max(a, idx - 2)
+            hi = min(b, idx + 3)
+            return " ".join(words[lo:hi])
+    return _context_quote(words, idx)
+
+
+def _quote_item(i, words, wspans, line_ranges, text):
+    """Цитата размеченного слова + офсеты слова внутри цитаты.
+    Возвращает {"text", "start", "end", "word"}: text — подстрока текста
+    (строка целиком, если в ней <= 10 слов, иначе окно ±2 слова в пределах
+    строки); start/end — позиция размеченного слова внутри text (для
+    подсветки фрагмента)."""
+    word = words[i] if 0 <= i < len(words) else ""
+    if wspans and 0 <= i < len(wspans) and line_ranges:
+        for a, b, ca, cb in line_ranges:
+            if a <= i < b and ca >= 0 and cb >= 0:
+                if b - a <= 10:
+                    qa, qb = ca, cb
+                else:
+                    lo, hi = max(a, i - 2), min(b, i + 3)
+                    qa, qb = wspans[lo][0], wspans[hi - 1][1]
+                q = _norm_ws(text[qa:qb])
+                ws = wspans[i][0]
+                prefix = _norm_ws(text[qa:ws])
+                rel = len(prefix) + (1 if prefix else 0)
+                return {"text": q, "start": rel, "end": rel + len(word), "word": word}
+    q = _norm_ws(_quote_for_word(i, words, line_ranges))
+    pos = q.find(word) if word else -1
+    return {"text": q, "start": pos, "end": pos + len(word) if pos >= 0 else -1,
+            "word": word}
+
+
+def text_with_marks(text, words, spans, marks, cats):
+    """Полный текст с пометками: размеченные фрагменты обрамляются
+    >>фрагмент<< и сразу в скобках имя категории — >>рамки<< (Тупая рифма).
+    Подряд идущие слова одной категории склеиваются в один фрагмент.
+    Текст без меток возвращается как есть."""
+    text = text or ""
+    if not text or not marks or not spans or len(spans) != len(words):
+        return text
+    groups = []  # (i0, i1, ci) — подряд идущие слова одной категории
+    for i in sorted(marks):
+        ci = marks[i]
+        if not (0 <= i < len(words) and 0 <= ci < len(cats)):
+            continue
+        if groups and groups[-1][1] == i - 1 and groups[-1][2] == ci:
+            groups[-1] = (groups[-1][0], i, ci)
+        else:
+            groups.append((i, i, ci))
+    out, pos = [], 0
+    for i0, i1, ci in groups:
+        s, e = spans[i0][0], spans[i1][1]
+        if s < pos or e > len(text) or s >= e:
+            continue
+        name = cats[ci].get("name", "?")
+        out.append(text[pos:s])
+        out.append(">>%s<< (%s)" % (text[s:e], name))
+        pos = e
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def review_facts(text, words, marks, pairs, cats):
+    """Факты для рецензии — только вычислимые из данных величины.
+
+    chars, lines, words — объём; uniq, lex_ratio — уникальные словоформы;
+    repeats — [(строка, сколько раз)] для строк, встречающихся > 1 раза;
+    repeat_lines / repeat_max — сколько строк повторяются и максимум повторов;
+    cats — отмеченные категории: [{name, count, color, desc, quotes,
+    quote_items, idxs}]; quote_items — [{"text", "start", "end", "word"}]:
+    цитата и офсеты размеченного слова внутри неё (для подсветки фрагмента);
+    unmarked — имена категорий без меток;
+    marks_total, pairs_total — всего меток и пар;
+    text_norm — текст со схлопнутыми пробелами (все цитаты проверены на вхождение).
+    """
+    text = text or ""
+    text_norm = _norm_ws(text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    # офсеты слов в тексте (слова = \S+, как в App.words/spans)
+    wspans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    if len(wspans) != len(words):
+        wspans = []
+    # границы строк: (слово_с, слово_по, символ_с, символ_по)
+    line_ranges = []
+    pos = 0
+    for ln in text.splitlines():
+        n = len(ln.split())
+        if n:
+            ca = wspans[pos][0] if wspans and pos < len(wspans) else -1
+            cb = wspans[pos + n - 1][1] if wspans and pos + n - 1 < len(wspans) else -1
+            line_ranges.append((pos, pos + n, ca, cb))
+        pos += n
+    clean = []
+    for w in words:
+        cw = w.lower().strip(".,!?;:—–-\"'«»()[]…")
+        if cw:
+            clean.append(cw)
+    uniq = len(set(clean))
+    line_counts = {}
+    for ln in lines:
+        key = ln.lower().strip()
+        line_counts[key] = line_counts.get(key, 0) + 1
+    repeats = sorted(((k, v) for k, v in line_counts.items() if v > 1),
+                     key=lambda kv: (-kv[1], kv[0]))
+    by_cat = {}
+    for i, ci in marks.items():
+        if 0 <= i < len(words) and 0 <= ci < len(cats):
+            by_cat.setdefault(ci, []).append(i)
+    cat_items = []
+    for ci, idxs in sorted(by_cat.items(),
+                           key=lambda kv: (-len(kv[1]), cats[kv[0]].get("name", ""))):
+        idxs = sorted(idxs)
+        cat = cats[ci]
+        quotes = []
+        quote_items = []
+        for i in idxs:
+            item = _quote_item(i, words, wspans, line_ranges, text)
+            q = item["text"]
+            if q and q not in text_norm:
+                # страховка: цитата обязана существовать в тексте
+                w = _norm_ws(words[i]) if i < len(words) else ""
+                if w and w in text_norm:
+                    q = w
+                    item = {"text": w, "start": 0, "end": len(w), "word": w}
+                else:
+                    q = ""
+            if q and q not in quotes:
+                quotes.append(q)
+                quote_items.append(item)
+            if len(quotes) >= 6:
+                break
+        desc = ""
+        for key in ("desc", "description", "note", "meaning"):
+            if isinstance(cat.get(key), str) and cat.get(key).strip():
+                desc = cat[key].strip()
+                break
+        cat_items.append({
+            "name": cat.get("name", "?"),
+            "count": len(idxs),
+            "color": cat.get("color") or "#888888",
+            "desc": desc,
+            "quotes": quotes,
+            "quote_items": quote_items,
+            "idxs": idxs,
+        })
+    marked_names = {c["name"] for c in cat_items}
+    unmarked = [c.get("name", "?") for c in cats if c.get("name") not in marked_names]
+    text_marks = text_with_marks(text, words, wspans, marks, cats)
+    return {
+        "lines": len(lines),
+        "words": len(words),
+        "uniq": uniq,
+        "lex_ratio": (uniq / float(len(words))) if words else 0.0,
+        "repeats": repeats[:3],
+        "repeat_lines": len(repeats),
+        "repeat_max": repeats[0][1] if repeats else 0,
+        "cats": cat_items,
+        "unmarked": unmarked,
+        "marks_total": len(marks),
+        "pairs_total": len(pairs),
+        "chars": len(text),
+        "text_norm": text_norm,
+        "text_marks": text_marks,
+    }
+
+
+def _review_score(facts, verdict=None):
+    """Оценка 1..10 строго по формуле из данных (вердикт НЕ участвует).
+
+    формула:  оценка = 10
+                       − min(5, 0.5 × плотность_меток)
+                       − min(3, 10 × доля_повторов)
+      плотность_меток = marks_total / words × 100  (меток на 100 слов);
+      доля_повторов   = (words − uniq) / words     (доля повторных словоформ).
+    Малый объём (< SCORE_MIN_WORDS слов) — формула не осмысленна → None
+    (оценка в рецензию не выводится). Аргумент verdict оставлен для
+    совместимости вызовов и на оценку не влияет.
+    """
+    if not facts or facts.get("words", 0) < SCORE_MIN_WORDS:
+        return None
+    words = float(facts["words"])
+    density = facts.get("marks_total", 0) / words * 100.0
+    repeat_share = (words - facts.get("uniq", 0)) / words
+    score = 10.0 - min(5.0, 0.5 * density) - min(3.0, 10.0 * repeat_share)
+    return max(1, min(10, int(round(score))))
+
+
+def _verdict_tone(verdict):
+    """Тон заголовка: генерация / человек / нейтральный (на факты не влияет)."""
+    v = (verdict or "").lower()
+    if v == "ии" or "ии" in v or "ai" in v:
+        return "ai"
+    if v == "человек" or "человек" in v:
+        return "human"
+    return "neutral"
+
+
+def build_review_sections(facts, verdict, title, author, reviewer, comment="",
+                          attach_text=True):
+    """Секции рецензии строго из фактов (facts = review_facts(...)).
+
+    Секция: {heading, emoji, social_title, paragraphs, blocks, unmarked}.
+    paragraphs — плоский текст (полная рецензия, соцсети);
+    blocks — структура для HTML и правой панели:
+      {"kind": "text", "text": ...}       — факт-строка;
+      {"kind": "cat", name, color, count, desc, quotes, quote_items, text}
+                                          — категория с метками (quote_items
+                                            несут офсеты размеченного слова);
+      {"kind": "unmarked", "text": ...}   — категории без меток;
+      {"kind": "verdict", "text": ..., "verdict": ...} — строка вердикта;
+      {"kind": "comment", "text": ..., "signature": ...} — комментарий
+                                          рецензента (только если непустой).
+    comment — необязательный комментарий рецензента: если пуст, блока нет.
+    """
+    secs = []
+    words = facts["words"]
+    lines = facts["lines"]
+
+    # 1) Общая характеристика — ТОЛЬКО числа
+    p1 = [
+        "Объём: %d слов, %d символов, %d строк." % (words, facts["chars"], lines),
+        "Уникальных словоформ: %d (%.0f%% от объёма)." % (
+            facts["uniq"], facts["lex_ratio"] * 100),
+    ]
+    if facts["repeat_lines"]:
+        p1.append("Повторяющихся строк: %d, максимум повторов одной строки: %d." % (
+            facts["repeat_lines"], facts["repeat_max"]))
+    else:
+        p1.append("Повторяющихся строк нет.")
+    if facts["marks_total"]:
+        detail = ", ".join("%s — %d" % (c["name"], c["count"]) for c in facts["cats"])
+        p1.append("Меток разметки: %d (%s); пар: %d." % (
+            facts["marks_total"], detail, facts["pairs_total"]))
+    else:
+        p1.append("Меток разметки: 0; пар: %d." % facts["pairs_total"])
+    secs.append({"heading": "Общая характеристика", "emoji": "📋",
+                 "social_title": "СЧЁТЧИКИ", "paragraphs": p1,
+                 "blocks": [{"kind": "text", "text": x} for x in p1]})
+
+    # 2) Разбор по категориям — по каждой категории с метками
+    paras, blocks = [], []
+    if facts["cats"]:
+        for c in facts["cats"]:
+            head = "%s — %d фрагм." % (c["name"], c["count"])
+            paras.append(head)
+            blocks.append({"kind": "cat", "name": c["name"], "color": c["color"],
+                           "count": c["count"], "desc": c["desc"],
+                           "quotes": list(c["quotes"]),
+                           "quote_items": list(c.get("quote_items") or []),
+                           "text": head})
+            if c["desc"]:
+                paras.append("    %s" % c["desc"])
+                blocks.append({"kind": "desc", "text": c["desc"]})
+            for q in c["quotes"]:
+                paras.append("    «%s»" % q)
+    else:
+        paras.append("Отмеченных категорий нет.")
+        blocks.append({"kind": "unmarked", "text": "Отмеченных категорий нет."})
+    unmarked = list(facts["unmarked"])
+    if unmarked:
+        if len(unmarked) == 1:
+            un = "Категория %s не отмечена." % unmarked[0]
+        else:
+            un = "Категории %s не отмечены." % ", ".join(unmarked)
+        paras.append(un)
+        blocks.append({"kind": "unmarked", "text": un})
+    secs.append({"heading": "Разбор по категориям", "emoji": "🔍",
+                 "social_title": "МАРКЕРЫ", "paragraphs": paras, "blocks": blocks,
+                 "unmarked": unmarked})
+
+    # 2.5) Текст с пометками — ПОСЛЕ разбора по категориям, ПЕРЕД «Выводом».
+    # Полный текст произведения; размеченные фрагменты: >>фрагмент<< (Категория).
+    # Управляется галочкой «Приложить текст с пометками» (attach_text).
+    # В «Для соцсетей» не выводится (is_textmarks — пропуск в render_review_social).
+    if attach_text and facts.get("text_marks"):
+        tm_text = facts["text_marks"]
+        secs.append({"heading": "Текст с пометками", "emoji": "📝",
+                     "social_title": "ТЕКСТ", "paragraphs": [tm_text],
+                     "blocks": [{"kind": "textmarks", "text": tm_text}],
+                     "is_textmarks": True})
+
+    # 3) Вывод — строка-обоснование вердикта + оценка по формуле
+    p3, b3 = [], []
+    if facts["marks_total"]:
+        basis = "Основание: %s." % "; ".join(
+            "%s — %d фрагм." % (c["name"], c["count"]) for c in facts["cats"]).rstrip(".")
+    else:
+        basis = "Машинные маркеры не найдены; вердикт выставлен вручную."
+    p3.append(basis)
+    b3.append({"kind": "text", "text": basis})
+    vline = "Вердикт: %s." % (verdict or "не задан")
+    p3.append(vline)
+    b3.append({"kind": "verdict", "text": vline, "verdict": verdict or ""})
+    score = _review_score(facts)
+    if score is not None:
+        sline = ("Оценка: %d/10 (формула: 10 − 0.5 × метки на 100 слов − "
+                 "10 × доля повторов)." % score)
+        p3.append(sline)
+        b3.append({"kind": "text", "text": sline})
+    secs.append({"heading": "Вывод", "emoji": "💭", "social_title": "ОСНОВАНИЕ",
+                 "paragraphs": p3, "blocks": b3})
+
+    # 4) Комментарий рецензента — только если непустой (после «Вывода»).
+    # Комментарий и вердикт — разные сущности: вердикт в блоке «Вывод»,
+    # комментарий — отдельный блок с подписью рецензента.
+    comment = (comment or "").strip()
+    if comment:
+        secs.append({"heading": "Комментарий рецензента", "emoji": "💬",
+                     "social_title": "КОММЕНТАРИЙ", "paragraphs": [comment],
+                     "blocks": [{"kind": "comment", "text": comment,
+                                 "signature": reviewer or ""}],
+                     "is_comment": True})
+    return secs
+
+
+def _wrap_social(paragraph, limit=300):
+    """Режет абзац на куски <= limit символов по границам предложений/слов."""
+    paragraph = re.sub(r"\s+", " ", paragraph or "").strip()
+    if len(paragraph) <= limit:
+        return [paragraph] if paragraph else []
+    chunks, cur = [], ""
+    for sent in re.split(r"(?<=[.!?…])\s+", paragraph):
+        if len(cur) + len(sent) + 1 <= limit:
+            cur = (cur + " " + sent).strip()
+        else:
+            if cur:
+                chunks.append(cur)
+            while len(sent) > limit:
+                cut = sent.rfind(" ", 0, limit)
+                if cut <= 0:
+                    cut = limit
+                chunks.append(sent[:cut].strip())
+                sent = sent[cut:].strip()
+            cur = sent
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def render_review_md(sections, title, author, reviewer, verdict, brand=""):
+    """Формат «Рецензия» — полный текст строго из фактов (секции + цитаты).
+    brand — бренд-подпись: самая последняя строка (пусто → не выводится)."""
+    out = []
+    out.append("Рецензия: «%s»" % (title or "без названия"))
+    meta = []
+    if author:
+        meta.append("Автор: %s" % author)
+    meta.append("Вердикт: %s" % (verdict or "не задан"))
+    if reviewer:
+        meta.append("Рецензент: %s" % reviewer)
+    out.append(" · ".join(meta))
+    sep = "─" * 40
+    for sec in sections:
+        out.append("")
+        out.append(sec["heading"])
+        out.append(sep)
+        out.extend(sec["paragraphs"])
+        if sec.get("is_comment") and reviewer:
+            out.append("— %s" % reviewer)
+    if reviewer and not (sections and sections[-1].get("is_comment")):
+        out.append("")
+        out.append("— %s" % reviewer)
+    if brand:
+        out.append("")
+        out.append(brand)
+    return "\n".join(out).strip() + "\n"
+
+
+def render_review_social(sections, title, author, reviewer, verdict, length="средний",
+                         include_comment=False, brand=""):
+    """Формат «Для соцсетей»: та же фактология, компактно; без markdown.
+
+    Эмодзи-маркеры блоков (🎼 название, ⚖️ вердикт, 📋 счётчики, 🔴 маркеры,
+    ✅ не отмечены, 💭 основание), юникод-разделители «─────», заголовки
+    заглавными, пустые строки между блоками, абзацы <= ~300 символов.
+    length: короткий (без цитат) / средний (по 1 цитате) / полный (все цитаты).
+    Цитаты: «фрагмент» (Имя категории) — имя категории у первой цитаты
+    группы; несколько фрагментов одной категории подряд — под одним упоминанием.
+    include_comment: блок «Комментарий рецензента» только по галочке (по умолч.
+    ВЫКЛ); комментарий и вердикт не смешиваются.
+    Ни одного утверждения сверх полной рецензии: те же блоки и числа.
+    """
+    short = length == "короткий"
+    full = length == "полный"
+    sep = "─────"
+    tone = _verdict_tone(verdict)
+    out = []
+    head = "🎼 «%s»" % (title or "без названия")
+    if author:
+        head += " — %s" % author
+    out.append(head)
+    out.append("⚖️ ВЕРДИКТ: %s" % (verdict or "не задан"))
+    for sec in sections:
+        heading = sec["heading"]
+        blocks = []
+        if sec.get("is_textmarks"):
+            continue  # «Текст с пометками» — только в «Рецензии»/HTML
+        if sec.get("is_comment"):
+            if not include_comment:
+                continue
+            paras = list(sec["paragraphs"])
+            if short:
+                paras = paras[:1]
+            blocks.append(("💬", "КОММЕНТАРИЙ", paras))
+        elif heading == "Общая характеристика":
+            paras = list(sec["paragraphs"])
+            if short:
+                paras = paras[:3]
+            blocks.append(("📋", "СЧЁТЧИКИ", paras))
+        elif heading == "Разбор по категориям":
+            marked = []
+            for b in sec["blocks"]:
+                if b["kind"] == "cat":
+                    marked.append("%s — %d фрагм." % (b["name"], b["count"]))
+                    if not short:
+                        qs = b["quotes"] if full else b["quotes"][:1]
+                        for j, q in enumerate(qs):
+                            if j == 0:
+                                marked.append("«%s» (%s)" % (q, b["name"]))
+                            else:
+                                marked.append("«%s»" % q)
+                    if full and b.get("desc"):
+                        marked.append(b["desc"])
+            if marked:
+                blocks.append(("🔴", "ИИ-МАРКЕРЫ" if tone == "ai" else "МАРКЕРЫ", marked))
+            unmarked = [b["text"] for b in sec["blocks"] if b["kind"] == "unmarked"]
+            if unmarked:
+                blocks.append(("✅", "НЕ ОТМЕЧЕНЫ", unmarked))
+        else:  # Вывод
+            paras = list(sec["paragraphs"])
+            if short:
+                paras = paras[:1]
+            blocks.append(("💭", "ОСНОВАНИЕ", paras))
+        for emoji, btitle, paras in blocks:
+            body = []
+            for p in paras:
+                body.extend(_wrap_social(p, 300))
+            if not body:
+                continue
+            out.append("")
+            out.append(sep)
+            out.append("%s %s" % (emoji, btitle))
+            out.extend(body)
+    if reviewer:
+        out.append("")
+        out.append("✍️ %s" % reviewer)
+    if brand:
+        out.append("")
+        out.append(brand)
+    return "\n".join(out).strip() + "\n"
+
+
+def _iter_quote_items(b):
+    """Единый вид цитат блока категории: quote_items (с офсетами) или,
+    для совместимости со старыми записями, quotes без офсетов."""
+    items = b.get("quote_items") or []
+    if items:
+        return items
+    return [{"text": q, "start": -1, "end": -1} for q in b.get("quotes", [])]
+
+
+def _html_quote(it, color):
+    """HTML-цитата: размеченный фрагмент подсвечен цветом категории
+    (тег на фрагменте, не на всей строке). Текст экранируется."""
+    e = _html_escape
+    q = it.get("text", "")
+    a, z = it.get("start", -1), it.get("end", -1)
+    if 0 <= a < z <= len(q):
+        frag = ('<span style="background:%s;color:#111111;padding:0 2px">%s</span>'
+                % (e(color), e(q[a:z])))
+        return "«%s%s%s»" % (e(q[:a]), frag, e(q[z:]))
+    return "«%s»" % e(q)
+
+
+def _html_escape(s):
+    return (str(s if s is not None else "")
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def render_review_html(sections, title, author, reviewer, verdict, date="", brand=""):
+    """Формат «Рецензия» в HTML: самодостаточный файл, inline-стили, utf-8.
+    Тот же сборщик данных (sections/facts), другая обёртка — строго факты.
+    brand — бренд-подпись: футер мелким приглушённым шрифтом (пусто → нет)."""
+    v = verdict or "не задан"
+    vcolor = TEXT_VERDICT_COLORS.get(v, "#607D8B")
+    e = _html_escape
+    parts = []
+    parts.append("<!DOCTYPE html>")
+    parts.append('<html lang="ru">')
+    parts.append("<head>")
+    parts.append('<meta charset="utf-8">')
+    parts.append('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    parts.append("<title>Рецензия: «%s»</title>" % e(title or "без названия"))
+    parts.append("</head>")
+    parts.append('<body style="margin:0;padding:24px;background:#f2f2f2;color:#222;'
+                 "font-family:Georgia,'Times New Roman',serif;line-height:1.55\">")
+    parts.append('<div style="max-width:760px;margin:0 auto;background:#ffffff;'
+                 'padding:32px 40px;border-radius:10px;box-shadow:0 2px 12px rgba(0,0,0,0.08)">')
+    parts.append('<h1 style="margin:0 0 6px;font-size:26px;line-height:1.25">'
+                 "Рецензия: «%s»</h1>" % e(title or "без названия"))
+    if author:
+        parts.append('<p style="margin:0 0 10px;color:#555;font-size:15px">Автор: %s</p>'
+                     % e(author))
+    parts.append('<p style="margin:0 0 6px"><span style="display:inline-block;padding:4px 12px;'
+                 "border-radius:999px;background:%s;color:#ffffff;font-family:system-ui,"
+                 'Arial,sans-serif;font-size:13px;font-weight:bold">Вердикт: %s</span></p>'
+                 % (vcolor, e(v)))
+    for sec in sections:
+        parts.append('<hr style="border:none;border-top:1px solid #e0e0e0;margin:20px 0">')
+        parts.append('<h2 style="margin:0 0 10px;font-size:15px;letter-spacing:0.06em;'
+                     "text-transform:uppercase;color:#777;font-family:system-ui,Arial,"
+                     'sans-serif">%s</h2>' % e(sec["heading"]))
+        for b in sec.get("blocks", []):
+            kind = b.get("kind")
+            if kind == "cat":
+                ccolor = e(b.get("color") or "#888888")
+                parts.append('<div style="margin:14px 0;padding:10px 14px;border-left:4px solid %s;'
+                             'background:#fafafa">' % ccolor)
+                parts.append('<div style="font-weight:bold;font-size:16px;color:#222">%s '
+                             '<span style="color:%s">— %d фрагм.</span></div>'
+                             % (e(b["name"]), ccolor, b["count"]))
+                if b.get("desc"):
+                    parts.append('<div style="margin:4px 0 0;color:#555;font-size:14px;'
+                                 'font-family:system-ui,Arial,sans-serif">%s</div>'
+                                 % e(b["desc"]))
+                for it in _iter_quote_items(b):
+                    parts.append('<blockquote style="margin:8px 0 0;padding:2px 0 2px 12px;'
+                                 'border-left:2px solid #d0d0d0;font-style:italic;'
+                                 'color:#444">%s</blockquote>'
+                                 % _html_quote(it, ccolor))
+                parts.append("</div>")
+            elif kind == "textmarks":
+                parts.append('<div style="margin:14px 0;padding:12px 14px;background:#fafafa;'
+                             'border:1px solid #e0e0e0;border-radius:6px;white-space:pre-wrap;'
+                             "font-family:Consolas,'Courier New',monospace;font-size:14px;"
+                             'line-height:1.5;color:#222">%s</div>' % e(b.get("text", "")))
+            elif kind == "quote":
+                parts.append('<blockquote style="margin:8px 0 0;padding:2px 0 2px 12px;'
+                             'border-left:2px solid #d0d0d0;font-style:italic;'
+                             'color:#444">«%s»</blockquote>' % e(b["text"]))
+            elif kind == "comment":
+                parts.append('<div style="margin:14px 0;padding:12px 16px;background:#f0f0f0;'
+                             'border-radius:6px;font-style:italic;color:#333">%s</div>'
+                             % e(b["text"]))
+                if b.get("signature"):
+                    parts.append('<p style="margin:4px 0 0;text-align:right;font-style:italic;'
+                                 'color:#555">— %s</p>' % e(b["signature"]))
+            elif kind == "verdict":
+                parts.append('<p style="margin:8px 0;font-weight:bold;color:%s">%s</p>'
+                             % (vcolor, e(b["text"])))
+            elif kind == "desc":
+                parts.append('<p style="margin:4px 0;color:#555;font-size:14px;'
+                             'font-family:system-ui,Arial,sans-serif">%s</p>' % e(b["text"]))
+            else:
+                parts.append('<p style="margin:8px 0">%s</p>' % e(b.get("text", "")))
+    parts.append('<hr style="border:none;border-top:1px solid #e0e0e0;margin:24px 0 14px">')
+    sig = "— %s" % e(reviewer) if reviewer else "— рецензент не указан"
+    # если последняя секция — комментарий, подпись уже стоит под ним
+    if not (sections and sections[-1].get("is_comment")):
+        parts.append('<p style="margin:0;text-align:right;font-style:italic">%s</p>' % sig)
+    if date:
+        parts.append('<p style="margin:2px 0 0;text-align:right;color:#888;font-size:13px;'
+                     'font-family:system-ui,Arial,sans-serif">%s</p>' % e(date))
+    if brand:
+        parts.append('<p style="margin:8px 0 0;text-align:right;color:#999;font-size:11px;'
+                     'font-family:system-ui,Arial,sans-serif">%s</p>' % e(brand))
+    parts.append("</div>")
+    parts.append("</body>")
+    parts.append("</html>")
+    return "\n".join(parts) + "\n"
+
+
+def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
+                     reviewer, length="средний", date="", comment="",
+                     include_comment=False, attach_text=True, brand=""):
+    """Все формы отчёта из ОДНОГО набора фактов: review / social / html.
+    comment — необязательный комментарий рецензента (пусто → блока нет);
+    в «Рецензию» и HTML вставляется после «Вывода» с подписью рецензента,
+    в «Для соцсетей» — только при include_comment=True.
+    attach_text — блок «Текст с пометками» в «Рецензии» и HTML (между
+    «Разбором» и «Выводом»); в соцсети не выводится.
+    brand — бренд-подпись (последняя строка во всех форматах)."""
+    facts = review_facts(text, words, marks, pairs, cats)
+    sections = build_review_sections(facts, verdict, title, author, reviewer,
+                                     comment=comment, attach_text=attach_text)
+    return {
+        "facts": facts,
+        "sections": sections,
+        "review": render_review_md(sections, title, author, reviewer, verdict,
+                                   brand=brand),
+        "social": render_review_social(sections, title, author, reviewer, verdict,
+                                       length, include_comment=include_comment,
+                                       brand=brand),
+        "html": render_review_html(sections, title, author, reviewer, verdict, date,
+                                   brand=brand),
+    }
+
+
+def build_review_texts(text, words, marks, pairs, cats, verdict, title, author,
+                       reviewer, length="средний", comment="", include_comment=False,
+                       attach_text=True, brand=""):
+    """Возвращает (рецензия_текст, соцсети_текст) из одного набора фактов."""
+    bundle = build_review_all(text, words, marks, pairs, cats, verdict, title,
+                              author, reviewer, length, comment=comment,
+                              include_comment=include_comment,
+                              attach_text=attach_text, brand=brand)
+    return bundle["review"], bundle["social"]
+
+
+def add_comment_history(history, comment, limit=10):
+    """История непустых комментариев рецензента: дедупликация (повтор
+    переносится в начало), пустые не хранятся, максимум limit записей."""
+    c = (comment or "").strip()
+    out = []
+    for x in (history or []):
+        x = str(x or "").strip()
+        if x and x != c and x not in out:
+            out.append(x)
+    if c:
+        out.insert(0, c)
+    return out[:limit]
+
+
+# ---------------------------------------------------------------- приложение
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("Станок разметки — детектор ИИ-песен")
+        root.geometry("1280x760")
+        root.minsize(1100, 700)
+        ensure_dirs()
+        migrate_legacy_folders()
+
+        st = self._raw_settings()
+        self.cats = normalize_categories(st.get("categories"))
+
+        def _int(key, default, lo, hi):
+            try:
+                return max(lo, min(hi, int(st.get(key, default))))
+            except Exception:
+                return default
+
+        theme = st.get("theme")
+        if theme not in THEMES:
+            theme = "light"
+        self.var_theme = tk.StringVar(value=theme)
+        self.var_font_family = tk.StringVar(value=str(st.get("font_family") or "Consolas"))
+        self.var_font_size = tk.IntVar(value=_int("font_size", 12, 8, 28))
+        self.var_warmth = tk.IntVar(value=_int("warmth", 50, 0, 100))
+        self.var_reviewer = tk.StringVar(value=str(st.get("reviewer") or ""))
+        # бренд-подпись: brand_line (пусто → подписи нет) + crafted_by
+        self.var_brand_line = tk.StringVar(
+            value=str(st.get("brand_line") if st.get("brand_line") is not None
+                      else DEFAULT_BRAND_LINE))
+        self.var_crafted_by = tk.StringVar(
+            value=str(st.get("crafted_by") if st.get("crafted_by") is not None
+                      else DEFAULT_CRAFTED_BY))
+        self.var_dataset_dir = tk.StringVar(
+            value=str(st.get("dataset_dir") or DEFAULT_DATASET_DIR))
+        self.var_tray = tk.BooleanVar(value=bool(st.get("tray", False)))
+        self.custom_verdicts = [str(x) for x in (st.get("custom_verdicts") or [])
+                                if str(x).strip()]
+        self.last_title = str(st.get("last_title") or "")
+        self.last_author = str(st.get("last_author") or "")
+        # комментарий рецензента: последний введённый + история последних 10
+        self.last_comment = str(st.get("last_comment") or "")
+        self.reviewer_comments = add_comment_history(
+            st.get("reviewer_comments") if isinstance(st.get("reviewer_comments"), list) else [],
+            "", limit=10)
+        self.review_panel_mode = tk.StringVar(value="review")
+
+        self.opt_click_word = tk.BooleanVar(value=bool(st.get("click_word", True)))
+        self.opt_topmost = tk.BooleanVar(value=bool(st.get("topmost", False)))
+        self.opt_hints = tk.BooleanVar(value=bool(st.get("hints", True)))
+        self.opt_clip = tk.BooleanVar(value=bool(st.get("clip", True)))
+        self.opt_alpha = tk.DoubleVar(value=float(st.get("alpha", 1.0)))
+        self.active_cat = 0
+
+        # Тема применяется ДО построения интерфейса.
+        self.palette = apply_theme(root, self.var_theme.get(), self.var_warmth.get())
+
+        self.words = []
+        self.spans = []
+        self.marks = {}
+        self.pairs = []
+        self.undo_stack = []
+        self.report_items = []
+        self.report_labels = []
+        self.pending_pair = None
+        self.current_path = None
+        self.current_verdict = None
+        self.library = load_library()
+        self.last_clip = ""
+        self.clip_pending = None
+        self.clip_popup = None
+        self.base_win = None
+        self.settings_win = None
+        self.export_win = None
+        self._pair_first = None
+        self._accent_widgets = []
+        self._base_text_cache = {}
+        self._clip_after = None
+        self._counter_after = None
+        self.base_search_var = None
+        self.base_reports_list = None
+        self.base_report_view = None
+        self.base_reports_entries = []
+        self.tray_icon = None
+        self.tray_available = bool(_TRAY_OK)
+
+        self._build()
+        self._apply_alpha()
+        self._apply_accent()
+        self._apply_fonts()
+        self._update_counters()
+        self._clip_loop()
+        self._counter_loop()
+        self._setup_hotkeys()
+        if self.tray_available and self.var_tray.get():
+            self._setup_tray()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # --- настройки -----------------------------------------------------
+
+    def _raw_settings(self):
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_settings(self):
+        MARKERS_DIR.mkdir(parents=True, exist_ok=True)
+        data = self._raw_settings()  # не терять чужие ключи (clipboard/tips и т.п.)
+        data.update({
+            "categories": self.cats,
+            "click_word": self.opt_click_word.get(),
+            "topmost": self.opt_topmost.get(),
+            "hints": self.opt_hints.get(),
+            "clip": self.opt_clip.get(),
+            "alpha": self.opt_alpha.get(),
+            "theme": self.var_theme.get(),
+            "font_family": self.var_font_family.get(),
+            "font_size": int(self.var_font_size.get()),
+            "warmth": int(self.var_warmth.get()),
+            "reviewer": self.var_reviewer.get(),
+            "brand_line": self.var_brand_line.get(),
+            "crafted_by": self.var_crafted_by.get(),
+            "dataset_dir": self.var_dataset_dir.get(),
+            "tray": bool(self.var_tray.get()),
+            "custom_verdicts": self.custom_verdicts,
+            "last_title": self.last_title,
+            "last_author": self.last_author,
+            "last_comment": self.last_comment,
+            "reviewer_comments": self.reviewer_comments,
+        })
+        SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    # --- шрифты / акцент --------------------------------------------------
+
+    def _text_font(self):
+        try:
+            fam = self.var_font_family.get() or "Consolas"
+            size = int(self.var_font_size.get())
+        except Exception:
+            fam, size = "Consolas", 12
+        return (fam, max(8, min(28, size)))
+
+    def _list_font(self):
+        fam, size = self._text_font()
+        return (fam, max(8, size - 1))
+
+    def _panel_font(self):
+        """Шрифт правой панели отчёта: на 1–2 пункта меньше основного."""
+        fam, size = self._text_font()
+        return (fam, max(8, size - 2))
+
+    def _brand(self):
+        """Текущая бренд-подпись (пусто, если brand_line пуст)."""
+        try:
+            return brand_signature(self.var_brand_line.get(), self.var_crafted_by.get())
+        except Exception:
+            return ""
+
+    def _apply_fonts(self):
+        f, lf = self._text_font(), self._list_font()
+        pf = self._panel_font()
+        for w, font in ((getattr(self, "text", None), f),
+                        (getattr(self, "report", None), lf),
+                        (getattr(self, "base_text", None), f),
+                        (getattr(self, "base_list", None), lf),
+                        (getattr(self, "review_view", None), pf),
+                        (getattr(self, "text_marks_view", None), pf)):
+            if w is not None:
+                try:
+                    w.configure(font=font)
+                except Exception:
+                    pass
+        self._style_review_tags()
+
+    def _accent(self, widget):
+        """Регистрирует виджет как акцентный (перекрашивается «теплотой»)."""
+        self._accent_widgets.append(widget)
+        try:
+            widget.configure(bg=accent_color(self.var_warmth.get()))
+        except Exception:
+            pass
+        return widget
+
+    def _apply_accent(self):
+        accent = accent_color(self.var_warmth.get())
+        for w in list(self._accent_widgets):
+            try:
+                w.configure(bg=accent)
+            except Exception:
+                pass
+        try:
+            self.palette = apply_theme(self.root, self.var_theme.get(), self.var_warmth.get())
+        except Exception:
+            pass
+        self._apply_widget_theme()
+        return accent
+
+    def _style_review_tags(self):
+        """Теги оформления правой панели «Рецензия» (тема + шрифт из настроек)."""
+        rv = getattr(self, "review_view", None)
+        if rv is None:
+            return
+        pal = getattr(self, "palette", None) or theme_palette("light")
+        fam, size = self._panel_font()
+        muted = mix_hex(pal["fg"], pal["bg"], 0.45)
+        try:
+            rv.configure(bg=pal["field"], fg=pal["fg"], insertbackground=pal["fg"],
+                         selectbackground=pal["sel_bg"], selectforeground=pal["sel_fg"],
+                         font=(fam, size))
+            rv.tag_configure("rv_title", font=(fam, size + 2, "bold"),
+                             spacing3=1)
+            rv.tag_configure("rv_meta", foreground=muted)
+            rv.tag_configure("rv_head", foreground=muted,
+                             font=(fam, max(8, size - 1), "bold"),
+                             spacing1=5, spacing3=0)
+            rv.tag_configure("rv_sep", foreground=muted)
+            rv.tag_configure("rv_catname", font=(fam, size, "bold"),
+                             spacing1=3, spacing3=0)
+            rv.tag_configure("rv_quote", font=(fam, size, "italic"),
+                             lmargin1=12, lmargin2=12, spacing3=1)
+            rv.tag_configure("rv_desc", foreground=muted, spacing3=1)
+            rv.tag_configure("rv_verdict", font=(fam, size, "bold"))
+            rv.tag_configure("rv_comment", font=(fam, size, "italic"),
+                             lmargin1=8, lmargin2=8, spacing3=1)
+            rv.tag_configure("rv_brand", foreground=muted,
+                             font=(fam, max(8, size - 2)), spacing1=6)
+            rv.tag_configure("rv_found", background=pal.get("active") or "#DDE6F0")
+            for v, col in TEXT_VERDICT_COLORS.items():
+                rv.tag_configure("rv_v_%s" % v.replace(" ", "_"), foreground=col)
+            for k, c in enumerate(self.cats):
+                rv.tag_configure("rv_cat_%d" % k,
+                                 foreground=c.get("color") or pal["fg"])
+                # подсветка размеченного фрагмента внутри цитаты (тег на фрагменте)
+                rv.tag_configure("rv_hl_%d" % k,
+                                 background=c.get("color") or "#888888",
+                                 foreground="#111111")
+            tm = getattr(self, "text_marks_view", None)
+            if tm is not None:
+                tm.configure(bg=pal["field"], fg=pal["fg"],
+                             insertbackground=pal["fg"],
+                             selectbackground=pal["sel_bg"],
+                             selectforeground=pal["sel_fg"],
+                             font=(fam, size))
+                for k, c in enumerate(self.cats):
+                    tm.tag_configure("tm_cat_%d" % k,
+                                     background=c.get("color") or "#888888",
+                                     foreground="#111111")
+        except Exception:
+            pass
+
+    def _review_verdict(self):
+        """Вердикт для предпросмотра рецензии: свой → текущий → «на разбор»."""
+        if self.current_path is not None:
+            try:
+                custom = load_custom_verdicts().get(self.current_path.name)
+            except Exception:
+                custom = None
+            if custom:
+                return custom
+        return self.current_verdict or "на разбор"
+
+    def _switch_review_panel(self):
+        """Переключатель панели: «Рецензия» ↔ «Текст с пометками».
+        Оба поля — wrap="word", только вертикальная прокрутка."""
+        rv = getattr(self, "review_view", None)
+        tm = getattr(self, "text_marks_view", None)
+        if rv is None or tm is None:
+            return
+        mode = self.review_panel_mode.get()
+        try:
+            if mode == "marks":
+                rv.pack_forget()
+                tm.pack(side="left", fill="both", expand=True)
+                self._panel_ysb.configure(command=tm.yview)
+            else:
+                tm.pack_forget()
+                rv.pack(side="left", fill="both", expand=True)
+                self._panel_ysb.configure(command=rv.yview)
+        except Exception:
+            pass
+        self._refresh_review_view()
+
+    def _on_panel_resize(self, event=None):
+        """Пересчёт отступов цитат панели при сжатии/растяжении окна:
+        узкая панель — меньше левый отступ (длинные строки переносятся
+        по словам, wrap="word")."""
+        rv = getattr(self, "review_view", None)
+        if rv is None:
+            return
+        try:
+            w = rv.winfo_width()
+        except Exception:
+            return
+        lm = 8 if w < 320 else 12
+        try:
+            rv.tag_configure("rv_quote", lmargin1=lm, lmargin2=lm)
+        except Exception:
+            pass
+
+    def _copy_panel_view(self):
+        """Кнопка «Копировать» над панелью: кладёт в буфер текущий
+        показанный вид — рецензию или текст с пометками в текстовом виде
+        >>фрагмент<< (Категория)."""
+        if self.review_panel_mode.get() == "marks":
+            content = text_with_marks(self.text.get("1.0", "end-1c"),
+                                      self.words, self.spans, self.marks, self.cats)
+        else:
+            rv = getattr(self, "review_view", None)
+            content = rv.get("1.0", "end-1c") if rv is not None else ""
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+        except Exception:
+            pass
+        self._flash_status("Панель скопирована в буфер (%d симв.)" % len(content))
+        return content
+
+    def _refresh_text_marks_view(self):
+        """«Текст с пометками»: полный текст произведения + подсветка
+        размеченных фрагментов цветами категорий (теги tm_cat_<N>)."""
+        tm = getattr(self, "text_marks_view", None)
+        if tm is None:
+            return
+        try:
+            tm.configure(state="normal")
+            tm.delete("1.0", "end")
+        except Exception:
+            return
+        text = self.text.get("1.0", "end-1c")
+        try:
+            if text:
+                tm.insert("1.0", text)
+                for k, c in enumerate(self.cats):
+                    tm.tag_configure("tm_cat_%d" % k,
+                                     background=c.get("color") or "#888888",
+                                     foreground="#111111")
+                for i, ci in self.marks.items():
+                    if 0 <= i < len(self.spans) and 0 <= ci < len(self.cats):
+                        s, e = self.spans[i]
+                        tm.tag_add("tm_cat_%d" % ci, "1.0 + %dc" % s, "1.0 + %dc" % e)
+            tm.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _marks_panel_click(self, event):
+        """Клик по пометке в «Тексте с пометками» — прыжок к записи этой
+        категории в «Рецензии» (переключает панель и прокручивает к строке)."""
+        tm = getattr(self, "text_marks_view", None)
+        if tm is None:
+            return
+        try:
+            idx = int(tm.count("1.0", "@%d,%d" % (event.x, event.y))[0])
+        except Exception:
+            return
+        w = bisect_right([s for s, e in self.spans], idx) - 1
+        if not (0 <= w < len(self.spans)):
+            return
+        s, e = self.spans[w]
+        if not (s <= idx < e) or w not in self.marks:
+            return
+        ci = self.marks[w]
+        if not (0 <= ci < len(self.cats)):
+            return
+        name = self.cats[ci]["name"]
+        self.review_panel_mode.set("review")
+        self._switch_review_panel()
+        rv = self.review_view
+        try:
+            total = int(rv.index("end-1c").split(".")[0])
+            for ln in range(1, total + 1):
+                if rv.get("%d.0" % ln, "%d.0 lineend" % ln).startswith(name + " — "):
+                    rv.see("%d.0" % ln)
+                    rv.tag_remove("rv_found", "1.0", "end")
+                    rv.tag_add("rv_found", "%d.0" % ln, "%d.0 lineend" % ln)
+                    break
+        except Exception:
+            pass
+
+    def _refresh_review_view(self):
+        """Правая панель: форматированная рецензия строго по текущей разметке.
+        wrap="word" (перенос по словам), только вертикальная прокрутка;
+        каждая запись (заголовок, категория, цитата, строка чисел) — отдельный
+        абзац, между записями — отступ (spacing тегов). Полный «Текст с
+        пометками» в панели — отдельным режимом (attach_text=False).
+        В цитатах размеченный фрагмент подсвечен цветом категории (rv_hl_<N>).
+        Комментарий рецензента показывается, только если заполнен.
+        Бренд-подпись — самой последней строкой (если brand_line не пуст)."""
+        rv = getattr(self, "review_view", None)
+        if rv is None:
+            return
+        try:
+            rv.configure(state="normal")
+            rv.delete("1.0", "end")
+        except Exception:
+            return
+        text = self.text.get("1.0", "end-1c")
+        if not text.strip():
+            try:
+                rv.configure(state="disabled")
+            except Exception:
+                pass
+            self._refresh_text_marks_view()
+            return
+        verdict = self._review_verdict()
+        title = self.current_path.stem if self.current_path else "без названия"
+        author = self.last_author or ""
+        reviewer = self.var_reviewer.get()
+        facts = review_facts(text, self.words, self.marks, self.pairs, self.cats)
+        sections = build_review_sections(facts, verdict, title, author, reviewer,
+                                         comment=self.last_comment, attach_text=False)
+        cat_tag = {c.get("name"): "rv_cat_%d" % k for k, c in enumerate(self.cats)}
+        cat_hl = {c.get("name"): "rv_hl_%d" % k for k, c in enumerate(self.cats)}
+        try:
+            rv.insert("end", "Рецензия: «%s»" % title, "rv_title")
+            rv.insert("end", "\n")
+            meta = []
+            if author:
+                meta.append("Автор: %s" % author)
+            if reviewer:
+                meta.append("Рецензент: %s" % reviewer)
+            if meta:
+                rv.insert("end", " · ".join(meta), "rv_meta")
+                rv.insert("end", "\n")
+            vtag = "rv_v_%s" % (verdict or "").replace(" ", "_")
+            rv.insert("end", "Вердикт: %s" % (verdict or "не задан"),
+                      ("rv_verdict", vtag))
+            rv.insert("end", "\n")
+            for sec in sections:
+                rv.insert("end", "\n")
+                rv.insert("end", sec["heading"].upper(), "rv_head")
+                rv.insert("end", "\n")
+                for b in sec.get("blocks", []):
+                    kind = b.get("kind")
+                    if kind == "cat":
+                        t = cat_tag.get(b["name"])
+                        rv.insert("end", "%s — %d фрагм." % (b["name"], b["count"]),
+                                  ("rv_catname", t) if t else ("rv_catname",))
+                        rv.insert("end", "\n")
+                        hl = cat_hl.get(b["name"])
+                        for it in _iter_quote_items(b):
+                            q = it.get("text", "")
+                            line_start = rv.index("end-1c")
+                            rv.insert("end", "«%s»" % q, "rv_quote")
+                            a, z = it.get("start", -1), it.get("end", -1)
+                            if hl and 0 <= a < z <= len(q):
+                                rv.tag_add(hl, "%s + %dc" % (line_start, 1 + a),
+                                           "%s + %dc" % (line_start, 1 + z))
+                            rv.insert("end", "\n")
+                    elif kind == "quote":
+                        rv.insert("end", "«%s»" % b["text"], "rv_quote")
+                        rv.insert("end", "\n")
+                    elif kind == "desc":
+                        rv.insert("end", b["text"], "rv_desc")
+                        rv.insert("end", "\n")
+                    elif kind == "verdict":
+                        vt = "rv_v_%s" % (b.get("verdict") or "").replace(" ", "_")
+                        rv.insert("end", b["text"], ("rv_verdict", vt))
+                        rv.insert("end", "\n")
+                    elif kind == "comment":
+                        rv.insert("end", b["text"], "rv_comment")
+                        rv.insert("end", "\n")
+                        if b.get("signature"):
+                            rv.insert("end", "— %s" % b["signature"], "rv_meta")
+                            rv.insert("end", "\n")
+                    else:
+                        rv.insert("end", b.get("text", ""))
+                        rv.insert("end", "\n")
+            brand = self._brand()
+            if brand:
+                rv.insert("end", "\n")
+                rv.insert("end", brand, "rv_brand")
+                rv.insert("end", "\n")
+            rv.configure(state="disabled")
+        except Exception:
+            pass
+        self._refresh_text_marks_view()
+
+    def _apply_widget_theme(self):
+        """Явные bg/fg для текстовых полей и списков (tk_setPalette их не всегда
+        перекрашивает). Категории и вердикт-кнопки не трогаем — у них свои цвета."""
+        pal = getattr(self, "palette", None) or theme_palette("light")
+        try:
+            self.hint_bar.configure(bg=pal["bg"], fg=pal["fg"])
+        except Exception:
+            pass
+        for w in (getattr(self, "text", None), getattr(self, "base_text", None),
+                  getattr(self, "base_report_view", None),
+                  getattr(self, "text_marks_view", None)):
+            if w is not None:
+                try:
+                    w.configure(bg=pal["field"], fg=pal["fg"],
+                                insertbackground=pal["fg"],
+                                selectbackground=pal["sel_bg"],
+                                selectforeground=pal["sel_fg"])
+                except Exception:
+                    pass
+        for w in (getattr(self, "report", None), getattr(self, "base_list", None),
+                  getattr(self, "base_reports_list", None), getattr(self, "lib_list", None),
+                  getattr(self, "phrase_list", None)):
+            if w is not None:
+                try:
+                    w.configure(bg=pal["field"], fg=pal["fg"],
+                                selectbackground=pal["sel_bg"],
+                                selectforeground=pal["sel_fg"])
+                except Exception:
+                    pass
+        rv = getattr(self, "review_view", None)
+        if rv is not None:
+            try:
+                rv.configure(bg=pal["field"], fg=pal["fg"],
+                             insertbackground=pal["fg"],
+                             selectbackground=pal["sel_bg"],
+                             selectforeground=pal["sel_fg"])
+            except Exception:
+                pass
+        self._style_review_tags()
+
+    # --- постройка интерфейса -----------------------------------------
+
+    def _build(self):
+        # Строка-подсказка создаётся ПЕРВОЙ: _build_tab_mark сразу вызывает
+        # _toggle_hints, а pack(side="bottom") до раскручивающегося блокнота
+        # гарантирует, что статус-строка останется внизу и не схлопнется.
+        self.hint_bar = tk.Label(self.root, anchor="w", bg="#F2F2F2", text=(
+            "Ctrl+V вставить текст · 1–9 категория · клик — метка · Ctrl+клик — снять · правый клик — пара · "
+            "Esc — снять пару · Ctrl+Z откат · Ctrl+S сохранить · Ctrl+1–4 — вердикт · Ctrl+Alt+1–4 — буфер в базу · "
+            "2x клик по отчёту — удалить метку"))
+        self.hint_bar.pack(side="bottom", fill="x")
+
+        top = tk.Frame(self.root)
+        top.pack(side="top", fill="x", padx=4, pady=3)
+        self.top_bar = top
+
+        tk.Button(top, text="Открыть файл…", command=self._open_file).pack(side="left", padx=2)
+        tk.Button(top, text="Вставить текст…", command=self._paste_text).pack(side="left", padx=2)
+        tk.Checkbutton(top, text="клик = слово", variable=self.opt_click_word,
+                       command=self._save_settings).pack(side="left", padx=2)
+        tk.Checkbutton(top, text="поверх всех окон", variable=self.opt_topmost,
+                       command=self._toggle_topmost).pack(side="left", padx=2)
+        tk.Checkbutton(top, text="подсказки", variable=self.opt_hints,
+                       command=self._toggle_hints).pack(side="left", padx=2)
+        tk.Checkbutton(top, text="буфер", variable=self.opt_clip,
+                       command=self._save_settings).pack(side="left", padx=2)
+        self._accent(tk.Button(top, text="↯ буфер", width=8,
+                               command=self._manual_clip)).pack(side="left", padx=2)
+
+        tk.Label(top, text="прозрачность").pack(side="left", padx=(8, 2))
+        self.alpha_scale = tk.Scale(top, from_=30, to=100, orient="horizontal",
+                                    showvalue=False, length=90,
+                                    command=self._on_alpha)
+        self.alpha_scale.set(int(self.opt_alpha.get() * 100))
+        self.alpha_scale.pack(side="left")
+
+        # Справа — только справка и настройки: вердикты уехали вниз,
+        # «База» — в левую панель, поэтому наложения исключены.
+        tk.Button(top, text="Справка (F1)", command=self._help).pack(side="right", padx=2)
+        self._accent(tk.Button(top, text="Настройки", command=self._open_settings)).pack(side="right", padx=2)
+
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(side="top", fill="both", expand=True, padx=4, pady=2)
+
+        self._build_tab_mark()
+        self._build_tab_phrase()
+        self._build_tab_lib()
+
+    def _build_tab_mark(self):
+        frame = tk.Frame(self.nb)
+        self.nb.add(frame, text="Разметка")
+
+        left = tk.Frame(frame)
+        left.pack(side="left", fill="y", padx=4, pady=4)
+        tk.Label(left, text="Категории (правый клик — меню)").pack(anchor="w")
+        self.cat_frame = tk.Frame(left)
+        self.cat_frame.pack(fill="x")
+        self.cat_btns = []
+
+        self.left_btns = tk.Frame(left)
+        self.left_btns.pack(side="bottom", fill="x", pady=4)
+        for text, cmd in (
+            ("+ Новая категория", self._new_category),
+            ("⇄ Связать пару", self._link_pair_btn),
+            ("Целая строка", self._mark_line),
+            ("Целая строфа", self._mark_stanza),
+            ("Снять последнее (Ctrl+Z)", self._undo),
+            ("Разорвать последнюю пару", self._unlink_last_pair),
+            ("Сохранить разметку (Ctrl+S)", self._save_marks),
+            ("Экспорт отчёта", self._export_report),
+            ("След. из очереди", self._next_queue),
+        ):
+            b = tk.Button(self.left_btns, text=text, anchor="w", command=cmd)
+            b.pack(fill="x", pady=1)
+            if text in ("+ Новая категория", "Сохранить разметку (Ctrl+S)", "Экспорт отчёта"):
+                self._accent(b)
+
+        # «База» — в левой панели, по центру по вертикали, крупная кнопка.
+        # expand=True центрирует её в свободном пространстве между
+        # категориями (сверху) и кнопками действий (снизу).
+        self.base_btn = tk.Button(left, text="База", bg="#FFFFFF",
+                                  font=("TkDefaultFont", 13, "bold"), height=2,
+                                  command=self._open_base)
+        self.base_btn.pack(side="top", expand=True, fill="x", padx=2, pady=6)
+
+        mid = tk.Frame(frame)
+        mid.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        self.queue_label = tk.Label(mid, text="")
+        self.queue_label.pack(anchor="w")
+        self.text = tk.Text(mid, wrap="word", font=self._text_font(), undo=False)
+        self.text.pack(fill="both", expand=True)
+        self.text.bind("<Button-1>", self._on_click)
+        self.text.bind("<Control-Button-1>", self._on_ctrl_click)
+        self.text.bind("<Button-3>", self._on_right_click)
+        self.text.bind("<Escape>", self._on_escape)
+
+        # Вердикты и счётчики — горизонтальный ряд сразу под полем текста.
+        self.verdict_row = tk.Frame(mid)
+        self.verdict_row.pack(side="top", fill="x", pady=(4, 2))
+        self.verdict_btns = {}
+        self.verdict_counts = {}
+        for v in VERDICTS:
+            cell = tk.Frame(self.verdict_row)
+            cell.pack(side="left", expand=True, fill="x", padx=3)
+            b = tk.Button(cell, text=v, bg=VERDICT_COLORS[v],
+                          command=lambda vv=v: self._set_verdict(vv))
+            b.pack(side="left", fill="x", expand=True)
+            lbl = tk.Label(cell, text="0 %s" % v, anchor="w")
+            lbl.pack(side="left", padx=(4, 0))
+            self.verdict_btns[v] = b
+            self.verdict_counts[v] = lbl
+
+        right = tk.Frame(frame)
+        right.pack(side="right", fill="y", padx=4, pady=4)
+        tk.Label(right, text="Отчёт (клик — прыжок, 2x клик — удалить)").pack(anchor="w")
+        self.report = tk.Listbox(right, width=42, exportselection=False,
+                                 font=self._list_font())
+        self.report.pack(fill="both", expand=True)
+        self.report.bind("<Button-1>", self._report_jump)
+        self.report.bind("<Double-Button-1>", self._report_del)
+        tk.Button(right, text="Удалить выбранное", command=self._clear_selected_report).pack(fill="x", pady=2)
+
+        # Панель отчёта: переключатель «Рецензия» / «Текст с пометками».
+        # Оба поля — Tk Text с wrap="word": перенос по словам, только
+        # вертикальная прокрутка (горизонтальной быть не должно). Каждая
+        # запись — отдельный абзац, между записями — отступ (spacing тегов).
+        tk.Label(right, text="ПАНЕЛЬ ОТЧЁТА").pack(anchor="w", pady=(6, 0))
+        pm_row = tk.Frame(right)
+        pm_row.pack(anchor="w", fill="x")
+        tk.Radiobutton(pm_row, text="Рецензия", value="review",
+                       variable=self.review_panel_mode,
+                       command=self._switch_review_panel).pack(side="left")
+        tk.Radiobutton(pm_row, text="Текст с пометками", value="marks",
+                       variable=self.review_panel_mode,
+                       command=self._switch_review_panel).pack(side="left", padx=(4, 0))
+        # «Копировать» — над предпросмотром: кладёт в буфер текущий вид
+        # панели (рецензию или текст с пометками >>фрагмент<< (Категория)).
+        self.panel_copy_btn = tk.Button(right, text="Копировать",
+                                        command=self._copy_panel_view)
+        self.panel_copy_btn.pack(fill="x", pady=(2, 2))
+        rv_wrap = tk.Frame(right)
+        rv_wrap.pack(fill="both", expand=True)
+        rv_ysb = tk.Scrollbar(rv_wrap, orient="vertical")
+        rv_ysb.pack(side="right", fill="y")
+        self._panel_ysb = rv_ysb
+        self._panel_xsb = None
+        self.review_view = tk.Text(rv_wrap, width=40, height=16, wrap="word",
+                                   font=self._panel_font(), state="disabled",
+                                   padx=3, pady=2,
+                                   yscrollcommand=rv_ysb.set)
+        self.review_view.pack(side="left", fill="both", expand=True)
+        self.review_view.bind("<Configure>", self._on_panel_resize)
+        # «Текст с пометками»: полный текст с подсветкой размеченных фрагментов
+        # цветами категорий (теги как в основном поле). Создан, но скрыт.
+        self.text_marks_view = tk.Text(rv_wrap, width=40, height=16, wrap="word",
+                                       font=self._panel_font(), state="disabled",
+                                       padx=3, pady=2,
+                                       yscrollcommand=rv_ysb.set)
+        self.text_marks_view.bind("<Button-1>", self._marks_panel_click)
+        rv_ysb.configure(command=self.review_view.yview)
+
+        self._refresh_categories()
+        self._toggle_hints()
+
+    def _build_tab_phrase(self):
+        frame = tk.Frame(self.nb)
+        self.nb.add(frame, text="Вставить фразу")
+        tk.Label(frame, text="Новая фраза в библиотеку:").pack(anchor="w", padx=6, pady=4)
+        self.phrase_entry = tk.Entry(frame)
+        self.phrase_entry.pack(fill="x", padx=6)
+        self.phrase_entry.bind("<Return>", lambda e: self._add_phrase())
+        tk.Button(frame, text="Добавить в библиотеку", command=self._add_phrase).pack(pady=4)
+        tk.Label(frame, text="Клик по фразе — вставить в текст на место курсора.").pack(anchor="w", padx=6)
+        self.phrase_list = tk.Listbox(frame, height=14)
+        self.phrase_list.pack(fill="both", expand=True, padx=6, pady=4)
+        self.phrase_list.bind("<Double-Button-1>", lambda e: self._insert_phrase())
+        self._refresh_phrase_list()
+
+    def _build_tab_lib(self):
+        frame = tk.Frame(self.nb)
+        self.nb.add(frame, text="Библиотека")
+        tk.Label(frame, text="Библиотека фраз (2x клик — правка, кнопка — удалить)").pack(anchor="w", padx=6, pady=4)
+        self.lib_list = tk.Listbox(frame, exportselection=False)
+        self.lib_list.pack(fill="both", expand=True, padx=6, pady=4)
+        self.lib_list.bind("<Double-Button-1>", self._edit_lib_item)
+        tk.Button(frame, text="Удалить выбранное", command=self._del_lib_item).pack(pady=2)
+        self._refresh_lib_list()
+
+    # --- категории ------------------------------------------------------
+
+    def _refresh_categories(self):
+        for b in self.cat_btns:
+            b.destroy()
+        self.cat_btns = []
+        counts = {}
+        for idx, c in self.marks.items():
+            cname = self.cats[idx]["name"] if idx < len(self.cats) else "?"
+            counts[cname] = counts.get(cname, 0) + 1
+        for i, c in enumerate(self.cats):
+            hot = str(i + 1) if i < 9 else ""
+            label = "%s%s [%d]" % (("%s. " % hot) if hot else "", c["name"], counts.get(c["name"], 0))
+            if i == self.active_cat:
+                label = "> " + label
+            b = tk.Button(self.cat_frame, text=label, bg=c["color"],
+                          anchor="w", command=lambda k=i: self._select_cat(k))
+            b.bind("<Button-3>", lambda e, k=i: self._cat_menu(e, k))
+            b.pack(fill="x", pady=1)
+            self.cat_btns.append(b)
+
+    def _select_cat(self, k):
+        self.active_cat = k
+        self._refresh_categories()
+
+    def _cat_menu(self, event, k):
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Переименовать", command=lambda: self._rename_category(k))
+        menu.add_command(label="Сменить цвет", command=lambda: self._set_cat_color(k))
+        menu.add_command(label="Удалить категорию", command=lambda: self._remove_category(k))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _new_category(self):
+        name = simpledialog.askstring("Новая категория", "Название:", parent=self.root)
+        if not name or not name.strip():
+            return
+        self.cats.append({"name": name.strip(), "color": PALETTE[len(self.cats) % len(PALETTE)]})
+        self._save_settings()
+        self._refresh_categories()
+
+    def _rename_category(self, k):
+        name = simpledialog.askstring("Переименовать", "Новое название:",
+                                      initialvalue=self.cats[k]["name"], parent=self.root)
+        if name and name.strip():
+            self.cats[k]["name"] = name.strip()
+            self._save_settings()
+            self._refresh_categories()
+
+    def _set_cat_color(self, k):
+        color = simpledialog.askstring("Цвет", "HEX-код цвета:",
+                                       initialvalue=self.cats[k]["color"], parent=self.root)
+        if not color or not color.strip():
+            return
+        color = color.strip()
+        if not re.match(r"^#[0-9A-Fa-f]{6}$", color):
+            # Невалидный цвет уронил бы tag_configure при отрисовке меток.
+            messagebox.showerror("Цвет", "Нужен HEX-код вида #RRGGBB.", parent=self.root)
+            return
+        self.cats[k]["color"] = color
+        self._save_settings()
+        self._refresh_categories()
+
+    def _remove_category(self, k):
+        if len(self.cats) <= 1:
+            messagebox.showinfo("Категории", "Последнюю категорию удалить нельзя.", parent=self.root)
+            return
+        name = self.cats[k]["name"]
+        if not messagebox.askyesno("Удалить категорию", "Удалить «%s»? Все её метки снимутся." % name,
+                                   parent=self.root):
+            return
+        rem = [i for i, ci in self.marks.items() if ci == k]
+        for i in rem:
+            del self.marks[i]
+        self.pairs = [pr for pr in self.pairs if pr[0] not in rem and pr[1] not in rem]
+        self.marks = {i: (ci if ci < k else ci - 1) for i, ci in self.marks.items()}
+        del self.cats[k]
+        if self.active_cat >= len(self.cats):
+            self.active_cat = max(0, len(self.cats) - 1)
+        self._save_settings()
+        self._render_marks()
+        self._refresh_report()
+        self._refresh_categories()
+
+    # --- загрузка текста -------------------------------------------------
+
+    def _open_file(self):
+        path = filedialog.askopenfilename(title="Открыть .txt",
+                                          filetypes=[("Текст", "*.txt"), ("Все файлы", "*.*")],
+                                          initialdir=str(QUEUE_DIR if QUEUE_DIR.exists() else BASE_DIR))
+        if not path:
+            return
+        try:
+            text = read_text_file(path)
+        except Exception as exc:
+            messagebox.showerror("Открыть файл", str(exc), parent=self.root)
+            return
+        self._load_text(text, Path(path))
+
+    def _paste_text(self):
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            messagebox.showinfo("Вставить текст", "Буфер пуст.", parent=self.root)
+            return
+        if not text.strip():
+            messagebox.showinfo("Вставить текст", "Буфер пуст.", parent=self.root)
+            return
+        self._load_text(text, None)
+
+    def _next_queue(self):
+        files = sorted(p for p in QUEUE_DIR.glob("*.txt")) if QUEUE_DIR.exists() else []
+        if not files:
+            messagebox.showinfo("Очередь", "data\\texts пуст — положите туда .txt файлы.", parent=self.root)
+            return
+        path = files[0]
+        try:
+            text = read_text_file(path)
+        except Exception as exc:
+            messagebox.showerror("Очередь", str(exc), parent=self.root)
+            return
+        self._load_text(text, path)
+
+    def _load_text(self, text, path):
+        self._push_undo()
+        self.words, self.spans = [], []
+        for m in re.finditer(r"\S+", text):
+            self.words.append(m.group(0))
+            self.spans.append((m.start(), m.end()))
+        self.marks, self.pairs = {}, []
+        self.undo_stack = []
+        self.pending_pair = None
+        self.current_path = path
+        self.current_verdict = None
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.text.tag_configure("pair", underline=True)
+        if path is not None:
+            m, p = load_marks(path.name)
+            if m or p:
+                self.marks, self.pairs = m, p
+                verdict = load_labels().get(path.name)
+                self.current_verdict = verdict
+        self._render_marks()
+        self._refresh_report()
+        self._refresh_categories()
+        self._update_queue_label()
+        self.nb.select(0)
+
+    def _update_queue_label(self):
+        n = len(list(QUEUE_DIR.glob("*.txt"))) if QUEUE_DIR.exists() else 0
+        name = self.current_path.name if self.current_path else "—"
+        self.queue_label.config(text="%d файлов в очереди (положите .txt в data\\texts) · сейчас: %s%s" % (
+            n, name, (" [%s]" % self.current_verdict) if self.current_verdict else ""))
+
+    # --- разметка ---------------------------------------------------------
+
+    def _char_index(self, widget_index):
+        try:
+            n = int(self.text.count("1.0", widget_index)[0])
+        except Exception:
+            n = 0
+        return n
+
+    def _word_at(self, x, y):
+        try:
+            idx = self._char_index(self.text.index("@%d,%d" % (x, y)))
+        except Exception:
+            return None
+        pos = bisect_right([s for s, e in self.spans], idx) - 1
+        if 0 <= pos < len(self.spans):
+            s, e = self.spans[pos]
+            if s <= idx < e:
+                return pos
+        return None
+
+    def _push_undo(self):
+        self.undo_stack.append((dict(self.marks), list(self.pairs)))
+        if len(self.undo_stack) > 200:
+            self.undo_stack.pop(0)
+
+    def _on_click(self, event):
+        self.text.mark_set("insert", "@%d,%d" % (event.x, event.y))
+        w = self._word_at(event.x, event.y)
+        if w is None:
+            return
+        if self.opt_click_word.get():
+            self._toggle_mark(w)
+
+    def _on_ctrl_click(self, event):
+        w = self._word_at(event.x, event.y)
+        if w is None:
+            return
+        self._unmark_word(w)
+        return "break"
+
+    def _on_right_click(self, event):
+        w = self._word_at(event.x, event.y)
+        if w is None:
+            return
+        if w not in self.marks:
+            return
+        if self._pair_first is None:
+            self._pair_first = w
+            self._flash_status("Выбрано 1-е слово пары: «%s» — правый клик по второму" % self.words[w])
+        else:
+            self._push_undo()
+            a, b = sorted((self._pair_first, w))
+            if a != b and (a, b) not in self.pairs:
+                self.pairs.append((a, b))
+            self._pair_first = None
+            self._render_marks()
+            self._refresh_report()
+
+    def _on_escape(self, event=None):
+        self._pair_first = None
+
+    def _toggle_mark(self, w):
+        self._push_undo()
+        if w in self.marks:
+            del self.marks[w]
+            self.pairs = [pr for pr in self.pairs if w not in pr]
+        else:
+            self.marks[w] = self.active_cat
+        self._render_marks()
+        self._refresh_report()
+
+    def _unmark_word(self, w):
+        if w in self.marks:
+            self._push_undo()
+            del self.marks[w]
+            self.pairs = [pr for pr in self.pairs if w not in pr]
+            self._render_marks()
+            self._refresh_report()
+
+    def _link_pair_btn(self):
+        marked = sorted(self.marks)
+        if self._pair_first is not None and self._pair_first in self.marks:
+            others = [i for i in marked if i != self._pair_first]
+            if others:
+                self._push_undo()
+                a, b = sorted((self._pair_first, min(others, key=lambda i: abs(i - self._pair_first))))
+                if (a, b) not in self.pairs:
+                    self.pairs.append((a, b))
+                self._pair_first = None
+                self._render_marks()
+                self._refresh_report()
+        elif len(marked) >= 2:
+            self._push_undo()
+            pr = (marked[-2], marked[-1])
+            if pr not in self.pairs:
+                self.pairs.append(pr)
+            self._render_marks()
+            self._refresh_report()
+        else:
+            self._flash_status("Нужно хотя бы два размеченных слова")
+
+    def _unlink_last_pair(self):
+        if self.pairs:
+            self._push_undo()
+            self.pairs.pop()
+            self._render_marks()
+            self._refresh_report()
+
+    def _line_range(self):
+        i = self.text.index("insert")
+        line = int(i.split(".")[0])
+        return "%d.0" % line, "%d.end" % line
+
+    def _mark_line(self):
+        s, e = self._line_range()
+        self._mark_range(s, e)
+
+    def _mark_stanza(self):
+        line = int(self.text.index("insert").split(".")[0])
+        top = line
+        while top > 1 and self.text.get("%d.0" % (top - 1), "%d.end" % (top - 1)).strip():
+            top -= 1
+        bottom = line
+        last = int(self.text.index("end-1c").split(".")[0])
+        while bottom < last and self.text.get("%d.0" % (bottom + 1), "%d.end" % (bottom + 1)).strip():
+            bottom += 1
+        self._mark_range("%d.0" % top, "%d.end" % bottom)
+
+    def _mark_range(self, s, e):
+        """s, e — виджет-индексы ('строка.столбец' / 'строка.end').
+        Метит все слова, пересекающие диапазон: сравнение идёт по символьным
+        офсетам, а не по строковым индексам Text."""
+        try:
+            sc = self._char_index(self.text.index(s))
+            ec = self._char_index(self.text.index(e))
+        except Exception:
+            return
+        new = [i for i, (ws, we) in enumerate(self.spans)
+               if ws < ec and we > sc and i not in self.marks]
+        if not new:
+            return
+        self._push_undo()
+        for i in new:
+            self.marks[i] = self.active_cat
+        self._render_marks()
+        self._refresh_report()
+
+    def _to_linecol(self, char_index):
+        """Символьный офсет -> строковый индекс Text 'строка.столбец'.
+        Возвращает ИМЕННО строку: tag_add/mark_set/see кортежи не принимают."""
+        text = self.text.get("1.0", "end-1c")
+        line = text.count("\n", 0, char_index) + 1
+        col = char_index - (text.rfind("\n", 0, char_index) + 1)
+        return "%d.%d" % (line, col)
+
+    def _undo(self):
+        if not self.undo_stack:
+            return
+        self.marks, self.pairs = self.undo_stack.pop()
+        self._render_marks()
+        self._refresh_report()
+
+    _cat_tag_prefix = "cat_"
+
+    def _render_marks(self):
+        for tag in list(self.text.tag_names()):
+            if tag.startswith("cat_") or tag == "pair":
+                self.text.tag_delete(tag)
+        for k, c in enumerate(self.cats):
+            t = "cat_%d" % k
+            self.text.tag_configure(t, background=c["color"])
+        for i, k in self.marks.items():
+            if i < len(self.spans):
+                s, e = self.spans[i]
+                self.text.tag_add("cat_%d" % k, self._to_linecol(s), self._to_linecol(e))
+        self.text.tag_configure("pair", underline=True)
+        for a, b in self.pairs:
+            for i in (a, b):
+                if i < len(self.spans):
+                    s, e = self.spans[i]
+                    self.text.tag_add("pair", self._to_linecol(s), self._to_linecol(e))
+        self._refresh_categories()
+
+    def _refresh_report(self):
+        self.report.delete(0, "end")
+        self.report_items = []
+        self.report_labels = []
+        items = []
+        for i in sorted(self.marks):
+            ci = self.marks[i]
+            cname = self.cats[ci]["name"] if ci < len(self.cats) else "?"
+            # индекс мог устареть (текст отредактировали, marks из json) —
+            # выход за границы слов не должен ронять отчёт
+            wtext = self.words[i] if i < len(self.words) else "?"
+            items.append(("mark", i, "%s: %s" % (cname, wtext)))
+        for a, b in self.pairs:
+            wa = self.words[a] if a < len(self.words) else "?"
+            wb = self.words[b] if b < len(self.words) else "?"
+            items.append(("pair", (a, b), "пара: %s — %s" % (wa, wb)))
+        for kind, key, label in items:
+            self.report.insert("end", label)
+            self.report_items.append((kind, key))
+            self.report_labels.append(label)
+        self._refresh_review_view()
+        self._update_queue_label()
+
+    def _report_index(self, event):
+        try:
+            pos = self.report.nearest(event.y)
+            if 0 <= pos < len(self.report_items):
+                return pos
+        except Exception:
+            pass
+        return None
+
+    def _report_jump(self, event):
+        pos = self._report_index(event)
+        if pos is None:
+            return
+        kind, key = self.report_items[pos]
+        i = key if kind == "mark" else key[0]
+        if i < len(self.spans):
+            s, e = self.spans[i]
+            self.text.mark_set("insert", self._to_linecol(s))
+            self.text.see(self._to_linecol(s))
+
+    def _report_del(self, event):
+        pos = self._report_index(event)
+        if pos is None:
+            return
+        kind, key = self.report_items[pos]
+        self._push_undo()
+        if kind == "mark":
+            del self.marks[key]
+            self.pairs = [pr for pr in self.pairs if key not in pr]
+        else:
+            if key in self.pairs:
+                self.pairs.remove(key)
+        self._render_marks()
+        self._refresh_report()
+        return "break"
+
+    def _clear_selected_report(self):
+        pos = self.report.curselection()
+        if not pos:
+            return
+        kind, key = self.report_items[pos[0]]
+        self._push_undo()
+        if kind == "mark":
+            del self.marks[key]
+            self.pairs = [pr for pr in self.pairs if key not in pr]
+        else:
+            if key in self.pairs:
+                self.pairs.remove(key)
+        self._render_marks()
+        self._refresh_report()
+
+    # --- сохранение и вердикты -------------------------------------------
+
+    def _save_marks(self):
+        if not self.words:
+            return
+        if self.current_path is None:
+            verdict = "на разбор"
+            folder = VERDICT_DIRS[verdict]
+            folder.mkdir(parents=True, exist_ok=True)
+            name = unique_name(folder, "вставка_%s.txt" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+            target = folder / name
+            target.write_text(self.text.get("1.0", "end-1c"), encoding="utf-8")
+            self.current_path = target
+            self.current_verdict = verdict
+            upsert_label(name, verdict)
+            self._collect_phrases()
+            save_marks(name, self.marks, self.pairs)
+            self._flash_status("Сохранено: %s → %s" % (name, verdict))
+            self._update_counters()
+            return
+        name = self.current_path.name
+        if self.current_verdict is None:
+            verdict = "на разбор"
+            target_dir = VERDICT_DIRS[verdict]
+            target_dir.mkdir(parents=True, exist_ok=True)
+            new_name = unique_name(target_dir, name)
+            shutil.move(str(self.current_path), str(target_dir / new_name))
+            name = new_name
+            self.current_path = target_dir / new_name
+            self.current_verdict = verdict
+            upsert_label(name, verdict)
+        self._collect_phrases()
+        save_marks(name, self.marks, self.pairs)
+        self._flash_status("Разметка сохранена: %s" % name)
+        self._update_queue_label()
+
+    def _collect_phrases(self):
+        if not self.marks:
+            return
+        idxs = sorted(self.marks)
+        groups = []
+        cur = [idxs[0]]
+        for i in idxs[1:]:
+            if i == cur[-1] + 1:
+                cur.append(i)
+            else:
+                groups.append(cur)
+                cur = [i]
+        groups.append(cur)
+        changed = False
+        for g in groups:
+            phrase = " ".join(self.words[i] for i in g if i < len(self.words)).strip()
+            if phrase and phrase not in self.library:
+                self.library.append(phrase)
+                changed = True
+        if changed:
+            save_library(self.library)
+            self._refresh_lib_list()
+            self._refresh_phrase_list()
+
+    def _set_verdict(self, verdict, text=None):
+        if text is None:
+            text = self.text.get("1.0", "end-1c")
+        if not text.strip():
+            self._flash_status("нет текста — вердикт не к чему")
+            return
+        if self.current_path is not None:
+            # Есть открытый файл (очередь/база): переносим ЕГО, без копии-дубля.
+            old = self.current_path
+            old_verdict = self.current_verdict
+            try:
+                if old_verdict == verdict and (LABELED_DIR / verdict) in old.parents:
+                    # Повторный вердикт для того же текста — перезаписываем,
+                    # не дублируем.
+                    old.write_text(text, encoding="utf-8")
+                else:
+                    new_name = unique_name(VERDICT_DIRS[verdict], old.name)
+                    target = VERDICT_DIRS[verdict] / new_name
+                    shutil.move(str(old), str(target))
+                    target.write_text(text, encoding="utf-8")
+                    drop_label(old.name)
+                    upsert_label(new_name, verdict)
+                    old_marks = load_marks(old.name)
+                    if old_marks[0] or old_marks[1]:
+                        save_marks(new_name, old_marks[0], old_marks[1])
+                    self.current_path = target
+                    self.current_verdict = verdict
+            except Exception as exc:
+                messagebox.showerror("Вердикт", str(exc), parent=self.root)
+                return
+        else:
+            # Вставленный текст без файла — пишем в базу как новую запись.
+            self._write_to_base(text, verdict)
+        self.text.delete("1.0", "end")
+        self.words, self.spans = [], []
+        self.marks, self.pairs = {}, []
+        self.current_path = None
+        self.current_verdict = None
+        self._render_marks()
+        self._refresh_report()
+        self._update_counters()
+        self._refresh_base_if_open()
+        self._flash_status("→ %s: сохранено в базу" % verdict)
+
+    def _write_to_base(self, text, verdict):
+        folder = VERDICT_DIRS[verdict]
+        folder.mkdir(parents=True, exist_ok=True)
+        # Имя сначала согласуем с unique_name, и В ЭТО ЖЕ имя пишем метку —
+        # иначе при совпадении имён в labels.csv попадало несуществующее имя.
+        name = unique_name(folder, "вставка_%s.txt" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+        (folder / name).write_text(text, encoding="utf-8")
+        upsert_label(name, verdict)
+        return name
+
+    def _clip_to_base(self, verdict):
+        if self.clip_pending is None:
+            return
+        self._write_to_base(self.clip_pending, verdict)
+        self.clip_pending = None
+        self._close_clip_popup()
+        self._update_counters()
+        self._refresh_base_if_open()
+
+    def _clip_to_editor(self):
+        if self.clip_pending is None:
+            return
+        self._load_text(self.clip_pending, None)
+        self.clip_pending = None
+        self._close_clip_popup()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _close_clip_popup(self):
+        if self.clip_popup is not None:
+            try:
+                self.clip_popup.destroy()
+            except Exception:
+                pass
+            self.clip_popup = None
+
+    # --- буфер обмена ------------------------------------------------------
+
+    def _clip_loop(self):
+        if self.opt_clip.get():
+            try:
+                clip = self.root.clipboard_get()
+            except Exception:
+                clip = ""
+            if clip and clip != self.last_clip:
+                self.last_clip = clip
+                if not is_path_like(clip):
+                    self._show_clip_popup(clip)
+        self._clip_after = self.root.after(700, self._clip_loop)
+
+    def _manual_clip(self):
+        try:
+            clip = self.root.clipboard_get()
+        except Exception:
+            clip = ""
+        if not clip.strip():
+            messagebox.showinfo("↯ буфер", "Буфер пуст.", parent=self.root)
+            return
+        self._show_clip_popup(clip, force=True)
+
+    def _show_clip_popup(self, text, force=False):
+        if not force and is_path_like(text):
+            return
+        if self.clip_popup is not None:
+            self.clip_pending = text
+            try:
+                self.clip_popup.preview.delete("1.0", "end")
+                self.clip_popup.preview.insert("1.0", text[:600])
+            except Exception:
+                self.clip_popup = None
+            if self.clip_popup is None:
+                self._make_clip_popup(text)
+            return
+        self.clip_pending = text
+        self._make_clip_popup(text)
+
+    def _make_clip_popup(self, text):
+        win = tk.Toplevel(self.root)
+        win.title("Новый текст в буфере")
+        win.attributes("-topmost", True)
+        win.geometry("620x340")
+        tk.Label(win, text="Новый текст в буфере — куда?", font=("TkDefaultFont", 11, "bold")).pack(anchor="w", padx=8, pady=6)
+        preview = tk.Text(win, height=10, wrap="word", font=("Consolas", 10))
+        preview.pack(fill="both", expand=True, padx=8)
+        preview.insert("1.0", text[:600])
+        win.preview = preview
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=8)
+        for v in VERDICTS:
+            tk.Button(row, text=v, bg=VERDICT_COLORS[v],
+                      command=lambda vv=v: self._clip_to_base(vv)).pack(side="left", padx=3)
+        tk.Button(row, text="Разметить сейчас", command=self._clip_to_editor).pack(side="left", padx=8)
+        tk.Button(row, text="Игнор (Esc)", command=self._close_clip_popup).pack(side="left", padx=3)
+        win.bind("<Escape>", lambda e: self._close_clip_popup())
+        self.clip_popup = win
+
+    # --- счётчики и База ---------------------------------------------------
+
+    def _count_dir(self, verdict):
+        d = VERDICT_DIRS[verdict]
+        return len(list(d.glob("*.txt"))) if d.exists() else 0
+
+    def _update_counters(self):
+        counts = {v: self._count_dir(v) for v in VERDICTS}
+        for v in VERDICTS:
+            self.verdict_btns[v].config(text=v)
+            self.verdict_counts[v].config(text="%d %s" % (counts[v], v))
+        n = counts["на разбор"]
+        if n > 0:
+            self.base_btn.config(text="База [%d]" % n, bg=VERDICT_COLORS["на разбор"])
+        else:
+            self.base_btn.config(text="База", bg=accent_color(self.var_warmth.get()))
+        self._update_queue_label()
+
+    def _counter_loop(self):
+        self._update_counters()
+        self._counter_after = self.root.after(1000, self._counter_loop)
+
+    def _base_alive(self):
+        """Окно «База» живо? После destroy() winfo_exists() бросает TclError —
+        гасим его и считаем окно закрытым."""
+        if self.base_win is None:
+            return False
+        try:
+            return bool(self.base_win.winfo_exists())
+        except Exception:
+            self.base_win = None
+            return False
+
+    def _refresh_base_if_open(self):
+        if self._base_alive():
+            self._base_fill_list()
+
+    def _open_base(self):
+        if self._base_alive():
+            self.base_win.lift()
+            self._base_fill_list()
+            self._reports_fill()
+            return
+        self.base_win = None
+        win = tk.Toplevel(self.root)
+        win.title("База — вердикты и файлы")
+        win.geometry("1000x680")
+        self.base_win = win
+
+        self.base_nb = ttk.Notebook(win)
+        self.base_nb.pack(fill="both", expand=True, padx=4, pady=4)
+        files_tab = tk.Frame(self.base_nb)
+        self.base_nb.add(files_tab, text="Файлы")
+        reports_tab = tk.Frame(self.base_nb)
+        self.base_nb.add(reports_tab, text="Отчёты")
+
+        # --- строка поиска (подстрока в тексте файла, регистронезависимо)
+        srow = tk.Frame(files_tab)
+        srow.pack(fill="x", padx=6, pady=4)
+        tk.Label(srow, text="Поиск по тексту:").pack(side="left")
+        if self.base_search_var is None:
+            self.base_search_var = tk.StringVar(value="")
+        self.base_search_entry = tk.Entry(srow, textvariable=self.base_search_var, width=30)
+        self.base_search_entry.pack(side="left", padx=4)
+        self.base_search_entry.bind("<Return>", lambda e: self._base_fill_list())
+        tk.Button(srow, text="Найти", command=self._base_fill_list).pack(side="left", padx=2)
+        tk.Button(srow, text="Сброс", command=self._base_search_reset).pack(side="left", padx=2)
+        self.base_search_info = tk.Label(srow, text="")
+        self.base_search_info.pack(side="left", padx=8)
+
+        row = tk.Frame(files_tab)
+        row.pack(fill="x", padx=6, pady=2)
+        self.base_filter = tk.StringVar(value="все")
+        for v in ["все"] + VERDICTS:
+            tk.Radiobutton(row, text=v, value=v, variable=self.base_filter,
+                           command=self._base_fill_list).pack(side="left", padx=4)
+        self.base_counts = tk.Label(row, text="")
+        self.base_counts.pack(side="right")
+
+        cols = tk.Frame(files_tab)
+        cols.pack(fill="both", expand=True, padx=6)
+        self.base_list = tk.Listbox(cols, width=36, exportselection=False,
+                                    font=self._list_font())
+        self.base_list.pack(side="left", fill="y")
+        self.base_list.bind("<<ListboxSelect>>", lambda e: self._base_show())
+        self.base_text = tk.Text(cols, wrap="word", font=self._text_font())
+        self.base_text.pack(side="left", fill="both", expand=True, padx=6)
+
+        bot = tk.Frame(files_tab)
+        bot.pack(fill="x", padx=6, pady=(4, 2))
+        tk.Button(bot, text="Сохранить правку", command=self._base_save_edit).pack(side="left", padx=2)
+        tk.Button(bot, text="Открыть в редакторе", command=self._base_open_editor).pack(side="left", padx=2)
+        for v in VERDICTS:
+            tk.Button(bot, text="→ %s" % v, bg=VERDICT_COLORS[v],
+                      command=lambda vv=v: self._base_move(vv)).pack(side="left", padx=2)
+        tk.Label(bot, text="свой:").pack(side="left", padx=(8, 2))
+        self.base_custom_var = tk.StringVar(value="")
+        self.base_custom_box = ttk.Combobox(bot, textvariable=self.base_custom_var,
+                                            values=self._verdict_choices(), width=14)
+        self.base_custom_box.pack(side="left")
+        tk.Button(bot, text="→ свой", command=self._base_custom_verdict).pack(side="left", padx=2)
+
+        bot2 = tk.Frame(files_tab)
+        bot2.pack(fill="x", padx=6, pady=(0, 4))
+        tk.Button(bot2, text="Импорт папки…", command=self._import_folder).pack(side="left", padx=2)
+        tk.Button(bot2, text="Подключить датасет…", command=self._import_dataset).pack(side="left", padx=2)
+        tk.Button(bot2, text="Удалить", command=self._base_delete).pack(side="right", padx=2)
+
+        # --- вкладка «Отчёты»
+        rrow = tk.Frame(reports_tab)
+        rrow.pack(fill="both", expand=True, padx=6, pady=4)
+        self.base_reports_list = tk.Listbox(rrow, width=38, exportselection=False,
+                                            font=self._list_font())
+        self.base_reports_list.pack(side="left", fill="y")
+        self.base_reports_list.bind("<<ListboxSelect>>", lambda e: self._reports_show())
+        self.base_report_view = tk.Text(rrow, wrap="word", font=self._text_font())
+        self.base_report_view.pack(side="left", fill="both", expand=True, padx=6)
+        rbot = tk.Frame(reports_tab)
+        rbot.pack(fill="x", padx=6, pady=(0, 4))
+        tk.Button(rbot, text="Копировать в буфер", command=self._reports_copy).pack(side="left", padx=2)
+        tk.Button(rbot, text="Экспорт заново…", command=self._reports_export_again).pack(side="left", padx=2)
+        tk.Button(rbot, text="Удалить отчёт", command=self._reports_delete).pack(side="right", padx=2)
+
+        self._base_fill_list()
+        self._reports_fill()
+        self._apply_widget_theme()
+
+    # --- поиск в Базе ------------------------------------------------------
+
+    def _base_search_reset(self):
+        if self.base_search_var is not None:
+            self.base_search_var.set("")
+        self._base_fill_list()
+
+    def _base_read_cached(self, path):
+        """Читает текст файла с кэшем по mtime (поиск не перечитывает одно и то же)."""
+        try:
+            mtime = path.stat().st_mtime
+        except Exception:
+            return ""
+        key = str(path)
+        hit = self._base_text_cache.get(key)
+        if hit is not None and hit[0] == mtime:
+            return hit[1]
+        try:
+            text = read_text_file(path)
+        except Exception:
+            text = ""
+        self._base_text_cache[key] = (mtime, text)
+        return text
+
+    def _base_files(self):
+        flt = self.base_filter.get() if hasattr(self, "base_filter") else "все"
+        query = ""
+        if self.base_search_var is not None:
+            query = self.base_search_var.get().strip().casefold()
+        out = []
+        reg = load_labels()
+        for v in VERDICTS:
+            if flt not in ("все", v):
+                continue
+            d = VERDICT_DIRS[v]
+            if d.exists():
+                for f in sorted(d.glob("*.txt")):
+                    # сначала вердикт (радио), потом поиск по подстроке текста
+                    if query and query not in self._base_read_cached(f).casefold():
+                        continue
+                    out.append((v, f, reg.get(f.name, v)))
+        return out
+
+    def _base_fill_list(self):
+        self.base_list.delete(0, "end")
+        self.base_entries = self._base_files()
+        custom = load_custom_verdicts()
+        for v, f, ver in self.base_entries:
+            prefix = custom.get(f.name) or ver
+            self.base_list.insert("end", "[%s] %s" % (prefix, f.name))
+        counts = {v: self._count_dir(v) for v in VERDICTS}
+        self.base_counts.config(text="ИИ: %d  человек: %d  на разбор: %d  пропуск: %d" % (
+            counts["ИИ"], counts["человек"], counts["на разбор"], counts["пропуск"]))
+        try:
+            query = self.base_search_var.get().strip() if self.base_search_var is not None else ""
+            self.base_search_info.config(text=("найдено: %d" % len(self.base_entries)) if query else "")
+        except Exception:
+            pass
+
+    def _base_current(self):
+        pos = self.base_list.curselection()
+        if not pos or pos[0] >= len(self.base_entries):
+            return None
+        return self.base_entries[pos[0]]
+
+    def _base_show(self):
+        cur = self._base_current()
+        if cur is None:
+            return
+        _, path, _ = cur
+        try:
+            self.base_text.delete("1.0", "end")
+            self.base_text.insert("1.0", self._base_read_cached(path))
+        except Exception as exc:
+            messagebox.showerror("База", str(exc), parent=self.base_win)
+
+    def _base_save_edit(self):
+        cur = self._base_current()
+        if cur is None:
+            return
+        _, path, _ = cur
+        try:
+            path.write_text(self.base_text.get("1.0", "end-1c"), encoding="utf-8")
+        except Exception as exc:
+            messagebox.showerror("База", str(exc), parent=self.base_win)
+            return
+        self._base_text_cache.pop(str(path), None)  # правка -> перечитать поиском
+        self._flash_status("Правка сохранена: %s" % path.name)
+
+    def _base_open_editor(self):
+        cur = self._base_current()
+        if cur is None:
+            return
+        _, path, _ = cur
+        try:
+            text = read_text_file(path)
+        except Exception as exc:
+            messagebox.showerror("База", str(exc), parent=self.base_win)
+            return
+        self._load_text(text, path)
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _base_move(self, verdict):
+        cur = self._base_current()
+        if cur is None:
+            return
+        _, path, _ = cur
+        try:
+            new_name = unique_name(VERDICT_DIRS[verdict], path.name)
+            shutil.move(str(path), str(VERDICT_DIRS[verdict] / new_name))
+            drop_label(path.name)
+            upsert_label(new_name, verdict)
+            old = load_marks(path.name)
+            if old[0] or old[1]:
+                save_marks(new_name, old[0], old[1])
+        except Exception as exc:
+            messagebox.showerror("База", str(exc), parent=self.base_win)
+            return
+        set_custom_verdict(path.name, "")  # старая пометка больше не актуальна
+        self._base_fill_list()
+        self._update_counters()
+        if self.current_path is not None and self.current_path.name == path.name:
+            self.current_path = VERDICT_DIRS[verdict] / new_name
+            self.current_verdict = verdict
+
+    def _base_delete(self):
+        cur = self._base_current()
+        if cur is None:
+            return
+        _, path, _ = cur
+        if not messagebox.askyesno("Удалить", "Удалить %s вместе с разметкой?" % path.name,
+                                   parent=self.base_win):
+            return
+        try:
+            path.unlink()
+        except Exception as exc:
+            messagebox.showerror("База", str(exc), parent=self.base_win)
+            return
+        drop_label(path.name)
+        drop_marks(path.name)
+        set_custom_verdict(path.name, "")
+        self._base_text_cache.pop(str(path), None)
+        self._base_fill_list()
+        self._update_counters()
+
+    # --- свой вердикт -------------------------------------------------------
+
+    def _verdict_choices(self):
+        """Значения для автодополнения вердикта: 4 стандартных + свои."""
+        return list(VERDICTS) + [v for v in self.custom_verdicts if v not in VERDICTS]
+
+    def _remember_custom_verdict(self, verdict):
+        verdict = (verdict or "").strip()
+        if verdict and verdict not in self.custom_verdicts and verdict not in VERDICTS:
+            self.custom_verdicts.append(verdict)
+            self._save_settings()
+
+    def _remember_comment(self, comment):
+        """Запоминает непустой комментарий рецензента в историю (10, дедуп).
+        Комментарий и вердикт — разные сущности, здесь только комментарий."""
+        c = (comment or "").strip()
+        if not c:
+            return
+        self.reviewer_comments = add_comment_history(self.reviewer_comments, c,
+                                                     limit=10)
+
+    def _base_custom_verdict(self):
+        """Применить введённый вручную вердикт к выбранному файлу Базы."""
+        cur = self._base_current()
+        if cur is None:
+            return
+        _, path, _ = cur
+        val = (self.base_custom_var.get() or "").strip()
+        if not val:
+            return
+        if val in VERDICTS:
+            self._base_move(val)
+            return
+        self._remember_custom_verdict(val)
+        set_custom_verdict(path.name, val)
+        try:
+            self.base_custom_box.configure(values=self._verdict_choices())
+        except Exception:
+            pass
+        self._base_fill_list()
+        self._flash_status("Свой вердикт: %s — %s" % (path.name, val))
+
+    # --- подключение датасета ------------------------------------------------
+
+    def _import_dataset(self):
+        """«Подключить датасет…»: папка с .txt -> очередь или база, с дедупом."""
+        start = self.var_dataset_dir.get() or DEFAULT_DATASET_DIR
+        parent = self.base_win if self._base_alive() else self.root
+        src = filedialog.askdirectory(title="Папка датасета (.txt)", initialdir=start,
+                                      parent=parent)
+        if not src:
+            return
+        files = sorted(Path(src).rglob("*.txt"))
+        if not files:
+            messagebox.showinfo("Датасет", "В папке не найдено .txt файлов.", parent=parent)
+            return
+        ask = tk.Toplevel(parent)
+        ask.title("Подключение датасета")
+        ask.attributes("-topmost", True)
+        tk.Label(ask, text="Найдено .txt файлов: %d" % len(files),
+                 font=("TkDefaultFont", 11, "bold")).pack(padx=12, pady=6)
+        tk.Label(ask, text="Вердикт по умолчанию:").pack(anchor="w", padx=12)
+        var = tk.StringVar(value="на разбор")
+        for v in VERDICTS:
+            tk.Radiobutton(ask, text=v, value=v, variable=var).pack(anchor="w", padx=20)
+        tk.Label(ask, text="Куда копировать:").pack(anchor="w", padx=12, pady=(6, 0))
+        where = tk.StringVar(value="queue")
+        tk.Radiobutton(ask, text="в очередь разметки (data\\texts)",
+                       value="queue", variable=where).pack(anchor="w", padx=20)
+        tk.Radiobutton(ask, text="сразу в базу (data\\labeled\\<вердикт>)",
+                       value="labeled", variable=where).pack(anchor="w", padx=20)
+
+        def go():
+            verdict = var.get()
+            to_queue = where.get() == "queue"
+            ask.destroy()
+            dest = "data\\texts (очередь)" if to_queue else "data\\labeled\\%s" % verdict
+            if not messagebox.askyesno(
+                    "Подключение датасета",
+                    "Скопировать %d файлов из\n%s\nв %s?\nДубли (по тексту) будут пропущены." % (
+                        len(files), src, dest), parent=parent):
+                return
+            copied, skipped, total = import_dataset_files(src, verdict, to_queue)
+            messagebox.showinfo(
+                "Датасет",
+                "Скопировано: %d\nПропущено дублей: %d\nВсего найдено .txt: %d" % (
+                    copied, skipped, total), parent=parent)
+            self._base_fill_list()
+            self._update_counters()
+            self._flash_status("Датасет: скопировано %d, дублей %d" % (copied, skipped))
+
+        tk.Button(ask, text="Подключить", command=go).pack(pady=8)
+
+    # --- отчёты в Базе -------------------------------------------------------
+
+    def _reports_fill(self):
+        if self.base_reports_list is None:
+            return
+        try:
+            if not self.base_reports_list.winfo_exists():
+                return
+        except Exception:
+            return
+        self.base_reports_list.delete(0, "end")
+        self.base_reports_entries = load_reports()
+        for rec in self.base_reports_entries:
+            self.base_reports_list.insert("end", "%s — %s [%s]" % (
+                rec.get("title") or rec.get("slug"), rec.get("author") or "—",
+                rec.get("verdict") or "?"))
+
+    def _reports_current(self):
+        if self.base_reports_list is None:
+            return None
+        pos = self.base_reports_list.curselection()
+        if not pos or pos[0] >= len(self.base_reports_entries):
+            return None
+        return self.base_reports_entries[pos[0]]
+
+    def _reports_show(self):
+        rec = self._reports_current()
+        if rec is None or self.base_report_view is None:
+            return
+        try:
+            self.base_report_view.delete("1.0", "end")
+            self.base_report_view.insert("1.0", rec.get("review") or rec.get("social") or "")
+        except Exception:
+            pass
+
+    def _reports_copy(self):
+        rec = self._reports_current()
+        if rec is None:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(rec.get("review") or rec.get("social") or "")
+            self._flash_status("Рецензия скопирована в буфер")
+        except Exception:
+            pass
+
+    def _reports_export_again(self):
+        rec = self._reports_current()
+        if rec is None:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            initialfile=(rec.get("slug") or "рецензия") + ".txt",
+            filetypes=[("Текст", "*.txt")])
+        if not path:
+            return
+        Path(path).write_text(rec.get("review") or "", encoding="utf-8")
+        self._flash_status("Рецензия сохранена: %s" % Path(path).name)
+
+    def _reports_delete(self):
+        rec = self._reports_current()
+        if rec is None:
+            return
+        if not messagebox.askyesno("Удалить отчёт",
+                                   "Удалить рецензию «%s»?" % (rec.get("title") or rec.get("slug")),
+                                   parent=self.base_win):
+            return
+        drop_report(rec.get("slug"))
+        self._reports_fill()
+        if self.base_report_view is not None:
+            try:
+                self.base_report_view.delete("1.0", "end")
+            except Exception:
+                pass
+
+    def _import_folder(self):
+        src = filedialog.askdirectory(title="Папка с .txt для импорта", parent=self.base_win)
+        if not src:
+            return
+        ask = tk.Toplevel(self.base_win)
+        ask.title("Импорт папки — вердикт по умолчанию")
+        ask.attributes("-topmost", True)
+        tk.Label(ask, text="Вердикт по умолчанию для всех файлов папки:").pack(padx=10, pady=6)
+        var = tk.StringVar(value="на разбор")
+        for v in VERDICTS:
+            tk.Radiobutton(ask, text=v, value=v, variable=var).pack(anchor="w", padx=16)
+        def go():
+            verdict = var.get()
+            ask.destroy()
+            n = 0
+            for f in sorted(Path(src).glob("*.txt")):
+                try:
+                    text = read_text_file(f)
+                except Exception:
+                    continue
+                if not text.strip():
+                    continue
+                name = unique_name(VERDICT_DIRS[verdict], f.name)
+                (VERDICT_DIRS[verdict] / name).write_text(text, encoding="utf-8")
+                upsert_label(name, verdict)
+                n += 1
+            self._base_fill_list()
+            self._update_counters()
+            messagebox.showinfo("Импорт папки", "Импортировано файлов: %d → %s" % (n, verdict),
+                                parent=self.base_win)
+        tk.Button(ask, text="Импортировать", command=go).pack(pady=6)
+
+    # --- библиотека -------------------------------------------------------
+
+    def _refresh_lib_list(self):
+        self.lib_list.delete(0, "end")
+        for p in self.library:
+            self.lib_list.insert("end", p)
+
+    def _refresh_phrase_list(self):
+        self.phrase_list.delete(0, "end")
+        for p in self.library:
+            self.phrase_list.insert("end", p)
+
+    def _add_phrase(self):
+        val = self.phrase_entry.get().strip()
+        if val and val not in self.library:
+            self.library.append(val)
+            save_library(self.library)
+            self._refresh_lib_list()
+            self._refresh_phrase_list()
+        self.phrase_entry.delete(0, "end")
+
+    def _insert_phrase(self):
+        pos = self.phrase_list.curselection()
+        if not pos:
+            return
+        phrase = self.library[pos[0]]
+        try:
+            self.text.insert("insert", phrase + " ")
+            self._rebuild_after_insert()
+        except Exception:
+            pass
+
+    def _rebuild_after_insert(self):
+        text = self.text.get("1.0", "end-1c")
+        self.words, self.spans = [], []
+        for m in re.finditer(r"\S+", text):
+            self.words.append(m.group(0))
+            self.spans.append((m.start(), m.end()))
+        self.marks = {}
+        self.pairs = []
+        self._render_marks()
+        self._refresh_report()
+
+    def _edit_lib_item(self, event):
+        pos = self.lib_list.nearest(event.y)
+        if not (0 <= pos < len(self.library)):
+            return
+        val = simpledialog.askstring("Правка фразы", "Текст фразы:",
+                                     initialvalue=self.library[pos], parent=self.root)
+        if val is not None and val.strip():
+            self.library[pos] = val.strip()
+            save_library(self.library)
+            self._refresh_lib_list()
+            self._refresh_phrase_list()
+
+    def _del_lib_item(self):
+        pos = self.lib_list.curselection()
+        if not pos:
+            return
+        del self.library[pos[0]]
+        save_library(self.library)
+        self._refresh_lib_list()
+        self._refresh_phrase_list()
+
+    # --- экспорт, справка, опции -------------------------------------------
+
+    def _compose_export(self, title, author, verdict, fmt, length,
+                        comment="", include_comment=False, attach_text=True):
+        """Текст для выгрузки: review | social | list | html.
+        Все форматы строятся из ОДНОГО набора фактов (build_review_all).
+        comment — комментарий рецензента (пусто → блока нет); в соцсети
+        попадает только при include_comment=True.
+        attach_text — блок «Текст с пометками» в «Рецензии»/HTML (галочка
+        «Приложить текст с пометками», по умолчанию ВКЛ).
+        Бренд-подпись (brand_line · crafted by) — последняя строка всех
+        форматов; пустой brand_line → подписи нет."""
+        brand = self._brand()
+        if fmt == "list":
+            lines = ["Файл: %s" % (self.current_path.name if self.current_path else "(без файла)"), ""]
+            lines.extend(self.report_labels)
+            if brand:
+                lines.append("")
+                lines.append(brand)
+            return "\n".join(lines) + "\n"
+        text = self.text.get("1.0", "end-1c")
+        date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        bundle = build_review_all(
+            text, self.words, self.marks, self.pairs, self.cats,
+            verdict, title, author, self.var_reviewer.get(), length, date,
+            comment=comment, include_comment=include_comment,
+            attach_text=attach_text, brand=brand)
+        if fmt == "html":
+            return bundle["html"]
+        return bundle["review"] if fmt == "review" else bundle["social"]
+
+    def _store_report_record(self, title, author, verdict, length,
+                             comment="", include_comment=False, attach_text=True):
+        """Сохраняет произведение в data\\reports\\<slug>.json и <slug>.html
+        (текст, соцсети и HTML — из одного набора фактов). В записи хранится
+        полный текст, marks/pairs (индексы слов), char_spans (офсеты слов) и
+        mark_spans (офсеты размеченных фрагментов) — достаточны для
+        восстановления пометок; reviewer_comment — комментарий рецензента;
+        attach_text — был ли блок «Текст с пометками»; brand — бренд-подпись."""
+        text = self.text.get("1.0", "end-1c")
+        date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        comment = (comment or "").strip()
+        brand = self._brand()
+        bundle = build_review_all(
+            text, self.words, self.marks, self.pairs, self.cats,
+            verdict, title, author, self.var_reviewer.get(), length, date,
+            comment=comment, include_comment=include_comment,
+            attach_text=attach_text, brand=brand)
+        fallback = self.current_path.stem if self.current_path else "report"
+        slug = report_slug(title, fallback=fallback)
+        mark_spans = []
+        for i, ci in sorted(self.marks.items()):
+            if 0 <= i < len(self.spans) and 0 <= ci < len(self.cats):
+                s, e = self.spans[i]
+                mark_spans.append({"start": int(s), "end": int(e), "cat": int(ci),
+                                   "name": self.cats[ci]["name"]})
+        rec = {
+            "slug": slug,
+            "title": title,
+            "author": author,
+            "verdict": verdict,
+            "date": date,
+            "reviewer": self.var_reviewer.get(),
+            "filename": self.current_path.name if self.current_path else None,
+            "text": text,
+            "char_spans": [[int(s), int(e)] for s, e in self.spans],
+            "marks": {str(k): v for k, v in self.marks.items()},
+            "mark_spans": mark_spans,
+            "pairs": [list(pr) for pr in self.pairs],
+            "review": bundle["review"],
+            "social": bundle["social"],
+            "html": bundle["html"],
+            "html_file": slug + ".html",
+            "social_length": length,
+            "reviewer_comment": comment,
+            "reviewer_comment_in_social": bool(include_comment),
+            "attach_text": bool(attach_text),
+            "brand": brand,
+        }
+        save_report_record(rec)
+        save_report_html(slug, bundle["html"])
+        return rec
+
+    def _export_report(self):
+        """Диалог выгрузки: название, автор, вердикт, формат, длина,
+        комментарий, галочки «Приложить текст с пометками» (ВКЛ) и «Включить
+        комментарий в соцсети» (ВЫКЛ), зона предпросмотра (живьём)."""
+        text = self.text.get("1.0", "end-1c")
+        if not text.strip():
+            messagebox.showinfo("Экспорт отчёта", "Нет текста для отчёта.", parent=self.root)
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Экспорт отчёта")
+        dlg.attributes("-topmost", True)
+        dlg.geometry("720x780")
+        dlg.minsize(620, 620)
+        self.export_win = dlg
+
+        default_title = self.last_title or (self.current_path.stem if self.current_path else "")
+        default_author = self.last_author or ""
+        custom = load_custom_verdicts().get(self.current_path.name) if self.current_path else None
+        default_verdict = custom or self.current_verdict or "на разбор"
+
+        tk.Label(dlg, text="Название произведения:").pack(anchor="w", padx=10, pady=(8, 0))
+        v_title = tk.StringVar(value=default_title)
+        tk.Entry(dlg, textvariable=v_title, width=60).pack(fill="x", padx=10)
+        tk.Label(dlg, text="Автор:").pack(anchor="w", padx=10, pady=(6, 0))
+        v_author = tk.StringVar(value=default_author)
+        tk.Entry(dlg, textvariable=v_author, width=60).pack(fill="x", padx=10)
+        tk.Label(dlg, text="Вердикт (можно свой — автодополнение из введённых ранее):").pack(
+            anchor="w", padx=10, pady=(6, 0))
+        v_verdict = tk.StringVar(value=default_verdict)
+        ttk.Combobox(dlg, textvariable=v_verdict,
+                     values=self._verdict_choices(), width=30).pack(anchor="w", padx=10)
+
+        tk.Label(dlg, text="Формат:").pack(anchor="w", padx=10, pady=(8, 0))
+        v_format = tk.StringVar(value="review")
+        frow = tk.Frame(dlg)
+        frow.pack(anchor="w", padx=10)
+        for val, lab in (("review", "Рецензия"), ("social", "Для соцсетей"),
+                         ("list", "Список меток")):
+            tk.Radiobutton(frow, text=lab, value=val, variable=v_format).pack(side="left", padx=4)
+
+        tk.Label(dlg, text="Длина для соцсетей:").pack(anchor="w", padx=10, pady=(6, 0))
+        v_length = tk.StringVar(value="средний")
+        lrow = tk.Frame(dlg)
+        lrow.pack(anchor="w", padx=10)
+        for lab in ("короткий", "средний", "полный"):
+            tk.Radiobutton(lrow, text=lab, value=lab, variable=v_length).pack(side="left", padx=4)
+
+        # Комментарий рецензента (необязательно) — отдельная сущность от вердикта.
+        # Пустое поле → блока «Комментарий рецензента» нет нигде.
+        tk.Label(dlg, text="Комментарий рецензента (необязательно):").pack(
+            anchor="w", padx=10, pady=(8, 0))
+        hrow = tk.Frame(dlg)
+        hrow.pack(anchor="w", fill="x", padx=10)
+        tk.Label(hrow, text="из истории:").pack(side="left")
+        v_history = tk.StringVar(value="")
+        hist_combo = ttk.Combobox(hrow, textvariable=v_history,
+                                  values=list(self.reviewer_comments),
+                                  width=52, state="readonly")
+        hist_combo.pack(side="left", padx=(4, 0))
+        comment_box = tk.Text(dlg, height=3, width=70, wrap="word")
+        comment_box.pack(fill="x", padx=10, pady=(4, 0))
+        v_social_comment = tk.BooleanVar(value=False)
+        tk.Checkbutton(dlg, text="Включить комментарий в соцсети",
+                       variable=v_social_comment).pack(anchor="w", padx=10, pady=(2, 0))
+        # «Приложить текст с пометками» — блок «Текст с пометками» в «Рецензии»
+        # и HTML (между «Разбором» и «Выводом»). По умолчанию ВКЛ.
+        v_attach_text = tk.BooleanVar(value=True)
+        tk.Checkbutton(dlg, text="Приложить текст с пометками (>>фрагмент<< (Категория))",
+                       variable=v_attach_text).pack(anchor="w", padx=10)
+
+        def _insert_history(event=None):
+            val = v_history.get()
+            if val:
+                comment_box.delete("1.0", "end")
+                comment_box.insert("1.0", val)
+                refresh_preview()
+        hist_combo.bind("<<ComboboxSelected>>", _insert_history)
+
+        # Зона предпросмотра: мини-Text (8–10 строк), вертикальная прокрутка,
+        # живьём показывает итог выбранного формата/длины.
+        tk.Label(dlg, text="Предпросмотр:").pack(anchor="w", padx=10, pady=(8, 0))
+        pv_wrap = tk.Frame(dlg)
+        pv_wrap.pack(fill="both", expand=True, padx=10, pady=(2, 0))
+        pv_ysb = tk.Scrollbar(pv_wrap, orient="vertical")
+        pv_ysb.pack(side="right", fill="y")
+        preview = tk.Text(pv_wrap, height=9, width=70, wrap="word",
+                          state="disabled", padx=4, pady=2,
+                          yscrollcommand=pv_ysb.set)
+        preview.pack(side="left", fill="both", expand=True)
+        pv_ysb.configure(command=preview.yview)
+
+        info = tk.Label(dlg, text="", anchor="w", fg="#666666")
+        info.pack(fill="x", padx=10, pady=(4, 0))
+
+        def collect(commit=False):
+            """Значения диалога. commit=True — запомнить в settings.json
+            (только при копировании/сохранении, не при предпросмотре)."""
+            title = v_title.get().strip()
+            author = v_author.get().strip()
+            verdict = v_verdict.get().strip() or "на разбор"
+            comment = comment_box.get("1.0", "end-1c").strip()
+            include_comment = bool(v_social_comment.get())
+            if commit:
+                self.last_title, self.last_author = title, author
+                self.last_comment = comment
+                self._remember_custom_verdict(verdict)
+                self._remember_comment(comment)
+                self._save_settings()
+                # обновляем список истории в выпадающем списке
+                try:
+                    hist_combo.configure(values=list(self.reviewer_comments))
+                except Exception:
+                    pass
+            return title, author, verdict, comment, include_comment
+
+        preview_state = {"content": ""}
+
+        def refresh_preview(event=None):
+            """Пересобирает предпросмотр под текущие значения диалога."""
+            try:
+                title, author, verdict, comment, include_comment = collect(False)
+                content = self._compose_export(
+                    title, author, verdict, v_format.get(), v_length.get(),
+                    comment, include_comment, bool(v_attach_text.get()))
+            except Exception as exc:  # предпросмотр не должен ронять диалог
+                content = "Ошибка предпросмотра: %s" % exc
+            preview_state["content"] = content
+            try:
+                preview.configure(state="normal")
+                preview.delete("1.0", "end")
+                preview.insert("1.0", content)
+                preview.configure(state="disabled")
+                preview.yview_moveto(0.0)
+            except Exception:
+                pass
+            return content
+
+        # Живая перегенерация: смена формата/длины/галочек и ввод комментария
+        for var in (v_title, v_author, v_verdict, v_format, v_length,
+                    v_social_comment, v_attach_text):
+            try:
+                var.trace_add("write", lambda *a: refresh_preview())
+            except Exception:
+                pass
+        comment_box.bind("<KeyRelease>", refresh_preview)
+
+        def do_copy():
+            title, author, verdict, comment, include_comment = collect(True)
+            fmt = v_format.get()
+            refresh_preview()
+            # копируем ровно то, что сейчас в предпросмотре
+            content = preview.get("1.0", "end-1c") or preview_state["content"]
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(content)
+            except Exception:
+                pass
+            if fmt in ("review", "social"):
+                self._store_report_record(title, author, verdict, v_length.get(),
+                                          comment, include_comment,
+                                          bool(v_attach_text.get()))
+                self._reports_fill()
+            info.config(text="Скопировано в буфер (%d симв.)" % len(content))
+            self._flash_status("Отчёт скопирован в буфер")
+
+        def do_save():
+            title, author, verdict, comment, include_comment = collect(True)
+            fmt = v_format.get()
+            content = self._compose_export(title, author, verdict, fmt, v_length.get(),
+                                           comment, include_comment,
+                                           bool(v_attach_text.get()))
+            path = filedialog.asksaveasfilename(
+                defaultextension=".txt",
+                initialfile=(report_slug(title, fallback="отчёт")) + ".txt",
+                filetypes=[("Текст", "*.txt")])
+            if not path:
+                return
+            Path(path).write_text(content, encoding="utf-8")
+            if fmt in ("review", "social"):
+                self._store_report_record(title, author, verdict, v_length.get(),
+                                          comment, include_comment,
+                                          bool(v_attach_text.get()))
+                self._reports_fill()
+            info.config(text="Сохранено: %s" % Path(path).name)
+            self._flash_status("Отчёт сохранён: %s" % Path(path).name)
+
+        def do_save_html():
+            title, author, verdict, comment, include_comment = collect(True)
+            content = self._compose_export(title, author, verdict, "html",
+                                           v_length.get(), comment, include_comment,
+                                           bool(v_attach_text.get()))
+            path = filedialog.asksaveasfilename(
+                defaultextension=".html",
+                initialfile=(report_slug(title, fallback="отчёт")) + ".html",
+                filetypes=[("HTML", "*.html")])
+            if not path:
+                return
+            Path(path).write_text(content, encoding="utf-8")
+            self._store_report_record(title, author, verdict, v_length.get(),
+                                      comment, include_comment,
+                                      bool(v_attach_text.get()))
+            self._reports_fill()
+            info.config(text="HTML сохранён: %s" % Path(path).name)
+            self._flash_status("Отчёт сохранён: %s" % Path(path).name)
+
+        brow = tk.Frame(dlg)
+        brow.pack(fill="x", padx=10, pady=10)
+        tk.Button(brow, text="Копировать в буфер", command=do_copy).pack(side="left", padx=2)
+        tk.Button(brow, text="Сохранить .txt", command=do_save).pack(side="left", padx=2)
+        tk.Button(brow, text="Сохранить HTML", command=do_save_html).pack(side="left", padx=2)
+        tk.Button(brow, text="Закрыть", command=dlg.destroy).pack(side="right", padx=2)
+
+        refresh_preview()
+
+        # ссылки на переменные для тестов/автоматизации
+        dlg.v_title, dlg.v_author = v_title, v_author
+        dlg.v_verdict, dlg.v_format, dlg.v_length = v_verdict, v_format, v_length
+        dlg.do_copy, dlg.do_save = do_copy, do_save
+        dlg.do_save_html = do_save_html
+        dlg.comment_box = comment_box
+        dlg.v_social_comment = v_social_comment
+        dlg.v_attach_text = v_attach_text
+        dlg.comment_combo = hist_combo
+        dlg.preview = preview
+        dlg.refresh_preview = refresh_preview
+
+    def _help(self, event=None):
+        win = tk.Toplevel(self.root)
+        win.title("Справка")
+        txt = (
+            "Горячие клавиши:\n"
+            "  Ctrl+V — вставить текст в редактор\n"
+            "  1–9 — выбрать категорию\n"
+            "  клик по слову — поставить метку, Ctrl+клик — снять\n"
+            "  правый клик по двум меткам подряд — пара\n"
+            "  Esc — отменить выбор пары\n"
+            "  Ctrl+Z — откат последнего действия\n"
+            "  Целая строка / Целая строфа — метки на диапазон\n"
+            "  Ctrl+S — сохранить разметку (фразы сами лягут в библиотеку)\n"
+            "  Ctrl+1..4 — вердикт текущего текста (ИИ/человек/на разбор/пропуск)\n"
+            "  Ctrl+Alt+1..4 — отправить текст из буфера обмена сразу в базу\n"
+            "  «↯ буфер» — открыть окно сортировки для текущего буфера\n\n"
+            "Куда всё падает:\n"
+            "  data\\labeled\\ИИ|человек|на разбор|пропуск — файлы с вердиктами\n"
+            "  data\\labels.csv — реестр (имя, вердикт)\n"
+            "  data\\markers\\marks — разметки (JSON)\n"
+            "  data\\texts — очередь скачанных файлов\n"
+            "  data\\reports — сохранённые рецензии (JSON)\n"
+            "  Кнопка «База [N]» в левой панели подсвечена, пока в «на разбор» есть файлы.\n\n"
+            "Что нового:\n"
+            "  • Вердикты — ряд кнопок под полем текста, со счётчиками.\n"
+            "  • «База» — крупная кнопка в левой панели (по центру).\n"
+            "  • В «Базе»: поиск по тексту, вкладка «Отчёты», «Подключить датасет…»,\n"
+            "    кнопка «→ свой» — собственный вердикт с автодополнением.\n"
+            "  • «Экспорт отчёта» — диалог: название, автор, формат\n"
+            "    (Рецензия / Для соцсетей / Список меток), комментарий рецензента\n"
+            "    (необязательно, история последних 10 в выпадающем списке),\n"
+            "    галочка «Включить комментарий в соцсети» (по умолчанию ВЫКЛ),\n"
+            "    галочка «Приложить текст с пометками» (по умолчанию ВКЛ — блок\n"
+            "    >>фрагмент<< (Категория) в «Рецензии» и HTML). Зона\n"
+            "    предпросмотра обновляется живьём; «Копировать в буфер» копирует\n"
+            "    то, что в предпросмотре.\n"
+            "  • Правая панель: переключатель «Рецензия» / «Текст с пометками».\n"
+            "    «Текст с пометками» — полный текст с подсветкой категорий; клик\n"
+            "    по пометке переключает на «Рецензию» и прыгает к категории.\n"
+            "    В цитатах «Разбора» фрагмент подсвечен цветом категории.\n"
+            "    Перенос по словам, только вертикальная прокрутка; кнопка\n"
+            "    «Копировать» кладёт в буфер текущий вид панели.\n"
+            "  • Бренд-подпись — последняя строка всех выгрузок и панели\n"
+            "    (задаётся в «Настройках»; пустой brand_line — подписи нет).\n"
+            "  • «Настройки» (кнопка в шапке): тема, шрифт, теплота дизайна,\n"
+            "    рецензент, папка датасетов, сворачивание в трей."
+        )
+        t = tk.Text(win, width=90, height=26)
+        t.pack(padx=6, pady=6)
+        t.insert("1.0", txt)
+        t.config(state="disabled")
+        tk.Button(win, text="Настройки…", command=self._open_settings).pack(pady=(0, 6))
+
+    # --- окно настроек -----------------------------------------------------
+
+    def _choose_dataset_dir(self):
+        start = self.var_dataset_dir.get() or DEFAULT_DATASET_DIR
+        path = filedialog.askdirectory(title="Папка датасетов", initialdir=start,
+                                       parent=self.settings_win or self.root)
+        if path:
+            self.var_dataset_dir.set(path)
+
+    def _on_warmth(self, val):
+        try:
+            self.var_warmth.set(int(float(val)))
+        except Exception:
+            return
+        self._apply_accent()
+
+    def _settings_apply(self):
+        self._save_settings()
+        self._apply_accent()
+        self._apply_fonts()
+        self._refresh_review_view()
+        self._update_counters()
+        if self.var_tray.get() and self.tray_available and self.tray_icon is None:
+            self._setup_tray()
+        self._flash_status("Настройки сохранены")
+
+    def _open_settings(self):
+        if self.settings_win is not None:
+            try:
+                if self.settings_win.winfo_exists():
+                    self.settings_win.lift()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        win.title("Настройки")
+        win.geometry("620x660")
+        self.settings_win = win
+
+        tk.Label(win, text="Тема:").pack(anchor="w", padx=10, pady=(8, 0))
+        trow = tk.Frame(win)
+        trow.pack(anchor="w", padx=10)
+        for key in THEME_ORDER:
+            tk.Radiobutton(trow, text=THEMES[key]["name"], value=key,
+                           variable=self.var_theme).pack(side="left", padx=4)
+
+        tk.Label(win, text="Шрифт текста:").pack(anchor="w", padx=10, pady=(8, 0))
+        frow = tk.Frame(win)
+        frow.pack(anchor="w", padx=10)
+        try:
+            families = sorted(tkfont.families(self.root))
+        except Exception:
+            families = ["Consolas", "Arial", "Times New Roman"]
+        if self.var_font_family.get() not in families:
+            families = [self.var_font_family.get()] + families
+        self.settings_font_box = ttk.Combobox(frow, textvariable=self.var_font_family,
+                                              values=families, width=30, state="readonly")
+        self.settings_font_box.pack(side="left")
+        self.settings_font_size = tk.Spinbox(frow, from_=8, to=28, width=4,
+                                             textvariable=self.var_font_size)
+        self.settings_font_size.pack(side="left", padx=(6, 0))
+
+        tk.Label(win, text="Теплота дизайна (акцент: холодный → тёплый):").pack(
+            anchor="w", padx=10, pady=(8, 0))
+        self.warmth_scale = tk.Scale(win, from_=0, to=100, orient="horizontal",
+                                     length=300, command=self._on_warmth)
+        self.warmth_scale.set(int(self.var_warmth.get()))
+        self.warmth_scale.pack(anchor="w", padx=10)
+
+        tk.Label(win, text="ФИО / псевдоним рецензента:").pack(anchor="w", padx=10, pady=(8, 0))
+        tk.Entry(win, textvariable=self.var_reviewer, width=60).pack(fill="x", padx=10)
+
+        # Бренд-подпись: последняя строка всех выгрузок и панели.
+        # Пустой brand_line → подпись не выводится.
+        tk.Label(win, text="Бренд-подпись (brand_line; пусто — подписи нет):").pack(
+            anchor="w", padx=10, pady=(8, 0))
+        tk.Entry(win, textvariable=self.var_brand_line, width=60).pack(fill="x", padx=10)
+        tk.Label(win, text="crafted by (вторая часть подписи):").pack(
+            anchor="w", padx=10, pady=(4, 0))
+        tk.Entry(win, textvariable=self.var_crafted_by, width=60).pack(fill="x", padx=10)
+
+        tk.Label(win, text="Папка датасетов:").pack(anchor="w", padx=10, pady=(8, 0))
+        drow = tk.Frame(win)
+        drow.pack(fill="x", padx=10)
+        tk.Entry(drow, textvariable=self.var_dataset_dir).pack(side="left", fill="x", expand=True)
+        tk.Button(drow, text="Обзор…", command=self._choose_dataset_dir).pack(side="left", padx=(6, 0))
+
+        tk.Label(win, text="Сворачивание в трей:").pack(anchor="w", padx=10, pady=(8, 0))
+        tk.Checkbutton(win, text="сворачивать в трей при закрытии окна",
+                       variable=self.var_tray).pack(anchor="w", padx=10)
+        if not self.tray_available:
+            tk.Label(win, fg="#A05000", anchor="w", text=(
+                "pystray/Pillow не установлены — трей недоступен, галочка игнорируется.\n"
+                "Установить: pip install pystray Pillow")).pack(anchor="w", padx=10)
+
+        brow = tk.Frame(win)
+        brow.pack(fill="x", padx=10, pady=10)
+        tk.Button(brow, text="Применить", command=self._settings_apply).pack(side="left", padx=2)
+        tk.Button(brow, text="Закрыть", command=lambda: (self._settings_apply(), win.destroy())).pack(
+            side="left", padx=2)
+
+    # --- трей ---------------------------------------------------------------
+
+    def _setup_tray(self):
+        """Иконка в трее (pystray). При недоступности — тихо деградируем."""
+        if not self.tray_available or self.tray_icon is not None:
+            return
+        try:
+            image = _PILImage.new("RGB", (64, 64), accent_color(self.var_warmth.get()))
+            menu = _pystray.Menu(
+                _pystray.MenuItem("Развернуть",
+                                  lambda icon, item: self.root.after(0, self._restore_from_tray),
+                                  default=True),
+                _pystray.MenuItem("Выход",
+                                  lambda icon, item: self.root.after(0, self._quit_app)),
+            )
+            icon = _pystray.Icon("aidetector_marker_tool", image, "Станок разметки", menu)
+            icon.run_detached()
+            self.tray_icon = icon
+        except Exception:
+            self.tray_icon = None
+            self.tray_available = False
+
+    def _restore_from_tray(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _quit_app(self):
+        """Реальный выход: остановить трей, отменить таймеры, закрыть окно."""
+        try:
+            self._save_settings()
+        except Exception:
+            pass
+        for attr in ("_clip_after", "_counter_after"):
+            aid = getattr(self, attr, None)
+            if aid:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+            self.tray_icon = None
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _toggle_hints(self):
+        if not hasattr(self, "hint_bar"):
+            return
+        self.hint_bar.pack_forget()
+        if self.opt_hints.get():
+            self.hint_bar.pack(side="bottom", fill="x")
+        self._save_settings()
+
+    def _toggle_topmost(self):
+        self.root.attributes("-topmost", self.opt_topmost.get())
+        self._save_settings()
+
+    def _on_alpha(self, val):
+        self.opt_alpha.set(int(val) / 100.0)
+        self._apply_alpha()
+
+    def _apply_alpha(self):
+        try:
+            self.root.attributes("-alpha", self.opt_alpha.get())
+        except Exception:
+            pass
+        self._save_settings()
+
+    def _flash_status(self, msg):
+        if hasattr(self, "hint_bar"):
+            self.hint_bar.config(text=msg)
+        self.root.after(4000, self._restore_hints)
+
+    def _restore_hints(self):
+        if not hasattr(self, "hint_bar"):
+            return
+        self.hint_bar.config(text=(
+            "Ctrl+V вставить текст · 1–9 категория · клик — метка · Ctrl+клик — снять · правый клик — пара · "
+            "Esc — снять пару · Ctrl+Z откат · Ctrl+S сохранить · Ctrl+1–4 — вердикт · Ctrl+Alt+1–4 — буфер в базу · "
+            "2x клик по отчёту — удалить метку"))
+
+    # --- хоткеи ------------------------------------------------------------
+
+    def _setup_hotkeys(self):
+        self.root.bind("<Control-z>", lambda e: self._undo())
+        self.root.bind("<Control-s>", lambda e: (self._save_marks(), "break")[1])
+        self.root.bind("<Control-v>", lambda e: self._paste_text())
+        self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<F1>", self._help)
+        for k in range(9):
+            self.root.bind("<Key-%d>" % (k + 1), lambda e, kk=k: self._select_cat(kk))
+        for k, v in enumerate(VERDICTS):
+            self.root.bind("<Control-Key-%d>" % (k + 1), lambda e, vv=v: self._set_verdict(vv))
+        if _kb is not None:
+            for k, v in enumerate(VERDICTS):
+                try:
+                    _kb.add_hotkey("ctrl+alt+%d" % (k + 1),
+                                   lambda vv=v: self.root.after(0, lambda: self._clip_hotkey(vv)))
+                except Exception:
+                    pass
+
+    def _clip_hotkey(self, verdict):
+        try:
+            clip = self.root.clipboard_get()
+        except Exception:
+            clip = ""
+        if clip.strip() and not is_path_like(clip):
+            self._write_to_base(clip, verdict)
+            self._update_counters()
+            self._refresh_base_if_open()
+            self._flash_status("Ctrl+Alt: буфер → %s" % verdict)
+
+    def _on_close(self):
+        self._save_settings()
+        if self.var_tray.get() and self.tray_available and self.tray_icon is not None:
+            # Сворачивание в трей: окно прячется, иконка в трее разворачивает.
+            try:
+                self.root.withdraw()
+                return
+            except Exception:
+                pass
+        self._quit_app()
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

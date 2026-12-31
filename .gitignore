@@ -1,0 +1,47 @@
+﻿# --- данные пользователя: НЕ выкладывать ---
+data/texts/
+data/labeled/
+data/reports/
+data/markers/settings.json
+data/markers/custom_verdicts.json
+data/markers/labels.csv
+data/markers/library.json
+data/markers/*.json
+
+# датасеты и скачанное - вообще мимо репозитория
+datasets/
+*.csv
+*.parquet
+*.jsonl
+
+# --- python-служебное ---
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.spec
+
+# --- windows ---
+Thumbs.db
+desktop.ini
+
+# --- датасеты, разметка, модель: не выкладывать ---
+data/corpus/
+data/human/
+data/markers/marks/
+data/songs_urls.txt
+human_texts.zip
+models/
+*.joblib
+marker_tool_config.json
+
+# --- вторая волна утечек ---
+_raw_songs/
+data/_quarantine/
+data/ai/
+data/backup_demo/
+ai_texts.zip
+bulk/
+config.json

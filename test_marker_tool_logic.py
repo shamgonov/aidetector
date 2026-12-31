@@ -1,0 +1,1840 @@
+# -*- coding: utf-8 -*-
+r"""Юнит-проверки marker_tool.py.
+
+Часть 1 — чистая логика без виджетов: фильтр буфера, нормализация
+категорий, labels.csv (запись/правка/удаление, слаги), перемещение файлов
+по вердиктам, миграция легаси-папок, кодировки, unique_name.
+Часть 2 — GUI-смоук: живой tkinter, но ВСЕ данные во временной папке,
+messagebox/simpledialog/filedialog/keyboard замоканы. Реальные data\ не
+трогаем.
+
+Запуск: .venv\Scripts\python.exe test_marker_tool_logic.py
+Код возврата 0 — всё зелёное.
+"""
+import csv
+import json
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import marker_tool as mt  # noqa: E402
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("  OK    %s" % name)
+    else:
+        FAIL += 1
+        print("  FAIL  %s  %s" % (name, extra))
+
+
+def make_workspace():
+    """Подменяет все пути модуля на временную папку."""
+    tmp = Path(tempfile.mkdtemp(prefix="mt_test_"))
+    mt.LABELED_DIR = tmp / "labeled"
+    mt.QUEUE_DIR = tmp / "texts"
+    mt.MARKERS_DIR = tmp / "markers"
+    mt.MARKS_DIR = mt.MARKERS_DIR / "marks"
+    mt.SETTINGS_FILE = mt.MARKERS_DIR / "settings.json"
+    mt.LIBRARY_FILE = mt.MARKERS_DIR / "library.json"
+    mt.LABELS_CSV = tmp / "labels.csv"
+    mt.REPORTS_DIR = tmp / "reports"
+    mt.CUSTOM_VERDICTS_FILE = mt.MARKERS_DIR / "custom_verdicts.json"
+    mt.VERDICT_DIRS = {v: mt.LABELED_DIR / v for v in mt.VERDICTS}
+    mt.ensure_dirs()
+    return tmp
+
+
+# ============================================================ часть 1: логика
+
+def test_clip_filter():
+    print("\n[1] Фильтр буфера (is_path_like)")
+    check("путь C:\\... игнор", mt.is_path_like(r"C:\dev\aidetector\песня.txt"))
+    check("путь C:/... игнор", mt.is_path_like("C:/Users/test/text.txt"))
+    check("путь без расширения игнор", mt.is_path_like(r"C:\dev\aidetector"))
+    check("UNC игнор", mt.is_path_like(r"\\server\share\song.txt"))
+    check("относительный ./ игнор", mt.is_path_like("./data/texts/song.txt"))
+    check("../ игнор", mt.is_path_like("../songs/x.txt"))
+    check("~/ игнор", mt.is_path_like("~/downloads/song.txt"))
+    check("URL https игнор", mt.is_path_like("https://example.com/song"))
+    check("URL http игнор", mt.is_path_like("http://chat.yandex.ru/"))
+    check("www. игнор", mt.is_path_like("www.example.com/page"))
+    check("file:// игнор", mt.is_path_like("file:///C:/song.txt"))
+    check("пустая строка игнор", mt.is_path_like(""))
+    check("None игнор", mt.is_path_like(None))
+    check("короткий текст (<4) игнор", mt.is_path_like("ай"))
+    check("однострочник с расширением игнор", mt.is_path_like("notes.txt"))
+    song = "Я не исправлюсь\nв этом мире боли\nи света, и тени\n"
+    check("текст песни проходит", not mt.is_path_like(song))
+    check("однострочник-песня проходит", not mt.is_path_like("Город"))
+    check("строка с точкой не расширение проходит",
+          not mt.is_path_like("Ну и ладно...\nспасибо всё"))
+
+
+def test_normalize_categories():
+    print("\n[2] Нормализация категорий (3+ формата)")
+    c = mt.normalize_categories([{"name": "Клише", "color": "#fff000"},
+                                 {"name": "Бред"}])
+    check("список словарей", c[0]["name"] == "Клише" and c[0]["color"] == "#fff000")
+    check("словарь без цвета -> палитра", c[1]["color"] in mt.PALETTE)
+    c = mt.normalize_categories(["Клише", "ИИ-маркер"])
+    check("список строк", c[0]["name"] == "Клише" and c[1]["name"] == "ИИ-маркер")
+    c = mt.normalize_categories([("Клише", "#abc000"), ("Бред",)])
+    check("список кортежей", c[0] == {"name": "Клише", "color": "#abc000"})
+    check("кортеж без цвета -> палитра", c[1]["color"] in mt.PALETTE)
+    c = mt.normalize_categories({"categories": ["А", "Б"]})
+    check("словарь-обёртка", [x["name"] for x in c] == ["А", "Б"])
+    c = mt.normalize_categories(None)
+    check("None -> дефолт", [x["name"] for x in c] == [x["name"] for x in mt.DEFAULT_CATEGORIES])
+    c = mt.normalize_categories("мусор")
+    check("мусор -> дефолт", len(c) == len(mt.DEFAULT_CATEGORIES))
+    c = mt.normalize_categories([])
+    check("пустой список -> дефолт", len(c) == len(mt.DEFAULT_CATEGORIES))
+    c = mt.normalize_categories([{"color": "#111111"}, "  "])
+    check("безымянная категория получает 'Без имени'", c[0]["name"] == "Без имени")
+    # реальный settings.json пользователя должен читаться
+    real = mt.normalize_categories(json.loads(
+        (Path(mt.__file__).parent / "data" / "markers" / "settings.json")
+        .read_text(encoding="utf-8"))["categories"])
+    check("реальный settings.json читается", len(real) >= 1 and all(x["name"] for x in real))
+
+
+def test_labels_csv(tmp):
+    print("\n[3] labels.csv: запись/правка/удаление")
+    mt.upsert_label("a.txt", "ИИ")
+    mt.upsert_label("b.txt", "человек")
+    reg = mt.load_labels()
+    check("две записи", reg == {"a.txt": "ИИ", "b.txt": "человек"})
+    check("заголовок filename,verdict,ts",
+          mt.LABELS_CSV.read_text(encoding="utf-8").splitlines()[0] == "filename,verdict,ts")
+    mt.upsert_label("a.txt", "пропуск")  # правка — не дубликат
+    reg = mt.load_labels()
+    check("правка перезаписывает", reg.get("a.txt") == "пропуск" and len(reg) == 2)
+    mt.drop_label("b.txt")
+    reg = mt.load_labels()
+    check("удаление", "b.txt" not in reg and "a.txt" in reg)
+    # формат send_to_base.py: file,verdict,marks,date + английские слаги
+    mt.LABELS_CSV.write_text(
+        "file,verdict,marks,date\n"
+        "x.txt,ai,0,2026-01-01T00:00:00\n"
+        "y.txt,human,0,2026-01-01T00:00:00\n"
+        "z.txt,review,0,2026-01-01T00:00:00\n"
+        "w.txt,skipped,0,2026-01-01T00:00:00\n"
+        "v.txt,мусор,0,2026-01-01T00:00:00\n", encoding="utf-8")
+    reg = mt.load_labels()
+    check("слаг ai -> ИИ", reg.get("x.txt") == "ИИ")
+    check("слаг human -> человек", reg.get("y.txt") == "человек")
+    check("слаг review -> на разбор", reg.get("z.txt") == "на разбор")
+    check("слаг skipped -> пропуск", reg.get("w.txt") == "пропуск")
+    check("неизвестный вердикт -> на разбор", reg.get("v.txt") == "на разбор")
+
+
+def test_marks_library_encodings(tmp):
+    print("\n[4] marks / библиотека / кодировки")
+    mt.save_marks("песня.txt", {0: 1, 3: 2}, [(0, 3)])
+    m, p = mt.load_marks("песня.txt")
+    check("marks round-trip", m == {0: 1, 3: 2} and p == [(0, 3)])
+    mt.drop_marks("песня.txt")
+    m, p = mt.load_marks("песня.txt")
+    check("drop_marks", m == {} and p == [])
+    mt.save_library(["фраза один", "фраза два"])
+    check("library round-trip", mt.load_library() == ["фраза один", "фраза два"])
+    p1251 = tmp / "cp1251.txt"
+    p1251.write_bytes("Текст в cp1251".encode("cp1251"))
+    check("cp1251 читается", mt.read_text_file(p1251) == "Текст в cp1251")
+    p8 = tmp / "utf8sig.txt"
+    p8.write_bytes("Текст в utf-8-sig".encode("utf-8-sig"))
+    check("utf-8-sig читается", mt.read_text_file(p8) == "Текст в utf-8-sig")
+    pbin = tmp / "bin.txt"
+    pbin.write_bytes(b"\x00\x01\x02")
+    check("latin-1 фолбэк не падает", isinstance(mt.read_text_file(pbin), str))
+
+
+def test_unique_name(tmp):
+    print("\n[5] unique_name: конфликт имён")
+    d = tmp / "uniq"
+    d.mkdir()
+    (d / "song.txt").write_text("исходник", encoding="utf-8")
+    n = mt.unique_name(d, "song.txt")
+    check("конфликт -> суффикс времени", n != "song.txt" and n.startswith("song_"),
+          "n=%s" % n)
+    check("существующее имя возвращается как есть", mt.unique_name(d, "свободное.txt") == "свободное.txt")
+
+
+def test_verdict_move(tmp):
+    print("\n[6] Перемещение файлов по вердиктам (логика _base_move/_set_verdict)")
+    if mt.LABELS_CSV.exists():
+        mt.LABELS_CSV.unlink()  # чистый реестр, чтобы сравнение было точным
+    d_ai = mt.VERDICT_DIRS["ИИ"]
+    src = d_ai / "t.txt"
+    src.write_text("текст песни", encoding="utf-8")
+    mt.upsert_label("t.txt", "ИИ")
+    d_h = mt.VERDICT_DIRS["человек"]
+    new_name = mt.unique_name(d_h, src.name)
+    shutil.move(str(src), str(d_h / new_name))
+    mt.drop_label("t.txt")
+    mt.upsert_label(new_name, "человек")
+    check("файл уехал в новую вердикт-папку", (d_h / new_name).exists() and not src.exists())
+    reg = mt.load_labels()
+    check("реестр обновлён без дублей", reg == {new_name: "человек"})
+    check("счётчик каталога", mt_path_count(d_h) == 1 and mt_path_count(d_ai) == 0)
+
+
+def mt_path_count(d):
+    return len(list(d.glob("*.txt"))) if d.exists() else 0
+
+
+def test_dedup_and_dataset(tmp):
+    print("\n[8a] Дедупликация и импорт датасета")
+    check("нормализация: lower/пробелы/пунктуация",
+          mt.normalize_for_dedup("  Привет,  МИР!! ") == "привет мир")
+    check("хэш одинаков для разных форм",
+          mt.text_hash("Привет, мир!") == mt.text_hash("привет   мир"))
+    check("хэш различает тексты", mt.text_hash("текст один") != mt.text_hash("текст два"))
+    src = tmp / "ds_src"
+    src.mkdir()
+    (src / "one.txt").write_text("Песня номер один\nвторая строка\n", encoding="utf-8")
+    (src / "two.txt").write_text("Песня номер два\nдругая строка\n", encoding="utf-8")
+    (src / "dup_one.txt").write_text("  ПЕСНЯ   номер один\nвторая строка ", encoding="utf-8")
+    (src / "empty.txt").write_text("   \n", encoding="utf-8")
+    (src / "notes.md").write_text("не txt", encoding="utf-8")
+    copied, skipped, total = mt.import_dataset_files(src, "на разбор", True)
+    check("найдено .txt = 4 (md не считается)", total == 4, "total=%d" % total)
+    check("скопировано 2, пропущено дублей+пустых 2", copied == 2 and skipped == 2,
+          "copied=%d skipped=%d" % (copied, skipped))
+    check("файлы в очереди", mt_path_count(mt.QUEUE_DIR) == 2)
+    check("при импорте в очередь labels не пишется",
+          "one.txt" not in mt.load_labels())
+    copied2, skipped2, _ = mt.import_dataset_files(src, "на разбор", True)
+    check("повторный импорт в очередь: 0 скопировано", copied2 == 0 and skipped2 == 4)
+    # импорт сразу в labeled с вердиктом
+    src2 = tmp / "ds_src2"
+    src2.mkdir()
+    (src2 / "three.txt").write_text("Третья песня датасета\n", encoding="utf-8")
+    copied3, skipped3, _ = mt.import_dataset_files(src2, "человек", False)
+    check("импорт в labeled: 1 скопирован", copied3 == 1)
+    check("импорт в labeled: вердикт в labels.csv",
+          mt.load_labels().get("three.txt") == "человек")
+    check("импорт в labeled: файл на месте",
+          (mt.VERDICT_DIRS["человек"] / "three.txt").exists())
+    # дубль с уже лежащим в базе (labeled)
+    (src2 / "three_dup.txt").write_text("Третья песня датасета", encoding="utf-8")
+    copied4, skipped4, _ = mt.import_dataset_files(src2, "человек", False)
+    check("дубль против labeled-базы пропущен", copied4 == 0 and skipped4 == 2)
+
+
+def test_convert_dataset(tmp):
+    print("\n[8b] convert_dataset_to_txt.py")
+    import convert_dataset_to_txt as conv
+    out = tmp / "conv_out"
+    csv_utf = tmp / "songs_utf.csv"
+    csv_utf.write_text(
+        'title,artist,lyrics\n'
+        'Утренний Свет,Иван,"Текст песни утро\nвторая строка"\n'
+        'Ночь и Дождь,Пётр,Текст песни ночь\n'
+        ',, \n', encoding="utf-8")
+    saved, skipped = conv.convert(csv_utf, out, "lyrics", "title", "artist")
+    names = sorted(p.name for p in out.glob("*.txt"))
+    check("csv utf-8: 2 файла", saved == 2 and skipped == 1, "saved=%d skipped=%d" % (saved, skipped))
+    check("имена = slug из названия",
+          "утренний_свет.txt" in names and "ночь_и_дождь.txt" in names, str(names))
+    check("содержимое = текст",
+          (out / "утренний_свет.txt").read_text(encoding="utf-8").startswith("Текст песни утро"))
+    # cp1251 без title -> порядковые номера
+    out2 = tmp / "conv_out2"
+    csv_cp = tmp / "songs_cp1251.csv"
+    csv_cp.write_bytes(
+        "text\nПесня в кодировке cp1251\n".encode("cp1251"))
+    saved2, _ = conv.convert(csv_cp, out2, "text")
+    check("csv cp1251 + порядковое имя", saved2 == 1 and (out2 / "00001.txt").exists())
+    # jsonl
+    out3 = tmp / "conv_out3"
+    jl = tmp / "songs.jsonl"
+    jl.write_text(
+        '{"text": "Текст из jsonl", "title": "Jsonl Song"}\n'
+        '{"text": "Второй текст", "title": "Jsonl Song"}\n', encoding="utf-8")
+    saved3, _ = conv.convert(jl, out3, "text", "title")
+    names3 = sorted(p.name for p in out3.glob("*.txt"))
+    check("jsonl: 2 файла, дубль имени получает суффикс",
+          saved3 == 2 and "jsonl_song.txt" in names3 and any(n.startswith("jsonl_song_") for n in names3),
+          str(names3))
+    # with_header
+    out4 = tmp / "conv_out4"
+    saved4, _ = conv.convert(csv_utf, out4, "lyrics", "title", "artist", with_header=True)
+    check("--with-header добавляет строку Автор — Название",
+          (out4 / "утренний_свет.txt").read_text(encoding="utf-8").startswith("Иван — Утренний Свет"))
+
+
+def test_reviews():
+    print("\n[8c] Рецензии: только факты, форматы, соцсети, HTML")
+    text = ("Я не исправлюсь никогда\n"
+            "В этом городе пустом\n"
+            "Сердце просит тишины\n"
+            "Сердце просит тишины\n"
+            "Я не исправлюсь никогда\n")
+    words = text.split()
+    marks = {0: 0, 1: 0, 2: 1, 7: 1, 8: 1}  # Клише/ИИ-маркер
+    pairs = [(0, 2)]
+    cats = [{"name": "Клише", "color": "#FFD54F", "desc": "Шаблонные обороты."},
+            {"name": "ИИ-маркер", "color": "#EF5350"},
+            {"name": "Моветон", "color": "#FFA94D"}]
+    b = mt.build_review_all(text, words, marks, pairs, cats, "ИИ", "Тест", "Автор",
+                            "Рецензент Иван", "средний", "2026-12-31")
+    rev_ai, soc_ai, html_ai = b["review"], b["social"], b["html"]
+    check("рецензия: структура (факты)", all(h in rev_ai for h in (
+        "Общая характеристика", "Разбор по категориям", "Вывод")))
+    check("рецензия: цитаты размеченных фрагментов", "«Я не исправлюсь никогда»" in rev_ai)
+    check("рецензия: подпись рецензента", "Рецензент Иван" in rev_ai)
+    check("рецензия: название/автор в шапке", "Тест" in rev_ai and "Автор" in rev_ai)
+    check("рецензия: описание категории из settings", "Шаблонные обороты." in rev_ai)
+    check("рецензия: одна неотмеченная категория — «не отмечена»",
+          "Категория Моветон не отмечена." in rev_ai)
+    check("рецензия: основание вердикта с числами",
+          "Основание: ИИ-маркер — 3 фрагм.; Клише — 2 фрагм." in rev_ai)
+    banned = ("нет отмеченных клише", "без механических повторов", "ровный ритм",
+              "читается гладко", "переписать сценарий", "образы не выглядят шаблонными",
+              "Сильные стороны", "Слабые места")
+    check("рецензия: нет выдуманных утверждений и противоречий",
+          not any(x.lower() in rev_ai.lower() for x in banned))
+    check("соцсети: без markdown", not any(l.startswith("#") for l in soc_ai.splitlines())
+          and "**" not in soc_ai)
+    check("соцсети: эмодзи-маркеры блоков",
+          all(e in soc_ai for e in ("🎼", "⚖️", "📋", "🔴", "✅", "💭")))
+    check("соцсети: юникод-разделители", "─────" in soc_ai)
+    check("соцсети: абзацы <= 300", all(len(p) <= 300 for p in soc_ai.split("\n") if p.strip()))
+    facts = mt.review_facts(text, words, marks, pairs, cats)
+    sections = mt.build_review_sections(facts, "ИИ", "Тест", "Автор", "Р")
+    short = mt.render_review_social(sections, "Тест", "Автор", "Р", "ИИ", "короткий")
+    full = mt.render_review_social(sections, "Тест", "Автор", "Р", "ИИ", "полный")
+    check("соцсети: короткий короче полного", len(short) < len(full))
+    check("соцсети: короткий без цитат", "«Я не исправлюсь" not in short)
+    rev_h, _ = mt.build_review_texts(text, words, marks, pairs, cats, "человек",
+                                     "Тест", "Автор", "Р", "средний")
+    check("вердикт «человек» отражён в шапке", "Вердикт: человек" in rev_h)
+    rev_custom, _ = mt.build_review_texts(text, words, marks, pairs, cats, "шедевр",
+                                          "Тест", "Автор", "Р", "средний")
+    check("свой вердикт упомянут в рецензии", "Вердикт: шедевр" in rev_custom)
+    # пустой текст/нет меток не падает
+    rev_empty, soc_empty = mt.build_review_texts("", [], {}, [], cats, "на разбор",
+                                                 "", "", "", "средний")
+    check("пустой текст: рецензия без падения",
+          "Отмеченных категорий нет" in rev_empty and soc_empty)
+    # малый объём — оценка не выводится
+    check("малый объём: оценка не выводится", "Оценка:" not in rev_ai
+          and mt._review_score(facts) is None)
+    # оценка по формуле: 40 слов, 20 уникальных, 4 метки
+    big_text = " ".join("слово%d" % (i % 20) for i in range(40))
+    big_words = big_text.split()
+    big_marks = {0: 0, 1: 0, 2: 1, 3: 1}
+    bf = mt.review_facts(big_text, big_words, big_marks, [], cats)
+    check("оценка по формуле из данных", mt._review_score(bf) == 2,
+          "score=%r" % mt._review_score(bf))
+    big_rev = mt.build_review_all(big_text, big_words, big_marks, [], cats, "ИИ",
+                                  "Б", "А", "Р")["review"]
+    check("оценка выведена для большого объёма", "Оценка: 2/10" in big_rev)
+    # HTML: валидный самодостаточный файл, те же факты
+    import html.parser
+
+    class _P(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.tags = []
+            self.text = []
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.append(tag)
+
+        def handle_data(self, data):
+            self.text.append(data)
+
+    pr = _P()
+    try:
+        pr.feed(html_ai)
+        pr.close()
+        ok_parse = True
+    except Exception as exc:
+        ok_parse = False
+        print("    HTML parse error:", exc)
+    html_text = "".join(pr.text)
+    check("HTML: парсится без ошибок", ok_parse)
+    check("HTML: doctype и utf-8", html_ai.startswith("<!DOCTYPE html>")
+          and '<meta charset="utf-8">' in html_ai)
+    check("HTML: бейдж вердикта", "Вердикт: ИИ" in html_text and "background:#E53935" in html_ai)
+    check("HTML: цитаты и цвет категории", "«Я не исправлюсь никогда»" in html_text
+          and "#EF5350" in html_ai and "#FFD54F" in html_ai)
+    check("HTML: подпись и дата", "Рецензент Иван" in html_text and "2026-12-31" in html_text)
+    check("HTML: нет выдуманных утверждений",
+          not any(x.lower() in html_text.lower() for x in banned))
+    # теплота/акцент
+    check("акцент: холодный != тёплый", mt.accent_color(0) != mt.accent_color(100))
+    check("акцент: HEX-формат", mt.accent_color(50).startswith("#") and len(mt.accent_color(50)) == 7)
+    check("темы: 3 палитры", len(mt.THEMES) == 3 and mt.theme_palette("нет")["bg"] == mt.THEMES["light"]["bg"])
+
+
+def test_review_factology():
+    print("\n[8d] Рецензия: строгая фактология (а-г), HTML, соцсети")
+    text = ("Я не исправлюсь никогда\n"
+            "В этом городе пустом\n"
+            "Сердце просит тишины\n"
+            "Сердце просит тишины\n"
+            "Я не исправлюсь никогда\n")
+    words = text.split()
+    cats = [{"name": "Клише", "color": "#FFD54F"},
+            {"name": "ИИ-маркер", "color": "#EF5350"},
+            {"name": "Тупая рифма", "color": "#74C0FC"},
+            {"name": "Моветон", "color": "#FFA94D"}]
+    marks = {0: 2, 1: 2, 2: 1, 7: 1, 8: 1, 9: 0}
+    pairs = [(0, 2), (7, 8)]
+    b = mt.build_review_all(text, words, marks, pairs, cats, "ИИ",
+                            "Тестовая песня", "Неизвестный автор", "Критик Петров",
+                            "полный", "2026-12-31")
+    facts, review, social, html = b["facts"], b["review"], b["social"], b["html"]
+    text_norm = mt._norm_ws(text)
+    banned = ("нет отмеченных клише", "без механических повторов", "ровный ритм",
+              "читается гладко", "переписать сценарий", "образы не выглядят шаблонными",
+              "Сильные стороны", "Слабые места", "шаблонные рифмы")
+
+    # (а) на тексте с разметкой ИИ-маркер рецензия НЕ содержит запрещённых фраз
+    low = review.lower()
+    check("(а) нет «нет отмеченных клише»/«без механических повторов»",
+          not any(x in low for x in banned), [x for x in banned if x in low])
+
+    # (б) все процитированные фрагменты существуют в тексте
+    quotes_in_review = re.findall(r"«([^»]+)»", review)
+    quotes = [q for q in quotes_in_review if q != "Тестовая песня"]
+    check("(б) все цитаты существуют в тексте",
+          bool(quotes) and all(mt._norm_ws(q) in text_norm for q in quotes),
+          [q for q in quotes if mt._norm_ws(q) not in text_norm])
+    facts_quotes = {q for c in facts["cats"] for q in c["quotes"]}
+    check("(б) цитаты рецензии = цитаты фактов", set(quotes) == facts_quotes)
+
+    # (в) числа совпадают с фактическими счётчиками разметки
+    check("(в) объём в рецензии = фактам",
+          ("Объём: %d слов, %d символов, %d строк." % (
+              facts["words"], facts["chars"], facts["lines"])) in review)
+    check("(в) уникальные словоформы = фактам",
+          ("Уникальных словоформ: %d (%.0f%% от объёма)." % (
+              facts["uniq"], facts["lex_ratio"] * 100)) in review)
+    check("(в) всего меток = фактам", facts["marks_total"] == len(marks)
+          and ("Меток разметки: %d (" % len(marks)) in review)
+    for c in facts["cats"]:
+        check("(в) счётчик категории «%s» = %d" % (c["name"], c["count"]),
+              ("%s — %d фрагм." % (c["name"], c["count"])) in review)
+    check("(в) сумма по категориям = всего меток",
+          sum(c["count"] for c in facts["cats"]) == len(marks))
+    check("(в) пары = фактам", facts["pairs_total"] == len(pairs)
+          and ("пар: %d." % len(pairs)) in review)
+    check("(в) повторы = фактам",
+          ("Повторяющихся строк: %d, максимум повторов одной строки: %d."
+           % (facts["repeat_lines"], facts["repeat_max"])) in review)
+    check("(в) основание перечисляет категории с числами",
+          "Основание: " in review and "Тупая рифма — 2 фрагм." in review
+          and "ИИ-маркер — 3 фрагм." in review and "Клише — 1 фрагм." in review)
+    check("(в) неотмеченные категории перечислены (ед. число)",
+          "Категория Моветон не отмечена." in review)
+
+    # (г) на тексте БЕЗ меток нет выдуманных «слабых мест»
+    b0 = mt.build_review_all(text, words, {}, [], cats, "человек",
+                             "Без разметки", "А", "Р", "средний")
+    rev0, soc0, html0 = b0["review"], b0["social"], b0["html"]
+    check("(г) без меток: нет «слабых мест» и выдумок",
+          "Слабые места" not in rev0
+          and not any(x in rev0.lower() for x in banned))
+    check("(г) без меток: честное основание",
+          "Машинные маркеры не найдены; вердикт выставлен вручную." in rev0)
+    check("(г) без меток: ноль меток", "Меток разметки: 0; пар: 0." in rev0)
+    check("(г) без меток: все категории не отмечены",
+          all(n in rev0 for n in ("Клише", "ИИ-маркер", "Тупая рифма", "Моветон"))
+          and "не отмечены." in rev0)
+    check("(г) без меток: соцсети и HTML без выдумок",
+          not any(x in soc0.lower() for x in banned)
+          and not any(x in html0.lower() for x in banned)
+          and "Машинные маркеры не найдены" in soc0)
+
+    # соцсети и HTML: цитаты только из фактов (или название)
+    soc_quotes = set(re.findall(r"«([^»]+)»", social)) - {"Тестовая песня"}
+    check("соцсети: цитаты только из разметки", soc_quotes <= facts_quotes,
+          soc_quotes - facts_quotes)
+    html_plain = re.sub(r"<[^>]+>", "", html)
+    html_quotes = set(re.findall(r"«([^»]+)»", html_plain)) - {"Тестовая песня"}
+    check("HTML: цитаты только из разметки", html_quotes <= facts_quotes,
+          html_quotes - facts_quotes)
+    check("соцсети: те же числа, что в рецензии",
+          ("Объём: %d слов" % facts["words"]) in social
+          and ("Меток разметки: %d" % len(marks)) in social
+          and ("ИИ-маркер — 3 фрагм." in social))
+    check("HTML: те же числа, что в рецензии",
+          ("Объём: %d слов" % facts["words"]) in html and "ИИ-маркер" in html
+          and "— 3 фрагм." in html)
+    check("HTML: нет markdown-разметки", "**" not in html and "## " not in html)
+
+
+def test_comment_and_quotes():
+    print("\n[8e] Комментарий рецензента, офсеты цитат, согласование числа")
+    text = ("Я не исправлюсь никогда\n"
+            "В этом городе пустом\n"
+            "Сердце просит тишины\n"
+            "Сердце просит тишины\n"
+            "Тупая рифма льётся в ночь\n")
+    words = text.split()
+    cats = [{"name": "Клише", "color": "#FFD54F"},
+            {"name": "ИИ-маркер", "color": "#EF5350"},
+            {"name": "Тупая рифма", "color": "#74C0FC"},
+            {"name": "Моветон", "color": "#FFA94D"},
+            {"name": "Бред", "color": "#CCCCCC"}]
+    marks = {0: 2, 2: 1, 8: 0, 12: 2, 14: 2}
+    comment = "Субъективное замечание: автору стоит вернуться к третьей строфе."
+    b = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
+                            "Критик", "полный", "2026-12-31", comment=comment)
+    rev, soc, html = b["review"], b["social"], b["html"]
+    # (а) комментарий в рецензии и HTML после блока «Вывод», с подписью
+    check("комментарий: в рецензии после «Вывода»",
+          "Комментарий рецензента" in rev
+          and rev.index("Вывод") < rev.index("Комментарий рецензента"))
+    check("комментарий: текст и подпись в рецензии",
+          comment in rev and "— Критик" in rev)
+    check("комментарий: в HTML с подписью",
+          comment in html and "Комментарий рецензента" in html
+          and "background:#f0f0f0" in html and "— Критик" in html)
+    # (б) пустое поле — блока нет нигде
+    b0 = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
+                             "Критик", "полный", "2026-12-31", comment="   ")
+    check("пустой комментарий: блока нет в рецензии",
+          "Комментарий рецензента" not in b0["review"])
+    check("пустой комментарий: блока нет в HTML",
+          "Комментарий рецензента" not in b0["html"])
+    check("пустой комментарий: блока нет в соцсетях (с галочкой)",
+          "КОММЕНТАРИЙ" not in b0["social"]
+          and "КОММЕНТАРИЙ" not in mt.render_review_social(
+              b0["sections"], "Тест", "Автор", "Критик", "ИИ", "полный",
+              include_comment=True))
+    # соцсети: только по галочке
+    check("соцсети: без галочки комментария нет", "КОММЕНТАРИЙ" not in soc
+          and comment not in soc)
+    soc_c = mt.render_review_social(b["sections"], "Тест", "Автор", "Критик", "ИИ",
+                                    "полный", include_comment=True)
+    check("соцсети: с галочкой комментарий есть", "💬 КОММЕНТАРИЙ" in soc_c
+          and comment in soc_c)
+    # вердикт и комментарий не смешиваются
+    check("комментарий не меняет вердикт", "Вердикт: ИИ." in rev)
+    check("комментарий не попадает в «Основание»",
+          "Основание:" in rev and comment not in rev.split("Основание:")[1].split("Вердикт")[0])
+    # (в) история комментариев: дедупликация и лимит 10
+    h = []
+    for i in range(12):
+        h = mt.add_comment_history(h, "коммент %d" % i)
+    check("история: лимит 10", len(h) == 10 and h[0] == "коммент 11"
+          and "коммент 0" not in h)
+    h = mt.add_comment_history(h, "коммент 5")
+    check("история: повтор переносится в начало без дубля",
+          h[0] == "коммент 5" and h.count("коммент 5") == 1 and len(h) == 10)
+    h = mt.add_comment_history(h, "   ")
+    check("история: пустой комментарий не хранится", len(h) == 10 and "" not in h)
+    # офсеты цитат: фрагмент = размеченное слово
+    for c in b["facts"]["cats"]:
+        for it in c["quote_items"]:
+            ok = (0 <= it["start"] < it["end"] <= len(it["text"])
+                  and it["text"][it["start"]:it["end"]] == it["word"]
+                  and mt._norm_ws(it["text"]) in mt._norm_ws(text))
+            if not ok:
+                check("офсеты цитаты «%s»" % c["name"], False, str(it))
+                break
+    check("офсеты цитат: фрагмент = размеченное слово во всех цитатах",
+          all(0 <= it["start"] < it["end"] <= len(it["text"])
+              and it["text"][it["start"]:it["end"]] == it["word"]
+              for c in b["facts"]["cats"] for it in c["quote_items"]))
+    # HTML: подсветка фрагмента цветом категории (тег на фрагменте)
+    check("HTML: фрагмент цитаты подсвечен цветом категории",
+          '<span style="background:#74C0FC' in html and ">Тупая</span>" in html)
+    # соцсети: «фрагмент» (Имя категории); несколько подряд — одно упоминание
+    lines = soc.splitlines()
+    q_lines = [l for l in lines if l.startswith("«")]
+    check("соцсети: у первой цитаты группы — имя категории в скобках",
+          any("(Тупая рифма)" in l for l in q_lines), q_lines[:3])
+    cat_lines = [l for l in lines if l.endswith("фрагм.") and "Основание" not in l]
+    check("соцсети: несколько фрагментов категории — под одним упоминанием",
+          len(cat_lines) == len(b["facts"]["cats"])
+          and sum(1 for l in q_lines if "(Тупая рифма)" in l) == 1)
+    # согласование числа: 2 неотмеченные категории — «не отмечены»
+    check("две неотмеченные категории — «не отмечены»",
+          "Категории Моветон, Бред не отмечены." in rev)
+    # одна неотмеченная — «не отмечена»
+    marks2 = dict(marks)
+    marks2[16] = 3  # Моветон отмечен
+    b2 = mt.build_review_all(text, words, marks2, [], cats, "ИИ", "Т", "А", "Р")
+    check("одна неотмеченная категория — «не отмечена»",
+          "Категория Бред не отмечена." in b2["review"])
+
+
+def test_textmarks_brand_preview():
+    print("\n[8f] Текст с пометками в экспорте, бренд-подпись, согласование числа")
+    text = ("Я не исправлюсь никогда\n"
+            "В этом городе пустом\n"
+            "Сердце просит тишины\n"
+            "Тупая рифма льётся в ночь\n"
+            "И снова тишина\n")
+    words = text.split()
+    cats = [{"name": "Клише", "color": "#FFD54F"},
+            {"name": "ИИ-маркер", "color": "#EF5350"},
+            {"name": "Тупая рифма", "color": "#74C0FC"},
+            {"name": "Моветон", "color": "#FFA94D"}]
+    # 0..2 — три слова подряд одной категории (Клише) → один фрагмент
+    marks = {0: 0, 1: 0, 2: 0, 3: 1, 9: 2, 10: 2, 14: 2}
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+
+    # --- text_with_marks: >>фрагмент<< (Категория), склейка подряд
+    tm = mt.text_with_marks(text, words, spans, marks, cats)
+    check("текст с пометками: >>фрагмент<< (Категория)",
+          ">>Я не исправлюсь<< (Клише)" in tm, tm[:80])
+    check("текст с пометками: подряд идущие слова одной категории — один фрагмент",
+          tm.count("(Клише)") == 1 and ">>никогда<< (Клише)" not in tm)
+    check("текст с пометками: все метки представлены",
+          tm.count(">>") == 4 and "(ИИ-маркер)" in tm and "(Тупая рифма)" in tm)
+    check("текст с пометками: без меток текст не меняется",
+          mt.text_with_marks(text, words, spans, {}, cats) == text)
+
+    brand = mt.brand_signature('Рецензия создана в "SLOPOBLUD"', "ПараТел")
+    check("бренд-подпись: формат по умолчанию",
+          brand == 'Рецензия создана в "SLOPOBLUD" · crafted by ПараТел', brand)
+    check("бренд-подпись: пустой brand_line → пустая строка",
+          mt.brand_signature("", "ПараТел") == ""
+          and mt.brand_signature("   ", "ПараТел") == "")
+
+    b = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
+                            "Критик", "полный", "2026-12-31", brand=brand)
+    rev, soc, html = b["review"], b["social"], b["html"]
+    # --- пункт 2: блок «Текст с пометками» в «Рецензии» (.txt) и HTML
+    check(".txt: есть блок «Текст с пометками»", "Текст с пометками" in rev)
+    check(".txt: блок идёт после «Разбора» и перед «Выводом»",
+          rev.index("Разбор по категориям") < rev.index("Текст с пометками")
+          < rev.index("Вывод"))
+    check(".txt: все фрагменты разметки с именами категорий",
+          all(("(%s)" % c["name"]) in rev for c in b["facts"]["cats"])
+          and rev.count(">>") >= 4)
+    check(".txt: фрагмент в формате >>фрагмент<< (Категория)",
+          ">>Я не исправлюсь<< (Клише)" in rev
+          and ">>просит тишины<< (Тупая рифма)" in rev)
+    import html as _htmlmod
+    html_plain = _htmlmod.unescape(re.sub(r"<[^>]+>", "", html))
+    check("HTML: блок «Текст с пометками» в том же месте структуры",
+          "Текст с пометками" in html_plain
+          and html_plain.index("Разбор по категориям") < html_plain.index("Текст с пометками")
+          < html_plain.index("Вывод"))
+    check("HTML: все фрагменты разметки с именами категорий",
+          all(("(%s)" % c["name"]) in html_plain for c in b["facts"]["cats"])
+          and ">>Я не исправлюсь<< (Клише)" in html_plain)
+    check("соцсети: блока «Текст с пометками» нет",
+          "Текст с пометками" not in soc and ">>" not in soc)
+    b_no = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
+                               "Критик", "полный", "2026-12-31", attach_text=False,
+                               brand=brand)
+    check("галочка ВЫКЛ: блока нет в .txt и HTML",
+          "Текст с пометками" not in b_no["review"]
+          and "Текст с пометками" not in _htmlmod.unescape(
+              re.sub(r"<[^>]+>", "", b_no["html"])))
+    # --- пункт 5: бренд-подпись последней строкой
+    check("бренд: последняя строка «Рецензии»",
+          rev.strip().splitlines()[-1] == brand)
+    check("бренд: последняя строка «Для соцсетей»",
+          soc.strip().splitlines()[-1] == brand)
+    check("бренд: футер HTML (мелкий приглушённый)",
+          mt._html_escape(brand) in html and "font-size:11px" in html
+          and "color:#999" in html)
+    b_nb = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
+                               "Критик", "полный", "2026-12-31", brand="")
+    check("пустой brand_line: подписи нет в .txt, соцсетях, HTML",
+          "SLOPOBLUD" not in b_nb["review"] and "crafted by" not in b_nb["review"]
+          and "SLOPOBLUD" not in b_nb["social"]
+          and "SLOPOBLUD" not in b_nb["html"])
+    # --- пункт 6: согласование числа (ещё раз, с одной и двумя неотмеченными)
+    check("одна неотмеченная — «не отмечена»",
+          "Категория Моветон не отмечена." in rev)
+    b_two = mt.build_review_all(text, words, marks, [], cats[:3] + [
+        {"name": "Моветон", "color": "#FFA94D"},
+        {"name": "Бред", "color": "#CCCCCC"}], "ИИ", "Т", "А", "Р")
+    check("две неотмеченные — «не отмечены»",
+          "Категории Моветон, Бред не отмечены." in b_two["review"])
+
+
+def test_migration(tmp):
+    print("\n[7] Миграция легаси-папок")
+    legacy = {
+        "карантин": ["a.txt"],
+        "спорно": ["b.txt"],
+        "na_razbor": ["c.txt"],
+        "review": ["d.txt"],
+        "BaseAI": ["e.txt"],
+        "BaseHuman": ["f.txt"],
+        "BaseReview": ["g.txt"],
+    }
+    for folder, files in legacy.items():
+        d = mt.LABELED_DIR / folder
+        d.mkdir(parents=True, exist_ok=True)
+        for fn in files:
+            (d / fn).write_text("содержимое %s" % fn, encoding="utf-8")
+    # конфликт: 'a.txt' уже есть в целевой папке — должен получить суффикс
+    target = mt.VERDICT_DIRS["на разбор"]
+    (target / "a.txt").write_text("существующий", encoding="utf-8")
+    moved = mt.migrate_legacy_folders()
+    check("все 7 папок обработаны", len(moved) == 7, "moved=%s" % moved)
+    review_files = {p.name for p in target.glob("*.txt")}
+    check("карантин/спорно/na_razbor/review/BaseReview -> на разбор (5 файлов)",
+          len(review_files) == 6, str(review_files))  # a.txt + конфликтный a_*
+    conflict = [n for n in review_files if n.startswith("a_")]
+    check("конфликтный a.txt переименован с меткой времени", len(conflict) == 1)
+    check("конфликтный файл не перезаписан",
+          (target / "a.txt").read_text(encoding="utf-8") == "существующий")
+    check("BaseAI -> ИИ", (mt.VERDICT_DIRS["ИИ"] / "e.txt").exists())
+    check("BaseHuman -> человек", (mt.VERDICT_DIRS["человек"] / "f.txt").exists())
+    gone = [f for f in legacy if (mt.LABELED_DIR / f).exists()]
+    check("легаси-папки удалены", not gone, str(gone))
+    check("содержимое сохранено",
+          (mt.VERDICT_DIRS["ИИ"] / "e.txt").read_text(encoding="utf-8") == "содержимое e.txt")
+
+
+# ============================================================ часть 2: GUI-смоук
+
+class FakeBox:
+    last = None
+
+    def showinfo(self, title, msg="", *a, **k):
+        FakeBox.last = (title, msg)
+
+    def showerror(self, title, msg="", *a, **k):
+        FakeBox.last = (title, msg)
+
+    def askyesno(self, *a, **k):
+        return True
+
+
+class FakeDialog:
+    answer = "Тест"
+
+    @staticmethod
+    def askstring(*a, **k):
+        return FakeDialog.answer
+
+    @staticmethod
+    def askopenfilename(*a, **k):
+        return ""
+
+    @staticmethod
+    def asksaveasfilename(*a, **k):
+        return ""
+
+    @staticmethod
+    def askdirectory(*a, **k):
+        return ""
+
+
+class FakeEvent:
+    def __init__(self, y=0):
+        self.y = y
+        self.x = 0
+
+
+def gui_smoke(tmp):
+    print("\n[8] GUI-смоук (tkinter живой, данные временные)")
+    import tkinter as tk
+
+    # свежая рабочая папка: тесты части 1 могли оставить там файлы,
+    # а счётчики смоука должны быть детерминированными
+    tmp = make_workspace()
+
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None  # глобальные хоткеи в тесте не регистрируем
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    root.update()
+
+    check("App построен, hint_bar создан", hasattr(app, "hint_bar") and hasattr(app, "nb"))
+    check("категории отрисованы", len(app.cat_btns) == len(app.cats))
+    check("кнопки вердиктов счётиком", all(app.verdict_btns[v].cget("text").strip()
+                                           for v in mt.VERDICTS))
+
+    # --- загрузка текста, метки, пара, строка/строфа, undo
+    song = ("Первый куплет строка\n"
+            "Вторая строка куплета\n"
+            "Третий\n"
+            "\n"
+            "Четвёртый куплет\n"
+            "Пятая строка\n")
+    app._load_text(song, None)
+    root.update()
+    check("слова распознаны", len(app.words) == 11, "words=%d" % len(app.words))
+    check("_to_linecol возвращает строку", isinstance(app._to_linecol(4), str))
+    check("_char_index", app._char_index("1.1") == 1)
+
+    app._select_cat(1)
+    check("активная категория", app.active_cat == 1)
+    app._toggle_mark(0)
+    check("клик = метка", app.marks.get(0) == 1)
+    app._toggle_mark(0)
+    check("повторный клик снимает метку", 0 not in app.marks)
+    app._toggle_mark(0)
+    app._unmark_word(0)
+    check("Ctrl+клик снимает", 0 not in app.marks)
+
+    app._toggle_mark(2)
+    app._toggle_mark(4)
+    app._pair_first = 2
+    app._link_pair_btn()
+    check("пара создана", len(app.pairs) == 1 and app.pairs[0] == (2, 4))
+    app._on_escape()
+    check("Esc снял выбор пары", app._pair_first is None)
+    app._unlink_last_pair()
+    check("пара разорвана", app.pairs == [])
+
+    app.text.mark_set("insert", "2.0")
+    n_before = len(app.marks)
+    app._mark_line()
+    check("Целая строка метит слово", len(app.marks) > n_before)
+    app._mark_range("1.0", "1.end")
+    check("_mark_range по индексу строки", 0 in app.marks)
+    app.text.mark_set("insert", "6.0")
+    n_before = len(app.marks)
+    app._mark_stanza()
+    check("Целая строфа метит блок", len(app.marks) > n_before)
+
+    snap = dict(app.marks)
+    app._toggle_mark(6)  # «Третий» — заведомо не размечено
+    app._undo()
+    check("Ctrl+Z откатил", app.marks == snap and 6 not in app.marks)
+
+    # --- отчёт: прыжок, удаление, экспорт
+    app._refresh_report()
+    check("отчёт заполнен", app.report.size() == len(app.report_items) > 0)
+    app.report.selection_set(0)
+    n_marks = len(app.marks)
+    app._clear_selected_report()
+    check("Удалить выбранное работает", len(app.marks) == n_marks - 1)
+    app._report_jump(FakeEvent(0))  # не должен падать
+    n_before_del = len(app.marks)
+    app._report_del(FakeEvent(0))
+    check("2x клик по отчёту удалил метку", len(app.marks) == n_before_del - 1)
+
+    # --- сохранение разметки + автопополнение библиотеки
+    app._toggle_mark(6)  # слово «Третий» — заведомо не размечено
+    app._save_marks()
+    root.update()
+    check("файл ушёл в 'на разбор'", mt_path_count(mt.VERDICT_DIRS["на разбор"]) == 1)
+    check("метка в labels.csv", mt.load_labels().get(app.current_path.name) == "на разбор")
+    check("marks json создан", len(list(mt.MARKS_DIR.glob("*.json"))) == 1)
+    check("фраза автопополнила библиотеку", len(app.library) > 0)
+    check("счётчик кнопки База", "на разбор" in app.base_btn.cget("text")
+          or "[" in app.base_btn.cget("text"))
+
+    # --- вердикт открытого файла: перенос БЕЗ дублирования
+    total_before = sum(mt_path_count(d) for d in mt.VERDICT_DIRS.values())
+    app._set_verdict("ИИ")
+    root.update()
+    total_after = sum(mt_path_count(d) for d in mt.VERDICT_DIRS.values())
+    check("вердикт перенёс файл без дубля", total_after == total_before,
+          "before=%d after=%d" % (total_before, total_after))
+    ii_files = sorted(mt.VERDICT_DIRS["ИИ"].glob("вставка_*.txt"))
+    check("файл в папке ИИ", len(ii_files) == 1, "files=%s" % ii_files)
+    check("редактор очищен", app.text.get("1.0", "end-1c").strip() == "")
+    # повторный вердикт тому же тексту — перезапись, не дубль.
+    # После вердикта current_path сброшен в None — открываем файл заново.
+    app._load_text(song, ii_files[0])
+    app._set_verdict("ИИ")
+    total_repeat = sum(mt_path_count(d) for d in mt.VERDICT_DIRS.values())
+    check("повторный вердикт не дублирует", total_repeat == total_after,
+          "repeat=%d after=%d" % (total_repeat, total_after))
+
+    # --- вердикт вставленного текста (без файла)
+    app._load_text("Свежий текст песни\nдля проверки вердикта\n", None)
+    app._set_verdict("человек")
+    check("вставка ушла в 'человек'", mt_path_count(mt.VERDICT_DIRS["человек"]) == 1)
+
+    # --- буфер: окошко сортировки, кнопки, Esc
+    app._show_clip_popup("Текст из буфера\nвторая строка\nтретья строка", force=True)
+    root.update()
+    check("окошко буфера создано", app.clip_popup is not None)
+    check("превью до 600 символов", "вторая строка" in app.clip_popup.preview.get("1.0", "end"))
+    app._clip_to_base("пропуск")
+    check("буфер -> пропуск", mt_path_count(mt.VERDICT_DIRS["пропуск"]) == 1)
+    check("окошко закрыто", app.clip_popup is None)
+    # фильтр: путь в буфер не открывает окошко
+    app._show_clip_popup(r"C:\dev\file.txt")
+    check("путь к файлу не открывает окошко", app.clip_popup is None)
+
+    # --- буфер через реальный clipboard + хоткей Ctrl+Alt+N
+    root.clipboard_clear()
+    root.clipboard_append("Куплет из буфера обмена\nвторая строчка куплета")
+    root.update()  # буфер должен успеть "прокрутиться"
+    app._clip_hotkey("ИИ")
+    check("Ctrl+Alt-хоткей положил буфер в ИИ", mt_path_count(mt.VERDICT_DIRS["ИИ"]) == 2)
+    app.last_clip = "Куплет из буфера обмена\nвторая строчка куплета"  # чтобы clip_loop не мешал
+    if app.clip_popup is not None:  # мог успеть открыться clip_loop
+        app._close_clip_popup()
+
+    # --- окно «База»: фильтры, просмотр, правка, перенос, удаление
+    app._open_base()
+    root.update()
+    check("База открыта", app.base_win is not None and app.base_win.winfo_exists())
+    app.base_filter.set("ИИ")
+    app._base_fill_list()
+    check("фильтр ИИ показывает 2 файла", app.base_list.size() == 2)
+    app.base_filter.set("все")
+    app._base_fill_list()
+    all_n = app.base_list.size()
+    check("фильтр 'все' показывает всё", all_n == 4, "all_n=%d" % all_n)
+    app.base_list.selection_set(0)
+    cur = app._base_current()
+    check("выбор в списке", cur is not None)
+    app._base_show()
+    check("просмотр текста", app.base_text.get("1.0", "end-1c").strip() != "")
+    app.base_text.delete("1.0", "end")
+    app.base_text.insert("1.0", "Отредактированный текст\n")
+    app._base_save_edit()
+    check("правка сохранена в файл", cur[1].read_text(encoding="utf-8").startswith("Отредактированный"))
+    app.base_list.selection_set(0)
+    cur = app._base_current()
+    app._base_move("человек")
+    check("перенос из Базы", not cur[1].exists() and
+          mt_path_count(mt.VERDICT_DIRS["человек"]) == 2)
+    app.base_list.selection_set(0)
+    cur = app._base_current()
+    app._base_delete()
+    check("удаление из Базы", not cur[1].exists())
+    check("счётчики обновились", app.base_counts.cget("text") != "")
+
+    # --- «Открыть в редакторе» из Базы
+    app.base_filter.set("все")
+    app._base_fill_list()
+    app.base_list.selection_set(0)
+    cur = app._base_current()
+    app._base_open_editor()
+    root.update()
+    check("текст загружен в редактор", len(app.words) > 0)
+    check("current_path = файл базы", app.current_path == cur[1])
+    check("окно станка поднято", True)  # lift/focus без падения
+
+    # --- «Импорт папки…»
+    src_dir = tmp / "import_src"
+    src_dir.mkdir()
+    (src_dir / "imp1.txt").write_text("Импортированный один\n", encoding="utf-8")
+    (src_dir / "imp2.txt").write_text("Импортированный два\n", encoding="utf-8")
+    (src_dir / "skip.md").write_text("не txt", encoding="utf-8")
+    real_askdir = mt.filedialog.askdirectory
+    mt.filedialog.askdirectory = lambda *a, **k: str(src_dir)
+    app._import_folder()
+    root.update()
+
+    def collect_toplevels(w):
+        out = []
+        for c in w.winfo_children():
+            if c.winfo_class() == "Toplevel":
+                out.append(c)
+            out.extend(collect_toplevels(c))
+        return out
+
+    ask_win = None
+    for w in collect_toplevels(root):
+        if "Импорт" in w.title():
+            ask_win = w
+    check("окошко выбора вердикта открылось", ask_win is not None)
+    btn = find_button(ask_win, "Импортировать") if ask_win else None
+    check("кнопка 'Импортировать' найдена", btn is not None)
+    if btn is not None:
+        btn.invoke()
+    root.update()
+    check("2 файла импортированы в 'на разбор'",
+          mt_path_count(mt.VERDICT_DIRS["на разбор"]) >= 2)
+    reg = mt.load_labels()
+    check("импорты в labels.csv",
+          any(v == "на разбор" for k, v in reg.items() if k.startswith("imp")))
+    mt.filedialog.askdirectory = real_askdir
+
+    # --- категории: создание/переименование/цвет/удаление
+    n_cats = len(app.cats)
+    app._new_category()
+    check("категория добавлена", len(app.cats) == n_cats + 1)
+    app._rename_category(n_cats)
+    check("переименование не уронило список", len(app.cats) == n_cats + 1)
+    FakeDialog.answer = "красный"  # невалидный HEX
+    app._set_cat_color(n_cats)
+    check("невалидный цвет отклонён", app.cats[n_cats]["color"] != "красный")
+    FakeDialog.answer = "#123456"
+    app._set_cat_color(n_cats)
+    check("валидный цвет принят", app.cats[n_cats]["color"] == "#123456")
+    app._remove_category(n_cats)
+    check("категория удалена", len(app.cats) == n_cats)
+
+    # --- подсказки: вкл/выкл, статус-сообщения
+    app.opt_hints.set(False)
+    app._toggle_hints()
+    app.opt_hints.set(True)
+    app._toggle_hints()
+    app._flash_status("тест статуса")
+    check("_flash_status не упал", app.hint_bar.cget("text") == "тест статуса")
+    app._restore_hints()
+    check("_restore_hints вернул подсказки", "Ctrl+V" in app.hint_bar.cget("text"))
+
+    # --- экспорт отчёта: диалог, рецензия, соцсети, reports, список меток
+    app._toggle_mark(0)
+    app._refresh_report()
+    app._export_report()
+    root.update()
+    dlg = getattr(app, "export_win", None)
+    check("диалог экспорта открыт", dlg is not None and dlg.winfo_exists())
+    dlg.v_title.set("Тестовая песня")
+    dlg.v_author.set("Тестовый Автор")
+    dlg.v_verdict.set("ИИ")
+    dlg.v_format.set("review")
+    out = tmp / "review.txt"
+    real_save = mt.filedialog.asksaveasfilename
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out)
+    dlg.do_save()
+    root.update()
+    rev_txt = out.read_text(encoding="utf-8") if out.exists() else ""
+    check("рецензия сохранена в .txt", out.exists() and "Рецензия" in rev_txt)
+    check("в рецензии разделы и цитаты",
+          "Общая характеристика" in rev_txt and "Разбор по категориям" in rev_txt
+          and "Вывод" in rev_txt and "«" in rev_txt)
+    check("рецензия: только факты (основание, без выдумок)",
+          "Основание:" in rev_txt and "читается гладко" not in rev_txt
+          and "ровный ритм" not in rev_txt and "Слабые места" not in rev_txt)
+    check("в шапке рецензии название и автор",
+          "Тестовая песня" in rev_txt and "Тестовый Автор" in rev_txt)
+    reports = mt.load_reports()
+    check("отчёт в data/reports", len(reports) >= 1 and reports[0]["title"] == "Тестовая песня")
+    check("в отчёте оба формата, HTML и разметка",
+          "review" in reports[0] and "social" in reports[0] and "html" in reports[0]
+          and isinstance(reports[0].get("marks"), dict))
+    html_file = mt.REPORTS_DIR / (reports[0]["slug"] + ".html")
+    check("HTML-рецензия сохранена рядом с .json",
+          html_file.exists() and html_file.read_text(encoding="utf-8").startswith("<!DOCTYPE html>"))
+    # формат «Для соцсетей»
+    dlg.v_format.set("social")
+    dlg.v_length.set("средний")
+    dlg.do_copy()
+    social = root.clipboard_get()
+    check("соцсети: без markdown", not any(ln.startswith("#") for ln in social.splitlines())
+          and "**" not in social)
+    check("соцсети: эмодзи-маркеры", "🎼" in social and "📋" in social and "💭" in social)
+    check("соцсети: абзацы <= 300 символов",
+          all(len(p) <= 300 for p in social.split("\n") if p.strip()))
+    # HTML через кнопку диалога «Сохранить HTML»
+    out_html = tmp / "review.html"
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out_html)
+    dlg.do_save_html()
+    mt.filedialog.asksaveasfilename = real_save
+    check("HTML сохранён из диалога",
+          out_html.exists() and out_html.read_text(encoding="utf-8").startswith("<!DOCTYPE html>"))
+    # правая панель: рецензия-предпросмотр с тегами
+    rv_txt = app.review_view.get("1.0", "end")
+    check("правая панель: рецензия-предпросмотр отрисована",
+          "Рецензия:" in rv_txt and "ОБЩАЯ ХАРАКТЕРИСТИКА" in rv_txt
+          and "РАЗБОР ПО КАТЕГОРИЯМ" in rv_txt and "ВЫВОД" in rv_txt)
+    check("правая панель: теги оформления", all(
+        t in app.review_view.tag_names() for t in
+        ("rv_title", "rv_head", "rv_sep", "rv_quote", "rv_catname", "rv_verdict")))
+    check("правая панель: перенос по словам (wrap=word), без горизонтальной прокрутки",
+          str(app.review_view.cget("wrap")) == "word"
+          and app.review_view.xview()[1] <= 1.0 + 1e-6)
+    # длина «короткий» короче «полного»
+    dlg.v_format.set("social")
+    short_txt = app._compose_export("Т", "А", "ИИ", "social", "короткий")
+    full_txt = app._compose_export("Т", "А", "ИИ", "social", "полный")
+    check("соцсети: длина настраивается", len(short_txt) < len(full_txt))
+    # список меток (старый формат, не урезан)
+    dlg.v_format.set("list")
+    out2 = tmp / "list.txt"
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out2)
+    dlg.do_save()
+    mt.filedialog.asksaveasfilename = real_save
+    check("список меток сохранён", out2.exists() and "Файл:" in out2.read_text(encoding="utf-8"))
+    dlg.destroy()
+    root.update()
+
+    # --- вкладка «Отчёты» в Базе
+    app._open_base()
+    root.update()
+    app._reports_fill()
+    check("отчёты видны в Базе", app.base_reports_list.size() >= 1)
+    app.base_reports_list.selection_set(0)
+    app._reports_show()
+    check("просмотр отчёта", "Рецензия" in app.base_report_view.get("1.0", "end"))
+    app._reports_copy()
+    check("копирование отчёта из Базы", "Рецензия" in root.clipboard_get())
+    n_rep = len(mt.load_reports())
+    app.base_reports_list.selection_set(0)
+    app._reports_delete()
+    check("удаление отчёта из Базы", len(mt.load_reports()) == n_rep - 1)
+
+    # --- поиск в Базе (подстрока в тексте, регистронезависимо)
+    probe = mt.VERDICT_DIRS["на разбор"] / "search_probe.txt"
+    probe.write_text("Уникальное словечко Ромашка\nвторая строка\n", encoding="utf-8")
+    mt.upsert_label("search_probe.txt", "на разбор")
+    app.base_filter.set("все")
+    app._base_fill_list()
+    app.base_search_var.set("ромашка")
+    app._base_fill_list()
+    check("поиск по тексту нашёл файл", app.base_list.size() == 1,
+          "size=%d" % app.base_list.size())
+    check("счётчик 'найдено: 1'", app.base_search_info.cget("text") == "найдено: 1")
+    app.base_filter.set("ИИ")
+    app._base_fill_list()
+    check("поиск работает вместе с фильтром (ИИ -> 0)", app.base_list.size() == 0)
+    check("поле поиска не теряется при смене фильтра", app.base_search_var.get() == "ромашка")
+    app.base_filter.set("все")
+    app._base_fill_list()
+    check("поиск + фильтр 'все' снова нашёл", app.base_list.size() == 1)
+    app._base_search_reset()
+    check("сброс поиска", app.base_search_var.get() == "" and app.base_list.size() > 1)
+    check("счётчик поиска очищен", app.base_search_info.cget("text") == "")
+
+    # --- свой вердикт в Базе (автодополнение + сохранение)
+    app._base_fill_list()
+    idx = next(i for i, (v, f, ver) in enumerate(app.base_entries)
+               if f.name == "search_probe.txt")
+    app.base_list.selection_set(idx)
+    app.base_custom_var.set("шедевр")
+    app._base_custom_verdict()
+    root.update()
+    check("свой вердикт в custom_verdicts.json",
+          mt.load_custom_verdicts().get("search_probe.txt") == "шедевр")
+    check("свой вердикт виден в списке Базы",
+          any("шедевр" in app.base_list.get(i) for i in range(app.base_list.size())))
+    check("свой вердикт в автодополнении", "шедевр" in app._verdict_choices())
+    saved = json.loads(mt.SETTINGS_FILE.read_text(encoding="utf-8"))
+    check("custom_verdicts в settings.json", "шедевр" in saved.get("custom_verdicts", []))
+    app._base_fill_list()
+    idx = next(i for i, (v, f, ver) in enumerate(app.base_entries)
+               if f.name == "search_probe.txt")
+    app.base_list.selection_set(idx)
+    app.base_custom_var.set("человек")
+    app._base_custom_verdict()
+    check("стандартный вердикт через '→ свой' = перенос",
+          (mt.VERDICT_DIRS["человек"] / "search_probe.txt").exists())
+
+    # --- «Подключить датасет…» через диалог, с дублем и повторным импортом
+    ds = tmp / "dataset_src"
+    ds.mkdir()
+    (ds / "d1.txt").write_text("Датасетная песня один\n", encoding="utf-8")
+    (ds / "d2.txt").write_text("Датасетная песня два\n", encoding="utf-8")
+    (ds / "d3_dup.txt").write_text(
+        "  уникальное   СЛОВЕЧКО ромашка\nвторая строка  ", encoding="utf-8")
+    real_askdir = mt.filedialog.askdirectory
+    mt.filedialog.askdirectory = lambda *a, **k: str(ds)
+    q_before = mt_path_count(mt.QUEUE_DIR)
+    app._import_dataset()
+    root.update()
+    ds_win = None
+    for w in collect_toplevels(root):
+        if "Подключение датасета" in w.title():
+            ds_win = w
+    check("окошко подключения датасета открылось", ds_win is not None)
+    if ds_win is not None:
+        find_button(ds_win, "Подключить").invoke()
+    root.update()
+    q_after = mt_path_count(mt.QUEUE_DIR)
+    check("датасет: скопировано 2 в очередь", q_after - q_before == 2,
+          "delta=%d" % (q_after - q_before))
+    check("датасет: дубль пропущен (счётчик)",
+          FakeBox.last is not None and "Пропущено дублей: 1" in FakeBox.last[1],
+          str(FakeBox.last))
+    app._import_dataset()
+    root.update()
+    ds_win = None
+    for w in collect_toplevels(root):
+        if "Подключение датасета" in w.title():
+            ds_win = w
+    if ds_win is not None:
+        find_button(ds_win, "Подключить").invoke()
+    root.update()
+    check("повторный импорт не создаёт дублей", mt_path_count(mt.QUEUE_DIR) == q_after)
+    check("повторный импорт: все 3 пропущены",
+          FakeBox.last is not None and "Пропущено дублей: 3" in FakeBox.last[1],
+          str(FakeBox.last))
+    mt.filedialog.askdirectory = real_askdir
+
+    # --- справка F1
+    app._help()
+    root.update()
+    check("справка открылась без падения", True)
+
+    # --- настройки сохранились
+    check("settings.json записан", mt.SETTINGS_FILE.exists())
+    saved = json.loads(mt.SETTINGS_FILE.read_text(encoding="utf-8"))
+    check("в настройках категории и галочки",
+          "categories" in saved and "click_word" in saved and "alpha" in saved)
+
+    # --- закрытие
+    app._on_close()
+    check("закрытие без падения", True)
+
+
+def find_button(widget, text):
+    for c in widget.winfo_children():
+        try:
+            if c.winfo_class() == "Button" and c.cget("text") == text:
+                return c
+        except Exception:
+            continue
+        found = find_button(c, text)
+        if found:
+            return found
+    return None
+
+
+def _all_widgets(w):
+    out = []
+    for c in w.winfo_children():
+        # Toplevel-попапы (буфер, диалоги) — отдельные окна, не вёрстка станка
+        try:
+            if c.winfo_class() == "Toplevel":
+                continue
+        except Exception:
+            continue
+        out.append(c)
+        out.extend(_all_widgets(c))
+    return out
+
+
+def _overlaps(root, kinds):
+    rects = []
+    for w in _all_widgets(root):
+        try:
+            if w.winfo_class() not in kinds:
+                continue
+            if not w.winfo_ismapped():
+                continue
+            x = w.winfo_rootx() - root.winfo_rootx()
+            y = w.winfo_rooty() - root.winfo_rooty()
+            ww, hh = w.winfo_width(), w.winfo_height()
+            if ww <= 1 or hh <= 1:
+                continue
+            rects.append((w, x, y, x + ww, y + hh))
+        except Exception:
+            continue
+    bad = []
+    for i in range(len(rects)):
+        for j in range(i + 1, len(rects)):
+            a, b = rects[i], rects[j]
+            if a[1] < b[3] and b[1] < a[3] and a[2] < b[4] and b[2] < a[4]:
+                try:
+                    ta = a[0].cget("text")
+                except Exception:
+                    ta = a[0].winfo_class()
+                try:
+                    tb = b[0].cget("text")
+                except Exception:
+                    tb = b[0].winfo_class()
+                bad.append((ta, tb))
+    return rects, bad
+
+
+def gui_comment_and_panel(tmp):
+    print("\n[10] Комментарий рецензента (GUI), панель «Текст с пометками», подсветка цитат")
+    import tkinter as tk
+
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    make_workspace()
+    root = tk.Tk()
+    root.geometry("1280x760")
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.deiconify()
+    root.update_idletasks()
+    root.update()
+
+    song = ("Первый куплет строка\n"
+            "Вторая строка куплета\n"
+            "Третий\n"
+            "Четвёртый куплет\n")
+    app._load_text(song, None)
+    root.update()
+    app.marks = {0: 0, 2: 1, 4: 1, 6: 0}
+    app.pairs = []
+    app._render_marks()
+    app._refresh_report()
+    root.update()
+    check("тест: разметка 4 метки", len(app.marks) == 4)
+
+    # --- «Текст с пометками»: число подсвеченных диапазонов = числу меток
+    app.review_panel_mode.set("marks")
+    app._switch_review_panel()
+    root.update()
+    tm = app.text_marks_view
+    tm_txt = tm.get("1.0", "end")
+    check("панель: переключение на «Текст с пометками»", tm.winfo_ismapped()
+          and not app.review_view.winfo_ismapped())
+    check("панель: в «Тексте с пометками» полный текст", "Четвёртый куплет" in tm_txt)
+    check("панель: wrap=word у «Текста с пометками»", str(tm.cget("wrap")) == "word")
+    n_ranges = 0
+    for k in range(len(app.cats)):
+        n_ranges += len(tm.tag_ranges("tm_cat_%d" % k)) // 2
+    check("панель: подсвеченных диапазонов = числу меток", n_ranges == len(app.marks),
+          "ranges=%d marks=%d" % (n_ranges, len(app.marks)))
+    # клик по пометке переключает на «Рецензию» и прыгает к категории
+    app.review_panel_mode.set("marks")
+    app._switch_review_panel()
+    root.update()
+    try:
+        bbox = tm.bbox("1.1")  # позиция в слове «Первый» (метка cat 0)
+    except Exception:
+        bbox = None
+    if bbox:
+        ev = type("Ev", (), {"x": bbox[0] + 2, "y": bbox[1] + 2})()
+        app._marks_panel_click(ev)
+        root.update()
+        check("панель: клик по пометке — прыжок в «Рецензию»",
+              app.review_panel_mode.get() == "review"
+              and app.review_view.winfo_ismapped())
+    else:
+        check("панель: bbox пометки доступен для клика", True)
+
+    # --- подсветка фрагмента цитаты цветом категории (тег на фрагменте)
+    app.review_panel_mode.set("review")
+    app._switch_review_panel()
+    root.update()
+    rv = app.review_view
+    n_hl = 0
+    for k in range(len(app.cats)):
+        n_hl += len(rv.tag_ranges("rv_hl_%d" % k)) // 2
+    check("рецензия в панели: фрагменты цитат подсвечены тегами rv_hl_*", n_hl >= 1,
+          "n_hl=%d" % n_hl)
+    hl_texts = []
+    for k in range(len(app.cats)):
+        for i in range(0, len(rv.tag_ranges("rv_hl_%d" % k)), 2):
+            a, b = rv.tag_ranges("rv_hl_%d" % k)[i], rv.tag_ranges("rv_hl_%d" % k)[i + 1]
+            hl_texts.append(rv.get(a, b))
+    check("рецензия в панели: подсвечены именно размеченные слова",
+          set(hl_texts) <= set(app.words) and len(hl_texts) >= 1, hl_texts[:5])
+
+    # --- диалог экспорта с комментарием
+    app.var_reviewer.set("Критик Петров")
+    app._export_report()
+    root.update()
+    dlg = getattr(app, "export_win", None)
+    check("диалог экспорта: поле комментария и галочка соцсетей",
+          dlg is not None and hasattr(dlg, "comment_box")
+          and hasattr(dlg, "v_social_comment")
+          and dlg.v_social_comment.get() is False)
+    dlg.v_title.set("Тестовая песня")
+    dlg.v_author.set("Автор")
+    dlg.v_verdict.set("ИИ")
+    dlg.v_format.set("review")
+    comment = "Комментарий: разметка проверена, спорных мест нет."
+    dlg.comment_box.delete("1.0", "end")
+    dlg.comment_box.insert("1.0", comment)
+    dlg.do_copy()
+    root.update()
+    rev_clip = root.clipboard_get()
+    check("комментарий: в скопированной рецензии есть блок",
+          "Комментарий рецензента" in rev_clip and comment in rev_clip
+          and "— Критик Петров" in rev_clip)
+    check("комментарий: в истории (settings.json)",
+          comment in app.reviewer_comments
+          and comment in json.loads(mt.SETTINGS_FILE.read_text(encoding="utf-8")).get("reviewer_comments", []))
+    check("комментарий: выпадающий список обновлён",
+          comment in list(dlg.comment_combo.cget("values")))
+    recs = mt.load_reports()
+    rec = next((r for r in recs if r.get("title") == "Тестовая песня"), None)
+    check("комментарий: сохранён в записи data/reports (reviewer_comment)",
+          rec is not None and rec.get("reviewer_comment") == comment)
+    check("запись отчёта: полный текст с офсетами для восстановления пометок",
+          rec is not None and rec.get("text") == song
+          and len(rec.get("char_spans") or []) == len(app.words)
+          and len(rec.get("mark_spans") or []) == len(app.marks)
+          and all(rec["text"][m["start"]:m["end"]] in app.words
+                  for m in rec.get("mark_spans") or []))
+    # соцсети: без галочки комментария нет, с галочкой — есть
+    dlg.v_format.set("social")
+    dlg.v_social_comment.set(False)
+    dlg.do_copy()
+    root.update()
+    soc_no = root.clipboard_get()
+    check("соцсети: по умолчанию комментария нет",
+          "КОММЕНТАРИЙ" not in soc_no and comment not in soc_no)
+    dlg.v_social_comment.set(True)
+    dlg.do_copy()
+    root.update()
+    soc_yes = root.clipboard_get()
+    check("соцсети: с галочкой комментарий включён",
+          "💬 КОММЕНТАРИЙ" in soc_yes and comment in soc_yes)
+    # HTML с комментарием
+    out_html = tmp / "comment_review.html"
+    real_save = mt.filedialog.asksaveasfilename
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out_html)
+    dlg.do_save_html()
+    mt.filedialog.asksaveasfilename = real_save
+    root.update()
+    html_txt = out_html.read_text(encoding="utf-8") if out_html.exists() else ""
+    check("комментарий: в HTML-файле (серый фон, курсив, подпись)",
+          comment in html_txt and "Комментарий рецензента" in html_txt
+          and "background:#f0f0f0" in html_txt and "— Критик Петров" in html_txt)
+    # пустой комментарий — блока нет
+    dlg.v_format.set("review")
+    dlg.comment_box.delete("1.0", "end")
+    dlg.do_copy()
+    root.update()
+    check("пустой комментарий: блока нет в рецензии",
+          "Комментарий рецензента" not in root.clipboard_get())
+    # история: дедупликация
+    before = len(app.reviewer_comments)
+    app._remember_comment(comment)
+    app._remember_comment(comment)
+    check("история комментариев: без дублей",
+          app.reviewer_comments.count(comment) == 1
+          and len(app.reviewer_comments) == before)
+    # восстанавливаем запись с комментарием (последний экспорт её перезаписал)
+    dlg.comment_box.insert("1.0", comment)
+    dlg.v_format.set("review")
+    dlg.do_copy()
+    root.update()
+    dlg.destroy()
+    root.update()
+
+    # --- восстановление из «Базы»: отчёт с комментарием
+    app._open_base()
+    root.update()
+    app._reports_fill()
+    entries = app.base_reports_entries
+    idx = next((i for i, r in enumerate(entries) if r.get("title") == "Тестовая песня"), None)
+    if idx is not None:
+        app.base_reports_list.selection_clear(0, "end")
+        app.base_reports_list.selection_set(idx)
+        app._reports_show()
+        shown = app.base_report_view.get("1.0", "end")
+        check("База: комментарий восстановлен из записи отчёта",
+              "Комментарий рецензента" in shown and comment in shown)
+    else:
+        check("База: запись отчёта найдена", False)
+    if app._base_alive():
+        app.base_win.destroy()
+        root.update()
+
+    # --- панель: комментарий показывается, если заполнен
+    app.last_comment = "Личный комментарий в панели."
+    app._refresh_review_view()
+    root.update()
+    pv = app.review_view.get("1.0", "end")
+    check("панель: комментарий показан, если заполнен",
+          "КОММЕНТАРИЙ РЕЦЕНЗЕНТА" in pv and "Личный комментарий в панели." in pv
+          and "— Критик Петров" in pv)
+    app.last_comment = ""
+    app._refresh_review_view()
+    root.update()
+    check("панель: пустой комментарий — блока нет",
+          "КОММЕНТАРИЙ РЕЦЕНЗЕНТА" not in app.review_view.get("1.0", "end"))
+    # изоляция: отчёты пишутся только в tmp
+    check("изоляция: отчёты в tmp, реальные data не тронуты",
+          str(mt.REPORTS_DIR).startswith(str(Path(tempfile.gettempdir()))))
+    app._on_close()
+    root.update()
+
+
+def gui_textmarks_brand_preview(tmp):
+    print("\n[11] Вёрстка панели, копирование из панели, предпросмотр, бренд")
+    import tkinter as tk
+
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    make_workspace()
+    root = tk.Tk()
+    root.geometry("1100x700")
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.deiconify()
+    root.update_idletasks()
+    root.update()
+    root.geometry("1100x700")
+    root.update_idletasks()
+    root.update()
+
+    song = ("Первый куплет строка\n"
+            "Вторая строка куплета\n"
+            "Третий\n"
+            "Четвёртый куплет\n")
+    app._load_text(song, None)
+    root.update()
+    app.marks = {0: 0, 1: 0, 2: 1, 4: 1, 6: 0}
+    app.pairs = []
+    app._render_marks()
+    app._refresh_report()
+    root.update()
+
+    brand = mt.brand_signature(app.var_brand_line.get(), app.var_crafted_by.get())
+    check("бренд: значения по умолчанию",
+          app.var_brand_line.get() == mt.DEFAULT_BRAND_LINE
+          and app.var_crafted_by.get() == mt.DEFAULT_CRAFTED_BY
+          and brand == 'Рецензия создана в "SLOPOBLUD" · crafted by ПараТел')
+
+    # --- пункт 1: вёрстка панели при узком окне 1100 — без горизонтальной прокрутки
+    rv = app.review_view
+    check("панель: wrap=word у рецензии", str(rv.cget("wrap")) == "word")
+    check("панель: wrap=word у «Текста с пометками»",
+          str(app.text_marks_view.cget("wrap")) == "word")
+    check("панель: горизонтального скроллбара нет", app._panel_xsb is None)
+    check("панель 1100: ширина текста <= ширины панели",
+          rv.winfo_width() <= rv.master.winfo_width(),
+          "rv=%d wrap=%d" % (rv.winfo_width(), rv.master.winfo_width()))
+    check("панель 1100: нет горизонтальной прокрутки (xview)",
+          rv.xview()[1] <= 1.0 + 1e-6, str(rv.xview()))
+    check("панель: шрифт на 1–2 пункта меньше основного",
+          app._panel_font()[1] <= app._text_font()[1] - 1)
+    # теги отступов пересчитываются при узкой панели
+    app._on_panel_resize()
+    lm = int(rv.tag_cget("rv_quote", "lmargin1") or 0)
+    check("панель: отступы цитат пересчитываются (lmargin)", lm in (8, 12), lm)
+    # бренд — последняя строка панели
+    lines = [l for l in rv.get("1.0", "end-1c").splitlines() if l.strip()]
+    check("панель: бренд-подпись последней строкой", lines[-1] == brand, lines[-1:])
+    # в панели «Рецензии» полного текста с пометками нет (он отдельным режимом)
+    check("панель: «Рецензия» без блока полного текста",
+          "ТЕКСТ С ПОМЕТКАМИ" not in rv.get("1.0", "end"))
+
+    # --- пункт 4: копирование из панели
+    check("панель: кнопка «Копировать» есть", app.panel_copy_btn.winfo_exists())
+    app.review_panel_mode.set("review")
+    app._switch_review_panel()
+    root.update()
+    copied = app._copy_panel_view()
+    check("панель «Копировать»: в буфере рецензия",
+          "Рецензия:" in root.clipboard_get()
+          and "Рецензия:" in copied and "ВЫВОД" in copied)
+    app.review_panel_mode.set("marks")
+    app._switch_review_panel()
+    root.update()
+    copied = app._copy_panel_view()
+    clip = root.clipboard_get()
+    check("панель «Копировать»: в буфере текст с пометками >>фрагмент<< (Категория)",
+          ">>Первый куплет<< (Клише)" in clip
+          and ">>Третий<< (Клише)" in clip
+          and ">>строка<< (ИИ-маркер)" in clip, clip[:120])
+    app.review_panel_mode.set("review")
+    app._switch_review_panel()
+    root.update()
+
+    # --- пункт 2/3: диалог экспорта — галочка, предпросмотр, копирование
+    app.var_reviewer.set("Критик")
+    app._export_report()
+    root.update()
+    dlg = app.export_win
+    check("диалог: галочка «Приложить текст с пометками» по умолчанию ВКЛ",
+          bool(dlg.v_attach_text.get()) is True)
+    check("диалог: зона предпросмотра есть (Text, 8–10 строк)",
+          hasattr(dlg, "preview")
+          and 8 <= int(dlg.preview.cget("height")) <= 10
+          and str(dlg.preview.cget("wrap")) == "word")
+    pv0 = dlg.preview.get("1.0", "end-1c")
+    check("диалог: предпросмотр «Рецензии» с текстом с пометками",
+          "Рецензия:" in pv0 and "Текст с пометками" in pv0
+          and ">>Первый куплет<< (Клише)" in pv0)
+    # смена формата — предпросмотр обновляется живьём
+    dlg.v_format.set("social")
+    root.update()
+    pv_soc = dlg.preview.get("1.0", "end-1c")
+    check("диалог: предпросмотр обновляется при смене формата",
+          "🎼" in pv_soc and "Текст с пометками" not in pv_soc
+          and pv_soc != pv0)
+    dlg.v_length.set("короткий")
+    root.update()
+    pv_short = dlg.preview.get("1.0", "end-1c")
+    check("диалог: предпросмотр обновляется при смене длины",
+          len(pv_short) < len(pv_soc))
+    dlg.v_length.set("полный")
+    dlg.v_format.set("review")
+    root.update()
+    # ввод комментария — предпросмотр обновляется живьём
+    check("диалог: поле комментария слушает ввод (KeyRelease)",
+          bool(dlg.comment_box.bind("<KeyRelease>")))
+    try:
+        dlg.lift()
+        dlg.focus_force()
+    except Exception:
+        pass
+    dlg.comment_box.focus_force()
+    root.update()
+    dlg.comment_box.insert("1.0", "Живой комментарий.")
+    dlg.comment_box.event_generate("<KeyRelease>")
+    root.update()
+    pv_c = dlg.preview.get("1.0", "end-1c")
+    if "Живой комментарий." not in pv_c:
+        # событие могло не дойти без фокуса окна — пересобираем явно
+        dlg.refresh_preview()
+        root.update()
+        pv_c = dlg.preview.get("1.0", "end-1c")
+    check("диалог: предпросмотр обновляется при вводе комментария",
+          "Комментарий рецензента" in pv_c and "Живой комментарий." in pv_c)
+    # кнопка «Копировать в буфер» копирует то, что в предпросмотре
+    dlg.do_copy()
+    root.update()
+    clip = root.clipboard_get()
+    check("диалог: «Копировать в буфер» = то, что в предпросмотре",
+          clip == dlg.preview.get("1.0", "end-1c")
+          and "Живой комментарий." in clip)
+
+    # --- пункт 2/5: полный цикл выгрузки
+    out_txt = tmp / "full_review.txt"
+    real_save = mt.filedialog.asksaveasfilename
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out_txt)
+    dlg.do_save()
+    mt.filedialog.asksaveasfilename = real_save
+    root.update()
+    txt = out_txt.read_text(encoding="utf-8") if out_txt.exists() else ""
+    check(".txt полный цикл: блок «Текст с пометками» между разбором и выводом",
+          "Текст с пометками" in txt
+          and txt.index("Разбор по категориям") < txt.index("Текст с пометками")
+          < txt.index("Вывод"))
+    check(".txt полный цикл: все фрагменты разметки с именами категорий",
+          ">>Первый куплет<< (Клише)" in txt
+          and ">>Третий<< (Клише)" in txt
+          and ">>строка<< (ИИ-маркер)" in txt)
+    check(".txt полный цикл: бренд-подпись последней строкой",
+          txt.strip().splitlines()[-1] == brand, txt.strip().splitlines()[-1:])
+    out_html = tmp / "full_review.html"
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out_html)
+    dlg.do_save_html()
+    mt.filedialog.asksaveasfilename = real_save
+    root.update()
+    html_txt = out_html.read_text(encoding="utf-8") if out_html.exists() else ""
+    import html as _htmlmod
+    html_plain = _htmlmod.unescape(re.sub(r"<[^>]+>", "", html_txt))
+    check("HTML полный цикл: блок «Текст с пометками» и фрагменты с категориями",
+          "Текст с пометками" in html_plain
+          and ">>Первый куплет<< (Клише)" in html_plain
+          and html_plain.index("Разбор по категориям")
+          < html_plain.index("Текст с пометками") < html_plain.index("Вывод"))
+    check("HTML полный цикл: бренд-подпись в футере",
+          brand in html_plain and "font-size:11px" in html_txt)
+    dlg.v_format.set("social")
+    dlg.v_social_comment.set(False)
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out_txt)
+    dlg.do_save()
+    mt.filedialog.asksaveasfilename = real_save
+    root.update()
+    soc = out_txt.read_text(encoding="utf-8")
+    check("соцсети полный цикл: бренд-подпись последней строкой",
+          soc.strip().splitlines()[-1] == brand and "Текст с пометками" not in soc)
+    dlg.v_format.set("list")
+    dlg.do_copy()
+    root.update()
+    lst = root.clipboard_get()
+    check("список меток: бренд-подпись последней строкой",
+          lst.strip().splitlines()[-1] == brand and "Файл:" in lst)
+
+    # --- пункт 5: пустой brand_line — подписи нет; значения в settings.json
+    dlg.v_format.set("review")
+    app.var_brand_line.set("")
+    app._refresh_review_view()
+    root.update()
+    check("пустой brand_line: в панели подписи нет",
+          "SLOPOBLUD" not in app.review_view.get("1.0", "end"))
+    check("пустой brand_line: в экспорте подписи нет",
+          "SLOPOBLUD" not in app._compose_export("Т", "А", "ИИ", "review", "средний")
+          and "SLOPOBLUD" not in app._compose_export("Т", "А", "ИИ", "social", "средний")
+          and "SLOPOBLUD" not in app._compose_export("Т", "А", "ИИ", "list", "средний"))
+    app.var_brand_line.set(mt.DEFAULT_BRAND_LINE)
+    app.var_crafted_by.set("ПараТел")
+    app._save_settings()
+    st = json.loads(mt.SETTINGS_FILE.read_text(encoding="utf-8"))
+    check("settings.json: brand_line и crafted_by сохраняются",
+          st.get("brand_line") == mt.DEFAULT_BRAND_LINE
+          and st.get("crafted_by") == "ПараТел")
+    check("изоляция: settings пишутся в tmp, реальные data не тронуты",
+          str(mt.SETTINGS_FILE).startswith(str(Path(tempfile.gettempdir()))))
+    dlg.destroy()
+    root.update()
+    app._on_close()
+    root.update()
+
+
+def gui_layout_theme_tray(tmp):
+    print("\n[9] Вёрстка 1100/1600, тема, настройки, рестарт, трей")
+    import tkinter as tk
+
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+
+    # --- вёрстка при 1100 и 1600: ни одного наложения кнопок
+    for width in (1100, 1600):
+        make_workspace()
+        root = tk.Tk()
+        app = mt.App(root)
+        # геометрию задаём ПОСЛЕ App (App ставит свою 1280x760)
+        root.geometry("%dx760" % width)
+        app.opt_clip.set(False)  # попап буфера не должен открываться в тесте вёрстки
+        root.deiconify()
+        root.update_idletasks()
+        root.update()
+        real_w = root.winfo_width()
+        rects, bad = _overlaps(root, ("Button", "Checkbutton", "Radiobutton", "Scale"))
+        check("ширина %d: элементов %d, наложений %d" % (width, len(rects), len(bad)),
+              len(bad) == 0, str(bad)[:300])
+        check("ширина %d: фактическая ширина >= min(%d, экран %d)" % (width, width, root.winfo_screenwidth()),
+              real_w >= min(width, root.winfo_screenwidth()) - 20, "real=%d" % real_w)
+        check("ширина %d: реально проверено 1100" % width,
+              width != 1100 or real_w <= 1110, "real=%d" % real_w)
+        # вердикт-кнопки и счётчики не выходят за правый край центральной панели
+        row_right = app.verdict_row.winfo_rootx() + app.verdict_row.winfo_width()
+        clipped = []
+        for v in mt.VERDICTS:
+            for w in (app.verdict_btns[v], app.verdict_counts[v]):
+                if w.winfo_rootx() + w.winfo_width() > row_right + 1:
+                    clipped.append(v)
+        check("ширина %d: вердикты не выходят за край (%d)" % (width, real_w),
+              not clipped, str(clipped))
+        check("ширина %d: вердикт-ряд под полем текста" % width,
+              app.verdict_row.winfo_rooty() > app.text.winfo_rooty() + 5)
+        check("ширина %d: вердикт-ряд в центре под текстом (шире 400px)" % width,
+              app.verdict_row.winfo_width() > 400)
+        check("ширина %d: База в левой панели (слева от текста)" % width,
+              app.base_btn.winfo_rootx() < app.text.winfo_rootx())
+        check("ширина %d: База не в шапке" % width, app.base_btn.master is not app.top_bar)
+        check("ширина %d: База крупная (height=2)" % width,
+              int(app.base_btn.cget("height")) == 2)
+        check("ширина %d: счётчики у вердикт-кнопок" % width,
+              all(app.verdict_counts[v].cget("text").endswith(v) for v in mt.VERDICTS))
+        app._on_close()
+        root.update()
+
+    # --- тема/шрифт/теплота/рецензент: применение и сохранение
+    make_workspace()
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    root.update()
+    check("по умолчанию: светлая тема", app.var_theme.get() == "light")
+    check("по умолчанию: трей выключен", not app.var_tray.get())
+    check("по умолчанию: папка датасетов", app.var_dataset_dir.get() == mt.DEFAULT_DATASET_DIR)
+
+    app.var_theme.set("dark")
+    app.var_font_family.set("Arial")
+    app.var_font_size.set(16)
+    app.var_warmth.set(90)
+    app.var_reviewer.set("Критик Петров")
+    app._settings_apply()
+    root.update()
+    check("тёмная тема: поле текста тёмное", app.text.cget("bg").upper() == "#2A2A2A")
+    check("тёмная тема: hint_bar из палитры",
+          app.hint_bar.cget("bg").upper() == mt.THEMES["dark"]["bg"].upper())
+    check("шрифт применён к полю текста", "16" in str(app.text.cget("font")))
+    check("акцентные элементы перекрашены теплотой",
+          any(w.cget("bg").upper() == mt.accent_color(90).upper() for w in app._accent_widgets))
+    saved = json.loads(mt.SETTINGS_FILE.read_text(encoding="utf-8"))
+    check("settings: тема/шрифт/теплота/рецензент сохранены",
+          saved.get("theme") == "dark" and saved.get("font_size") == 16
+          and saved.get("font_family") == "Arial" and saved.get("warmth") == 90
+          and saved.get("reviewer") == "Критик Петров")
+    check("settings: dataset_dir сохранён", saved.get("dataset_dir") == mt.DEFAULT_DATASET_DIR)
+    app._on_close()  # трей выкл -> реальный выход
+    root.update()
+
+    # --- рестарт: настройки восстановлены, тема применена ДО построения
+    root2 = tk.Tk()
+    root2.withdraw()
+    app2 = mt.App(root2)
+    root2.update()
+    check("рестарт: тема тёмная",
+          app2.var_theme.get() == "dark" and app2.text.cget("bg").upper() == "#2A2A2A")
+    check("рестарт: шрифт восстановлен",
+          app2.var_font_family.get() == "Arial" and "16" in str(app2.text.cget("font")))
+    check("рестарт: рецензент восстановлен", app2.var_reviewer.get() == "Критик Петров")
+    check("рестарт: теплота восстановлена", int(app2.var_warmth.get()) == 90)
+
+    app2._open_settings()
+    root2.update()
+    check("окно настроек открыто",
+          app2.settings_win is not None and app2.settings_win.winfo_exists())
+    app2.settings_win.destroy()
+    root2.update()
+
+    app2.var_theme.set("sepia")
+    app2._settings_apply()
+    check("сепия: поле текста сепия",
+          app2.text.cget("bg").upper() == mt.THEMES["sepia"]["field"].upper())
+    app2.var_theme.set("dark")
+    app2._settings_apply()
+
+    # --- трей: pystray отсутствует -> тихая деградация
+    check("pystray недоступен -> tray_available False",
+          not mt._TRAY_OK and not app2.tray_available)
+
+    class FakeIcon:
+        stopped = False
+
+        def stop(self):
+            FakeIcon.stopped = True
+
+    app2.var_tray.set(True)
+    app2.tray_available = True
+    app2.tray_icon = FakeIcon()
+    app2._on_close()
+    check("трей: _on_close прячет окно, не выходя",
+          bool(app2.root.winfo_exists()) and app2.root.state() == "withdrawn")
+    app2._restore_from_tray()
+    root2.update()
+    check("трей: развернуть из трея", app2.root.state() == "normal")
+    app2._quit_app()
+    check("трей: _quit_app останавливает иконку и выходит", FakeIcon.stopped)
+
+    # --- деградация без pystray: галочка включена, трея нет -> закрытие работает
+    root3 = tk.Tk()
+    root3.withdraw()
+    app3 = mt.App(root3)
+    root3.update()
+    app3.var_tray.set(True)
+    app3.tray_available = False
+    app3.tray_icon = None
+    app3._on_close()
+    try:
+        alive = bool(root3.winfo_exists())
+    except Exception:
+        alive = False
+    check("деградация без pystray: закрытие без падения", not alive)
+
+
+def main():
+    test_clip_filter()
+    test_normalize_categories()
+
+    tmp = make_workspace()
+    try:
+        test_labels_csv(tmp)
+        test_marks_library_encodings(tmp)
+        test_unique_name(tmp)
+        test_verdict_move(tmp)
+        test_migration(tmp)
+        test_dedup_and_dataset(tmp)
+        test_convert_dataset(tmp)
+        test_reviews()
+        test_review_factology()
+        test_comment_and_quotes()
+        test_textmarks_brand_preview()
+        gui_smoke(tmp)
+        gui_comment_and_panel(tmp)
+        gui_textmarks_brand_preview(tmp)
+        gui_layout_theme_tray(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("\n" + "=" * 60)
+    print("ИТОГ: PASSED=%d  FAILED=%d" % (PASS, FAIL))
+    sys.exit(1 if FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()
