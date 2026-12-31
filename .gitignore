@@ -45,3 +45,9 @@ data/backup_demo/
 ai_texts.zip
 bulk/
 config.json
+
+# --- разовые фиксы, бэкапы, отладка ---
+*.bak
+debug/
+patch_hint_timer.py
+debug_collect.ps1
