@@ -5014,6 +5014,277 @@ def gui_task13_reports(tmp):
            if _REAL_DATASETS_DIR.exists() else True))
 
 
+def gui_task132_manual_marking(tmp):
+    """Задача 13.2: ручная разметка мышью — два режима (A–O).
+
+    A — выделение → категория; B — категория → выделение; C — повторное
+    нажатие активной категории выключает режим; D — вторая категория
+    добавляется, первая остаётся; E — снятие одной категории не снимает
+    остальные; F — пустое выделение; G — выделение только пробелов;
+    H — отчёт обновляется; I — undo; J — redo; K — ПКМ работает;
+    L — автоанализ работает; M — старые marks загружаются;
+    N — мультикатегорийный фрагмент в отчёте; O — реальная data/ не тронута."""
+    print("\n[22] Задача 13.2: ручная разметка мышью — выделение и категория (A–O)")
+    import tkinter as tk
+
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    make_workspace()
+    root = tk.Tk()
+    root.geometry("1280x760")
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update_idletasks()
+    root.update()
+
+    song = ("В неоновом свете серые здания молчат\n"
+            "И неон зовёт меня опять\n")
+    app._load_text(song, None)
+    root.update()
+    check("A: поле текста загружено, слова разобраны",
+          len(app.words) > 5 and app.spans and not app.marks)
+
+    def widx(word, nth=0):
+        hits = [i for i, w in enumerate(app.words)
+                if w.strip(".,!?:;").lower() == word.lower()]
+        return hits[nth] if len(hits) > nth else None
+
+    def select_offsets(s, e):
+        app.text.tag_remove("sel", "1.0", "end")
+        app.text.tag_add("sel", app._to_linecol(s), app._to_linecol(e))
+        root.update()
+        return app._selected_span()
+
+    def snapshot():
+        return {i: sorted(cs) for i, cs in app.marks.items()}
+
+    i_ser = widx("серые")
+    i_zd = widx("здания")
+    i_neon = widx("неон")
+    cat0, cat1 = app.cats[0]["name"], app.cats[1]["name"]
+
+    # --- A: выделение → нажатие категории окрашивает диапазон
+    s0 = song.index("серые")
+    e0 = song.index("здания") + len("здания")
+    sel = select_offsets(s0, e0)
+    check("A: выделение определено целиком («серые здания»)",
+          sel is not None and sel["text"] == "серые здания", str(sel))
+    app._select_cat(0)
+    root.update()
+    check("A: выделение → категория окрашивает диапазон",
+          i_ser in app.marks and i_zd in app.marks
+          and 0 in mt.mark_cats(app.marks, i_ser)
+          and 0 in mt.mark_cats(app.marks, i_zd))
+    check("A: подсветка появилась сразу (тег cat_0 в поле текста)",
+          "cat_0" in app.text.tag_names(app._to_linecol(s0)))
+    check("A: источник метки — manual",
+          app._mark_source(i_ser, 0) == mt.SRC_MANUAL)
+    check("A: пробелы между словами не стали отдельными фрагментами",
+          set(app.marks.keys()) == {i_ser, i_zd}, str(app.marks))
+
+    # --- H: отчёт обновляется после ручной разметки
+    check("H: отчёт обновлён (категория и цитата в отчёте)",
+          any(cat0 in lab and "серые здания" in lab for lab in app.report_labels),
+          str(app.report_labels))
+    facts_h = mt.review_facts(app.text.get("1.0", "end-1c"), app.words,
+                              app.marks, app.pairs, app.cats)
+    check("H: фрагмент попал в факты отчёта",
+          any("серые здания" in f["text"] for f in facts_h["fragments"]),
+          str(facts_h["fragments"]))
+
+    # --- D: вторая категория добавляется, первая не исчезает
+    app._select_cat(1)
+    root.update()
+    check("D: вторичная категория добавляется, первая не исчезает",
+          1 in mt.mark_cats(app.marks, i_ser) and 0 in mt.mark_cats(app.marks, i_ser)
+          and 1 in mt.mark_cats(app.marks, i_zd)
+          and 0 in mt.mark_cats(app.marks, i_zd), str(app.marks))
+
+    # --- N: мультикатегорийный фрагмент отображается правильно
+    facts_n = mt.review_facts(app.text.get("1.0", "end-1c"), app.words,
+                              app.marks, app.pairs, app.cats)
+    fr = [f for f in facts_n["fragments"] if "серые здания" in f["text"]]
+    check("N: мультикатегорийный фрагмент содержит обе категории",
+          bool(fr) and fr[0]["multi"] is True
+          and set(fr[0]["category_names"]) == {cat0, cat1}
+          and set(fr[0]["category_ids"]) == {app.cats[0].get("id"),
+                                             app.cats[1].get("id")},
+          str(fr[:1]))
+    rev_n = mt.build_review_all(app.text.get("1.0", "end-1c"), app.words,
+                                app.marks, app.pairs, app.cats, "ИИ", "Т", "А",
+                                "Р", "полный", "2026-12-31")["review"]
+    check("N: в рецензии фрагмент показан со всеми категориями",
+          ("серые здания» — %s, %s" % (cat0, cat1)) in rev_n
+          or ("%s, %s" % (cat0, cat1)) in rev_n, rev_n[:400])
+
+    # --- E: снятие одной категории не снимает остальные
+    sel = select_offsets(s0, e0)
+    app._select_cat(0)  # повторное нажатие на том же выделении — снять только 0
+    root.update()
+    check("E: снятие одной категории не снимает остальные",
+          0 not in mt.mark_cats(app.marks, i_ser)
+          and 1 in mt.mark_cats(app.marks, i_ser)
+          and 1 in mt.mark_cats(app.marks, i_zd), str(app.marks))
+
+    # --- I/J: undo и redo
+    before_undo = snapshot()
+    app._undo()
+    root.update()
+    check("I: undo отменяет ручную разметку",
+          0 in mt.mark_cats(app.marks, i_ser)
+          and 1 in mt.mark_cats(app.marks, i_ser),
+          str(app.marks))
+    app._redo()
+    root.update()
+    check("J: redo возвращает ручную разметку",
+          snapshot() == before_undo and 1 in mt.mark_cats(app.marks, i_ser)
+          and 0 not in mt.mark_cats(app.marks, i_ser), str(app.marks))
+    check("J: undo/redo не оставляют redo после нового действия",
+          app._push_undo() is None and not app.redo_stack)
+
+    # --- B: категория → выделение (активный режим)
+    app.text.tag_remove("sel", "1.0", "end")
+    root.update()
+    app._select_cat(1)
+    root.update()
+    check("B: нажатие категории без выделения включает активный режим",
+          app.active_cat == 1 and app.active_cat_mode is True)
+    check("B: показ активной категории в левой панели",
+          app.active_cat_label.cget("text") == "Активная категория: %s" % cat1,
+          app.active_cat_label.cget("text"))
+    check("B: кнопка активной категории выделена (рамка и подпись «Активна»)",
+          "Активна" in app.cat_btns[1].cget("text")
+          and str(app.cat_btns[1].cget("relief")) == "sunken")
+    check("B: tooltip активной категории объясняет поведение",
+          "Категория активна" in mt.get_tooltip_text(app.cat_btns[1])
+          and "выключить режим" in mt.get_tooltip_text(app.cat_btns[1]),
+          mt.get_tooltip_text(app.cat_btns[1]))
+    s1 = app.spans[i_neon][0]
+    e1 = app.spans[i_neon][1]
+    select_offsets(s1, e1)
+    app._on_text_release()
+    root.update()
+    check("B: категория → выделение окрашивает диапазон",
+          i_neon in app.marks and 1 in mt.mark_cats(app.marks, i_neon),
+          str(app.marks))
+    check("B: после применения режим остаётся активным",
+          app.active_cat_mode is True)
+    # следующий фрагмент тем же режимом
+    s2 = song.index("здания")
+    e2 = s2 + len("здания")
+    select_offsets(s2, e2)
+    app._on_text_release()
+    root.update()
+    check("B: следующий фрагмент тоже окрашивается активной категорией",
+          1 in mt.mark_cats(app.marks, i_zd))
+
+    # --- F: пустое выделение ничего не меняет
+    app.text.tag_remove("sel", "1.0", "end")
+    root.update()
+    before_f = snapshot()
+    app._on_text_release()
+    root.update()
+    check("F: пустое выделение ничего не меняет", snapshot() == before_f)
+    check("F: пустой диапазон не создаётся",
+          app._apply_cat_to_span(None, 1) == 0 and snapshot() == before_f)
+
+    # --- G: выделение только пробелов ничего не меняет
+    sp = song.index(" ")
+    sel_sp = select_offsets(sp, sp + 1)
+    check("G: выделены только пробелы",
+          sel_sp is not None and sel_sp["text"].strip() == "", str(sel_sp))
+    before_g = snapshot()
+    app._on_text_release()
+    root.update()
+    check("G: выделение только пробелов не создаёт метку",
+          snapshot() == before_g)
+    app._select_cat(0)  # выделение есть, но слов в нём нет
+    root.update()
+    check("G: нажатие категории на пробелах ничего не меняет",
+          snapshot() == before_g)
+
+    # --- C: повторное нажатие активной категории отключает режим
+    app.text.tag_remove("sel", "1.0", "end")
+    root.update()
+    app._select_cat(1)
+    root.update()
+    check("C: режим включён перед проверкой", app.active_cat_mode is True)
+    app._select_cat(1)
+    root.update()
+    check("C: повторное нажатие активной категории отключает режим",
+          app.active_cat_mode is False)
+    check("C: в панели «Активная категория: нет»",
+          app.active_cat_label.cget("text") == "Активная категория: нет")
+    check("C: сообщение об отключении показано",
+          "Категория отключена" in str(app.hint_bar.cget("text"))
+          or "Категория отключена" in str(getattr(app, "_last_status", "")),
+          str(app.hint_bar.cget("text")))
+    s3 = song.index("молчат")
+    before_c = snapshot()
+    select_offsets(s3, s3 + len("молчат"))
+    app._on_text_release()
+    root.update()
+    check("C: после отключения выделение ничего не окрашивает",
+          snapshot() == before_c)
+
+    # --- K: ПКМ продолжает работать
+    menu = app._build_text_menu(word=i_neon)
+    labels_k = _menu_labels(menu) if menu is not None else []
+    check("K: ПКМ по размеченному слову — контекстное меню строится",
+          menu is not None and len(labels_k) > 0, str(labels_k))
+    check("K: ПКМ не меняет разметку", snapshot() == before_c)
+
+    # --- L: автоанализ продолжает работать
+    base = app.mb_base
+    cat_auto = base.add_category("АвтоТест132", "#CCDDFF")
+    base.add_fragment(cat_auto["id"], "опять")
+    ci_auto = app._cat_index_for_base_id(cat_auto["id"], "АвтоТест132")
+    _AutoBox.infos = []
+    res_l = app._auto_analysis(force=True)
+    root.update()
+    i_again = widx("опять")
+    check("L: автоанализ продолжает работать после ручной разметки",
+          res_l is not None and i_again is not None
+          and ci_auto in mt.mark_cats(app.marks, i_again), str(res_l))
+    check("L: ручные метки автоанализ не стёр",
+          1 in mt.mark_cats(app.marks, i_neon)
+          and 1 in mt.mark_cats(app.marks, i_ser))
+
+    # --- M: старые marks продолжают загружаться
+    old_path = tmp / "old_song.txt"
+    old_path.write_text("старый текст песни\nвторая строка\n", encoding="utf-8")
+    mt.save_marks(old_path.name, {0: [0, 1], 2: [1]}, [(0, 2)])
+    app._load_text(old_path.read_text(encoding="utf-8"), old_path)
+    root.update()
+    check("M: старые marks загружаются (мультикатегорийная метка слова)",
+          mt.mark_cats(app.marks, 0) == [0, 1]
+          and mt.mark_cats(app.marks, 2) == [1]
+          and app.pairs == [(0, 2)], str(app.marks))
+    check("M: загруженная метка подсвечена в поле текста",
+          "cat_0" in app.text.tag_names("1.0"))
+
+    # --- O: реальная data/ не изменена тестами
+    check("O: реальная data/datasets не изменена тестами",
+          (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) == _REAL_DS_SNAPSHOT
+           if _REAL_DATASETS_DIR.exists() else True))
+    check("O: реальная data/marker_bases не изменена тестами",
+          (sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir()) == _REAL_MB_SNAPSHOT
+           if _REAL_MARKER_BASES_DIR.exists() else True))
+
+    try:
+        app._on_close()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -5050,6 +5321,7 @@ def main():
         gui_sync_baseline(tmp)
         test_task13_reports(tmp)
         gui_task13_reports(tmp)
+        gui_task132_manual_marking(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

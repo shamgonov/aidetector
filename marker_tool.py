@@ -2416,6 +2416,10 @@ class App:
         self.opt_clip = tk.BooleanVar(value=bool(st.get("clip", True)))
         self.opt_alpha = tk.DoubleVar(value=float(st.get("alpha", 1.0)))
         self.active_cat = 0
+        # Режим «категория → выделение» (задача 13.2): после нажатия
+        # категории без выделения она становится АКТИВНОЙ, и следующее
+        # выделение мышью автоматически окрашивается ею (ButtonRelease-1).
+        self.active_cat_mode = False
 
         # Тема применяется ДО построения интерфейса.
         self.palette = apply_theme(root, self.var_theme.get(), self.var_warmth.get())
@@ -2425,6 +2429,9 @@ class App:
         self.marks = {}
         self.pairs = []
         self.undo_stack = []
+        # Redo-стек (задача 13.2): снимки, снятые кнопкой «Снять последнее»
+        # (Ctrl+Z). Любое новое действие очищает redo.
+        self.redo_stack = []
         # Источник каждой метки: (индекс слова, ключ категории) -> {"source",
         # "fragment_id", "category_id"}. Ключ категории — её стабильный id,
         # поэтому сдвиг индексов категорий привязку не рвёт.
@@ -3200,6 +3207,15 @@ class App:
         self.cat_frame = tk.Frame(left)
         self.cat_frame.pack(fill="x")
         self.cat_btns = []
+        # Показ активного режима «категория → выделение» (задача 13.2):
+        # «Активная категория: Клише» / «Активная категория: нет».
+        self.active_cat_label = tk.Label(left, text="Активная категория: нет",
+                                         anchor="w")
+        self.active_cat_label.pack(fill="x", pady=(2, 0))
+        add_tooltip(self.active_cat_label,
+                    "Категория, которая применяется к следующему выделению "
+                    "мышью. Нажмите категорию без выделения, чтобы включить "
+                    "режим; нажмите её ещё раз — чтобы выключить.")
 
         self.left_btns = tk.Frame(left)
         self.left_btns.pack(side="bottom", fill="x", pady=4)
@@ -3270,6 +3286,8 @@ class App:
         self.text = tk.Text(mid, wrap="word", font=self._text_font(), undo=False)
         self.text.pack(fill="both", expand=True)
         self.text.bind("<Button-1>", self._on_click)
+        # ButtonRelease-1 — завершение выделения мышью (сценарий B задачи 13.2)
+        self.text.bind("<ButtonRelease-1>", self._on_text_release)
         self.text.bind("<Control-Button-1>", self._on_ctrl_click)
         self.text.bind("<Button-3>", self._on_right_click)
         self.text.bind("<Escape>", self._on_escape)
@@ -3383,20 +3401,128 @@ class App:
             for ci in cs:
                 cname = self.cats[ci]["name"] if ci < len(self.cats) else "?"
                 counts[cname] = counts.get(cname, 0) + 1
+        mode_on = bool(getattr(self, "active_cat_mode", False))
         for i, c in enumerate(self.cats):
             hot = str(i + 1) if i < 9 else ""
             label = "%s%s [%d]" % (("%s. " % hot) if hot else "", c["name"], counts.get(c["name"], 0))
-            if i == self.active_cat:
+            active_now = (i == self.active_cat and mode_on)
+            if active_now:
+                label = "▶ " + label + " — Активна"
+            elif i == self.active_cat:
                 label = "> " + label
             b = tk.Button(self.cat_frame, text=label, bg=c["color"],
                           anchor="w", command=lambda k=i: self._select_cat(k))
+            if active_now:
+                # визуальное выделение активной категории: рамка + фон
+                b.configure(relief="sunken", bd=3,
+                            highlightthickness=2, highlightbackground="#111111")
+                add_tooltip(b, "Категория активна. Выделяйте слова и фразы "
+                               "мышью.\nНажмите кнопку ещё раз, чтобы "
+                               "выключить режим.")
+            else:
+                add_tooltip(b, "Выделите текст мышью и нажмите категорию — "
+                               "диапазон получит метку (выделение → категория).\n"
+                               "Или нажмите категорию без выделения — она станет "
+                               "активной, и следующее выделение окрасится ею "
+                               "(категория → выделение).\nПравый клик — меню "
+                               "категории.")
             b.bind("<Button-3>", lambda e, k=i: self._cat_menu(e, k))
             b.pack(fill="x", pady=1)
             self.cat_btns.append(b)
+        lbl = getattr(self, "active_cat_label", None)
+        if lbl is not None:
+            if mode_on and 0 <= self.active_cat < len(self.cats):
+                lbl.config(text="Активная категория: %s"
+                                % self.cats[self.active_cat]["name"])
+            else:
+                lbl.config(text="Активная категория: нет")
 
     def _select_cat(self, k):
-        self.active_cat = k
+        """Нажатие категории в левой панели (задача 13.2).
+
+        Сценарий A (выделение → категория): если в тексте есть выделение,
+        категория применяется к выделенному диапазону сразу; повторное
+        нажатие той же категории снимает ТОЛЬКО её (остальные остаются).
+        Сценарий B (категория → выделение): выделения нет — категория
+        становится активной, и следующее выделение мышью окрашивается ею.
+        Повторное нажатие активной категории отключает режим."""
+        if not (0 <= k < len(self.cats)):
+            return
+        sel = self._selected_span()
+        if sel is not None:
+            self.active_cat = k
+            self.active_cat_mode = False
+            n = self._apply_cat_to_span(sel, k, toggle=True)
+            if n == 0:
+                self._flash_status("Выделены только пробелы или знаки — "
+                                   "метка не создана")
+            self._refresh_categories()
+            return
+        if self.active_cat == k and self.active_cat_mode:
+            self.active_cat_mode = False
+            self._flash_status("Категория отключена. Выделения больше не "
+                               "окрашиваются автоматически.")
+        else:
+            self.active_cat = k
+            self.active_cat_mode = True
+            self._flash_status("Категория активна: %s. Выделяйте слова и "
+                               "фразы мышью." % self.cats[k]["name"])
         self._refresh_categories()
+
+    def _apply_cat_to_span(self, sel, ci, toggle=True):
+        """Применить категорию ci к словам выделенного диапазона sel
+        ({start, end, text}). Пробелы/пунктуация отдельными фрагментами не
+        считаются: метка ставится только на слова, пересекающие диапазон.
+
+        toggle=True: если категория уже стоит у ВСЕХ слов диапазона — снять
+        ТОЛЬКО её (остальные категории остаются); иначе добавить её к словам,
+        у которых её нет. Возвращает число затронутых слов."""
+        if not sel or not (0 <= ci < len(self.cats)):
+            return 0
+        s, e = sel.get("start"), sel.get("end")
+        try:
+            s, e = int(s), int(e)
+        except Exception:
+            return 0
+        idxs = [i for i, (ws, we) in enumerate(self.spans) if ws < e and we > s]
+        if not idxs:
+            return 0
+        present = [i for i in idxs if ci in mark_cats(self.marks, i)]
+        if toggle and len(present) == len(idxs):
+            self._push_undo()
+            for i in idxs:
+                self._record_auto_exclusion([i], ci)
+                remove_mark(self.marks, i, ci)
+                self._drop_mark_meta(i, ci)
+                if i not in self.marks:
+                    self.pairs = [pr for pr in self.pairs if i not in pr]
+            self._render_marks()
+            self._refresh_report()
+            return len(idxs)
+        new = [i for i in idxs if ci not in mark_cats(self.marks, i)]
+        if not new:
+            return 0
+        self._push_undo()
+        for i in new:
+            add_mark(self.marks, i, ci)
+            self._set_mark_meta(i, ci, SRC_MANUAL)
+        self._render_marks()
+        self._refresh_report()
+        return len(idxs)
+
+    def _on_text_release(self, event=None):
+        """ButtonRelease-1 в тексте: сценарий B (категория → выделение).
+        Если категория активна — применить её к выделенному диапазону.
+        Клик без выделения ничего не меняет: пустых меток не создаём."""
+        if not getattr(self, "active_cat_mode", False):
+            return
+        sel = self._selected_span()
+        if sel is None:
+            return
+        if self._apply_cat_to_span(sel, self.active_cat, toggle=False) == 0:
+            self._flash_status("Выделены только пробелы или знаки — "
+                               "метка не создана")
+        return
 
     def _cat_menu(self, event, k):
         menu = tk.Menu(self.root, tearoff=0)
@@ -3633,6 +3759,7 @@ class App:
         self.marks, self.pairs = {}, []
         self.mark_meta, self.auto_exclusions = {}, []
         self.undo_stack = []
+        self.redo_stack = []
         self.pending_pair = None
         self.current_path = path
         self.current_verdict = None
@@ -3686,20 +3813,40 @@ class App:
                 return pos
         return None
 
+    def _snapshot_state(self):
+        """Снимок разметки для undo/redo (глубокая копия)."""
+        return ({i: list(cs) for i, cs in norm_marks(self.marks).items()},
+                list(self.pairs),
+                {k: dict(v) for k, v in self.mark_meta.items()},
+                [dict(e) for e in self.auto_exclusions])
+
+    def _restore_state(self, entry):
+        if len(entry) >= 4:
+            self.marks, self.pairs, self.mark_meta, self.auto_exclusions = entry[:4]
+        else:
+            self.marks, self.pairs = entry[:2]
+        self._render_marks()
+        self._refresh_report()
+
     def _push_undo(self):
         # marks теперь {индекс: [категории]} — нужна ГЛУБОКАЯ копия списков,
         # иначе откат затрёт изменения тех же слов. Вместе с метками в снимок
         # идут источник меток (mark_meta) и ручные исключения авторазметки:
         # автоанализ должен откатываться ОДНОЙ операцией Ctrl+Z.
-        snap = {i: list(cs) for i, cs in norm_marks(self.marks).items()}
-        self.undo_stack.append((snap, list(self.pairs),
-                                {k: dict(v) for k, v in self.mark_meta.items()},
-                                [dict(e) for e in self.auto_exclusions]))
+        self.undo_stack.append(self._snapshot_state())
         if len(self.undo_stack) > 200:
             self.undo_stack.pop(0)
+        # новое действие обнуляет redo (задача 13.2)
+        if hasattr(self, "redo_stack"):
+            self.redo_stack = []
 
     def _on_click(self, event):
         self.text.mark_set("insert", "@%d,%d" % (event.x, event.y))
+        if getattr(self, "active_cat_mode", False):
+            # Категория активна: разметка идёт ТОЛЬКО по выделению
+            # (ButtonRelease-1). Клик без выделения ничего не окрашивает
+            # и существующие метки не снимает.
+            return
         w = self._word_at(event.x, event.y)
         if w is None:
             return
@@ -4475,12 +4622,20 @@ class App:
         if not self.undo_stack:
             return
         entry = self.undo_stack.pop()
-        if len(entry) >= 4:
-            self.marks, self.pairs, self.mark_meta, self.auto_exclusions = entry[:4]
-        else:
-            self.marks, self.pairs = entry[:2]
-        self._render_marks()
-        self._refresh_report()
+        self.redo_stack.append(self._snapshot_state())
+        if len(self.redo_stack) > 200:
+            self.redo_stack.pop(0)
+        self._restore_state(entry)
+
+    def _redo(self):
+        """Redo (Ctrl+Y): вернуть снимок, снятый кнопкой «Снять последнее»."""
+        if not self.redo_stack:
+            return
+        entry = self.redo_stack.pop()
+        self.undo_stack.append(self._snapshot_state())
+        if len(self.undo_stack) > 200:
+            self.undo_stack.pop(0)
+        self._restore_state(entry)
 
     _cat_tag_prefix = "cat_"
 
@@ -8462,14 +8617,16 @@ class App:
             return
         self.hint_bar.config(text=(
             "Ctrl+V вставить текст · 1–9 категория · клик — метка · Ctrl+клик — снять · правый клик — пара · "
-            "Esc — снять пару · Ctrl+Z откат · Ctrl+S сохранить · Ctrl+1–4 — вердикт · Ctrl+Alt+1–4 — буфер в базу · "
-            "2x клик по отчёту — удалить метку"))
+            "выделение + категория (или категория + выделение) — метка диапазона · "
+            "Esc — снять пару · Ctrl+Z откат · Ctrl+Y повтор · Ctrl+S сохранить · Ctrl+1–4 — вердикт · "
+            "Ctrl+Alt+1–4 — буфер в базу · 2x клик по отчёту — удалить метку"))
         self._hint_after = None
 
     # --- хоткеи ------------------------------------------------------------
 
     def _setup_hotkeys(self):
         self.root.bind("<Control-z>", lambda e: self._undo())
+        self.root.bind("<Control-y>", lambda e: self._redo())
         self.root.bind("<Control-s>", lambda e: (self._save_marks(), "break")[1])
         self.root.bind("<Control-v>", lambda e: self._paste_text())
         self.root.bind("<Escape>", self._on_escape)
