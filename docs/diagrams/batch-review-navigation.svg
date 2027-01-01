@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="700" viewBox="0 0 1180 700" font-family="Segoe UI, Arial, sans-serif">
+  <rect x="0" y="0" width="1180" height="700" fill="#f7f8fa"/>
+  <text x="30" y="40" font-size="22" font-weight="700" fill="#1f2430">Пакетный разбор текстов: выбор, переходы, статусы и очередь «На разбор»</text>
+  <text x="30" y="64" font-size="13" fill="#6b7280">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <!-- 1. Выбор текстов -->
+  <rect x="30" y="90" width="240" height="120" rx="10" fill="#ffffff" stroke="#8aa4c8" stroke-width="2"/>
+  <text x="46" y="116" font-size="14" font-weight="700" fill="#1f2430">1. Выбор текстов</text>
+  <text x="46" y="138" font-size="12" fill="#374151">«Пакетный разбор…»</text>
+  <text x="46" y="156" font-size="12" fill="#374151">источник · фильтр</text>
+  <text x="46" y="174" font-size="12" fill="#374151">«Выбрать файлы…»</text>
+  <text x="46" y="192" font-size="12" fill="#374151">«Выбрать папку…»</text>
+
+  <path d="M270 150 H320" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 2. Открыть в редакторе -->
+  <rect x="320" y="90" width="220" height="120" rx="10" fill="#ffffff" stroke="#8aa4c8" stroke-width="2"/>
+  <text x="336" y="116" font-size="14" font-weight="700" fill="#1f2430">2. Открыть в редакторе</text>
+  <text x="336" y="138" font-size="12" fill="#374151">открывается ПЕРВЫЙ</text>
+  <text x="336" y="156" font-size="12" fill="#374151">выбранный текст;</text>
+  <text x="336" y="174" font-size="12" fill="#374151">пакет сохранён</text>
+  <text x="336" y="192" font-size="12" fill="#374151">в BatchNavigator</text>
+
+  <path d="M540 150 H590" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 3. Текст 1 из N -->
+  <rect x="590" y="90" width="250" height="120" rx="10" fill="#eef4ff" stroke="#2f6fd0" stroke-width="2"/>
+  <text x="606" y="116" font-size="14" font-weight="700" fill="#1f2430">3. Текст 1 из N</text>
+  <text x="606" y="138" font-size="12" fill="#374151">◀ Предыдущий (выкл.)</text>
+  <text x="606" y="156" font-size="12" fill="#374151">Следующий текст ▶</text>
+  <text x="606" y="174" font-size="12" fill="#374151">«Текст 1 из 5 · На разбор: 3 ·</text>
+  <text x="606" y="192" font-size="12" fill="#374151">Разобрано в этой сессии: 1»</text>
+
+  <path d="M840 150 H890" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 4. Сохранить / перейти -->
+  <rect x="890" y="80" width="260" height="140" rx="10" fill="#fff7e6" stroke="#d99a00" stroke-width="2"/>
+  <text x="906" y="106" font-size="14" font-weight="700" fill="#1f2430">4. Есть несохранённые метки?</text>
+  <text x="906" y="128" font-size="12" fill="#374151">Да — сохранить и перейти</text>
+  <text x="906" y="146" font-size="12" fill="#374151">Нет — перейти без сохранения</text>
+  <text x="906" y="164" font-size="12" fill="#374151">Отмена — остаться на тексте</text>
+  <text x="906" y="186" font-size="12" fill="#6b7280">несохранённые изменения</text>
+  <text x="906" y="202" font-size="12" fill="#6b7280">не теряются молча</text>
+
+  <!-- стрелка вниз ко второму тексту -->
+  <path d="M1020 220 V270 H715 V300" stroke="#4b5563" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+
+  <!-- 5. Текст 2 из N -->
+  <rect x="590" y="300" width="250" height="110" rx="10" fill="#eef4ff" stroke="#2f6fd0" stroke-width="2"/>
+  <text x="606" y="326" font-size="14" font-weight="700" fill="#1f2430">5. Текст 2 из N</text>
+  <text x="606" y="348" font-size="12" fill="#374151">marks, вердикт и статус</text>
+  <text x="606" y="366" font-size="12" fill="#374151">восстановлены;</text>
+  <text x="606" y="384" font-size="12" fill="#374151">«Текст 2 из 5»</text>
+
+  <path d="M590 355 H540" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 6. Недоступный текст -->
+  <rect x="290" y="300" width="250" height="110" rx="10" fill="#fdecec" stroke="#c0392b" stroke-width="2"/>
+  <text x="306" y="326" font-size="14" font-weight="700" fill="#1f2430">6. Источник недоступен</text>
+  <text x="306" y="348" font-size="12" fill="#374151">⚠️ предупреждение,</text>
+  <text x="306" y="366" font-size="12" fill="#374151">переход к следующему</text>
+  <text x="306" y="384" font-size="12" fill="#374151">доступному; запись не удалена</text>
+
+  <path d="M290 355 H240" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 7. Статусы -->
+  <rect x="30" y="280" width="210" height="150" rx="10" fill="#ffffff" stroke="#8aa4c8" stroke-width="2"/>
+  <text x="46" y="306" font-size="14" font-weight="700" fill="#1f2430">7. Статусы</text>
+  <text x="46" y="328" font-size="12" fill="#374151">⚪ Не просмотрен</text>
+  <text x="46" y="348" font-size="12" fill="#374151">🟡 Разбирался</text>
+  <text x="46" y="368" font-size="12" fill="#374151">🟢 Разобран</text>
+  <text x="46" y="388" font-size="12" fill="#374151">🔴 На разбор</text>
+  <text x="46" y="408" font-size="11" fill="#6b7280">data/markers/statuses.json</text>
+
+  <!-- нижний ряд: очередь и счётчики -->
+  <path d="M715 410 V460" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="560" y="460" width="300" height="130" rx="10" fill="#ffffff" stroke="#c0392b" stroke-width="2"/>
+  <text x="576" y="486" font-size="14" font-weight="700" fill="#1f2430">8. Очередь «На разбор»</text>
+  <text x="576" y="508" font-size="12" fill="#374151">🔴 У вас N произведений на разбор</text>
+  <text x="576" y="526" font-size="12" fill="#374151">баннер кликабельный (скрыт при N=0)</text>
+  <text x="576" y="544" font-size="12" fill="#374151">🔴 На разбор / 🟡 В процессе / 🟢 Разобрано</text>
+  <text x="576" y="562" font-size="12" fill="#374151">клик — фильтр и пакетный режим</text>
+  <text x="576" y="580" font-size="11" fill="#6b7280">цвет + иконка + текст + рамка</text>
+
+  <path d="M560 525 H500" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="200" y="460" width="300" height="130" rx="10" fill="#ffffff" stroke="#8aa4c8" stroke-width="2"/>
+  <text x="216" y="486" font-size="14" font-weight="700" fill="#1f2430">9. Статистика произведений</text>
+  <text x="216" y="508" font-size="12" fill="#374151">Всего · ИИ · Человек · На разбор</text>
+  <text x="216" y="526" font-size="12" fill="#374151">Разобрано · В процессе · Архив</text>
+  <text x="216" y="544" font-size="12" fill="#374151">Возможные дубликаты: N</text>
+  <text x="216" y="562" font-size="11" fill="#6b7280">только включённые источники;</text>
+  <text x="216" y="578" font-size="11" fill="#6b7280">один файл — один раз</text>
+
+  <!-- легенда -->
+  <rect x="890" y="460" width="260" height="130" rx="10" fill="#ffffff" stroke="#d1d5db" stroke-width="1"/>
+  <text x="906" y="486" font-size="13" font-weight="700" fill="#1f2430">Правила</text>
+  <text x="906" y="508" font-size="12" fill="#374151">• «На разбор» не удаляется сам</text>
+  <text x="906" y="526" font-size="12" fill="#374151">• Автоанализ ≠ «Разобран»</text>
+  <text x="906" y="544" font-size="12" fill="#374151">• Статус — в метаданных,</text>
+  <text x="906" y="560" font-size="12" fill="#374151">  не по наличию файла</text>
+  <text x="906" y="578" font-size="12" fill="#374151">• Отключённые источники — вне счёта</text>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#4b5563"/>
+    </marker>
+  </defs>
+</svg>

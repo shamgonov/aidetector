@@ -3153,6 +3153,10 @@ class _AutoBox(FakeBox):
         _AutoBox.last = (title, msg)
         _AutoBox.infos.append(str(msg))
 
+    def showwarning(self, title, msg="", *a, **k):
+        _AutoBox.last = (title, msg)
+        _AutoBox.infos.append(str(msg))
+
     def askyesno(self, title, msg="", *a, **k):
         _AutoBox.asks.append((title, str(msg)))
         return _AutoBox.answer
@@ -5285,6 +5289,504 @@ def gui_task132_manual_marking(tmp):
         pass
 
 
+def test_task133_logic(tmp):
+    """Задача 13.3 (логика): статусы произведений, навигация, фильтры,
+    статистика, дубликаты (A, E, H, I, J, L, M, N, O, P, S)."""
+    print("\n[23] Задача 13.3: статусы, навигация, очередь «На разбор» (логика)")
+    import marker_base as mb
+
+    # --- A: можно выбрать несколько файлов (навигатор хранит список)
+    d = tmp / "batch133"
+    d.mkdir(parents=True, exist_ok=True)
+    files = []
+    for i in (1, 2, 3):
+        p = d / ("song_%02d.txt" % i)
+        p.write_text("Текст песни номер %d\nвторая строка\n" % i,
+                     encoding="utf-8")
+        files.append(p)
+    items = [{"name": p.name, "path": p, "verdict": "на разбор"} for p in files]
+    nav = mb.BatchNavigator(items)
+    check("A: можно выбрать несколько файлов (пакет из 3)",
+          len(nav) == 3 and nav.current()["name"] == "song_01.txt")
+    check("E: показывается «Текст 1 из 3»",
+          nav.position_text() == "Текст 1 из 3", nav.position_text())
+    nav.next()
+    check("C/E: после перехода — «Текст 2 из 3»",
+          nav.position_text() == "Текст 2 из 3"
+          and nav.current()["name"] == "song_02.txt")
+    nav.next()
+    check("B/E: на последнем — Next недоступен, «Текст 3 из 3»",
+          not nav.has_next() and nav.position_text() == "Текст 3 из 3")
+    nav.prev()
+    check("D/E: Предыдущий возвращает второй текст",
+          nav.current()["name"] == "song_02.txt"
+          and nav.position_text() == "Текст 2 из 3")
+    nav.set_items(items, 0)
+    check("E: на первом — Previous недоступен", not nav.has_prev())
+    check("E: пустой список — «Текст 0 из 0»",
+          mb.BatchNavigator([]).position_text() == "Текст 0 из 0")
+
+    # --- статусы (H, I, J)
+    store_path = tmp / "statuses133.json"
+    store = mb.load_statuses(store_path)
+    check("H: по умолчанию статус — Не просмотрен",
+          mb.get_product_status("song_01.txt", store) == mb.STATUS_NOT_REVIEWED)
+    mb.set_product_status("song_01.txt", store, mb.STATUS_IN_PROGRESS,
+                          last_saved="2027-01-01 10:00:00")
+    mb.save_statuses(store_path, store)
+    store2 = mb.load_statuses(store_path)
+    check("H: статус in_progress сохраняется в файле",
+          mb.get_product_status("song_01.txt", store2) == mb.STATUS_IN_PROGRESS)
+    mb.set_product_status("song_02.txt", store2, mb.STATUS_REVIEWED)
+    check("I: статус reviewed сохраняется",
+          mb.get_product_status("song_02.txt", store2) == mb.STATUS_REVIEWED)
+    check("J: текст «На разбор» получает красный статус (очередь)",
+          mb.effective_status("song_03.txt", "на разбор", store2)
+          == mb.STATUS_QUEUE)
+    check("J: сохранённый статус при этом не теряется",
+          mb.get_product_status("song_03.txt", store2)
+          == mb.STATUS_NOT_REVIEWED)
+    mb.set_product_status("song_03.txt", store2, mb.STATUS_IN_PROGRESS)
+    check("J: статус in_progress сохраняется независимо от очереди",
+          mb.effective_status("song_03.txt", "на разбор", store2)
+          == mb.STATUS_QUEUE
+          and mb.get_product_status("song_03.txt", store2)
+          == mb.STATUS_IN_PROGRESS)
+    check("H: reviewed сохраняется и при вердикте «человек»",
+          mb.effective_status("song_02.txt", "человек", store2)
+          == mb.STATUS_REVIEWED)
+    check("J: «пропуск» без статуса — Пропущен",
+          mb.effective_status("song_04.txt", "пропуск", store2)
+          == mb.STATUS_SKIPPED)
+
+    # --- P: цвет, текст и tooltip статусов
+    check("P: список статусов содержит цвет, иконку и текст",
+          all(st in mb.STATUS_COLORS and mb.STATUS_COLORS[st]
+              and st in mb.STATUS_ICONS and st in mb.STATUS_LABELS
+              for st in (mb.STATUS_NOT_REVIEWED, mb.STATUS_IN_PROGRESS,
+                         mb.STATUS_REVIEWED, mb.STATUS_QUEUE)))
+    lab_q = mb.status_label(mb.STATUS_QUEUE)
+    check("P: подпись статуса — иконка + текст («🔴 На разбор»)",
+          lab_q == "🔴 На разбор", lab_q)
+    row = mb.row_label("song_01.txt", "на разбор", store2)
+    check("P: строка списка — «🔴 На разбор      song_01.txt»",
+          row.startswith("🔴 На разбор") and row.endswith("song_01.txt"), row)
+    tip = mb.row_tooltip_text({"name": "song_01.txt", "path": str(files[0]),
+                               "verdict": "на разбор",
+                               "source_name": "База вердиктов",
+                               "marks_count": 2, "auto_matches": 1,
+                               "last_saved": "2027-01-01 10:00:00"}, store2)
+    for need in ("Название:", "Путь:", "Статус:", "Вердикт:", "Источник:",
+                 "Меток:", "Последнее сохранение:", "Совпадений автоанализа:"):
+        check("P: tooltip строки содержит «%s»" % need, need in tip)
+
+    # --- фильтры пакетного разбора
+    flt_items = [{"name": "a.txt", "verdict": "ИИ"},
+                 {"name": "b.txt", "verdict": "человек"},
+                 {"name": "c.txt", "verdict": "на разбор"},
+                 {"name": "d.txt", "verdict": "пропуск"}]
+    check("фильтр «На разбор»", [i["name"] for i in mb.batch_filter_items(
+        flt_items, mb.BATCH_FILTER_REVIEW)] == ["c.txt"])
+    check("фильтр «ИИ-тексты»", [i["name"] for i in mb.batch_filter_items(
+        flt_items, mb.BATCH_FILTER_AI)] == ["a.txt"])
+    check("фильтр «человеческие»", [i["name"] for i in mb.batch_filter_items(
+        flt_items, mb.BATCH_FILTER_HUMAN)] == ["b.txt"])
+    check("фильтр «с ручными метками»", [i["name"] for i in mb.batch_filter_items(
+        flt_items, mb.BATCH_FILTER_MANUAL, marked_names={"b.txt"})]
+        == ["b.txt"])
+    nr = mb.batch_filter_items(flt_items, mb.BATCH_FILTER_NOT_REVIEWED,
+                               store2)
+    check("фильтр «неразобранные» (включая «На разбор», без «пропуск»)",
+          sorted(i["name"] for i in nr) == ["a.txt", "b.txt", "c.txt"],
+          str([i["name"] for i in nr]))
+
+    # --- L/M/N/O: статистика произведений
+    ds_root = tmp / "datasets" / "ds133"
+    ds = mb.DatasetStore.create(ds_root, name="ds133")
+    src_on = tmp / "src_on"
+    src_on.mkdir()
+    (src_on / "on1.txt").write_text("Первый текст источника\n", encoding="utf-8")
+    (src_on / "on2.txt").write_text("Второй текст источника\n", encoding="utf-8")
+    src_off = tmp / "src_off"
+    src_off.mkdir()
+    (src_off / "off1.txt").write_text("Текст отключённого источника\n",
+                                      encoding="utf-8")
+    ds.add_source("Включённый", src_on, kind="folder")
+    ds.add_source("Отключённый", src_off, kind="folder", enabled=False)
+    labeled = tmp / "labeled133"
+    (labeled / "ИИ").mkdir(parents=True, exist_ok=True)
+    (labeled / "человек").mkdir(parents=True, exist_ok=True)
+    (labeled / "на разбор").mkdir(parents=True, exist_ok=True)
+    (labeled / "ИИ" / "ai1.txt").write_text("ИИ текст один\n", encoding="utf-8")
+    (labeled / "человек" / "h1.txt").write_text("Человеческий текст\n",
+                                                encoding="utf-8")
+    (labeled / "на разбор" / "r1.txt").write_text("Текст на разбор\n",
+                                                  encoding="utf-8")
+    (labeled / "на разбор" / "r2.txt").write_text("Ещё текст на разбор\n",
+                                                  encoding="utf-8")
+    # дубликат текста (тот же нормализованный текст, другое имя)
+    (labeled / "человек" / "h1_dup.txt").write_text("Человеческий   ТЕКСТ!\n",
+                                                    encoding="utf-8")
+    products = mb.collect_products(ds, {v: labeled / v for v in mt.VERDICTS})
+    names = [p["name"] for p in products]
+    check("N: отключённый источник не входит в произведения",
+          "off1.txt" not in names and "on1.txt" in names, str(names))
+    st = mb.product_stats(products, store2)
+    check("L: общее количество произведений", st["total"] == 7, str(st))
+    check("M: количество произведений на разбор", st["review"] == 4, str(st))
+    check("L: счётчики ИИ/человек/пропуск",
+          st["ai"] == 1 and st["human"] == 2 and st["skipped"] == 0, str(st))
+    check("L: возможные дубликаты считаются отдельно",
+          st["duplicates"] == 1, str(st))
+    text_stats = mb.product_stats_text(st)
+    for need in ("Всего произведений:", "ИИ:", "Человек:", "На разбор:",
+                 "Разобрано:", "В процессе:", "Архив:",
+                 "Возможные дубликаты:"):
+        check("L: блок статистики содержит «%s»" % need, need in text_stats)
+    # O: дубликаты источников не удваивают количество
+    ds.add_source("Тот же путь", src_on, kind="folder")
+    products2 = mb.collect_products(ds, {v: labeled / v for v in mt.VERDICTS})
+    st2 = mb.product_stats(products2, store2)
+    check("O: один и тот же файл не считается дважды",
+          st2["total"] == st["total"], "%s / %s" % (st2["total"], st["total"]))
+
+    # --- S: пустая очередь
+    st_empty = mb.product_stats([], store2)
+    check("S: пустая очередь — нули, без тревожных индикаторов",
+          st_empty["total"] == 0 and st_empty["review"] == 0
+          and st_empty["duplicates"] == 0)
+
+
+def gui_task133_batch(tmp):
+    """Задача 13.3 (GUI): пакетный разбор, навигация, диалог сохранения,
+    статусы, баннер и панель «Очередь работы», статистика в «Базе» (A–T)."""
+    print("\n[24] Задача 13.3 GUI: пакетный переход, статусы, очередь, статистика")
+    import tkinter as tk
+
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    make_workspace()
+    root = tk.Tk()
+    root.geometry("1280x800")
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update_idletasks()
+    root.update()
+
+    # --- файлы пакета
+    d = tmp / "batch133g"
+    d.mkdir(parents=True, exist_ok=True)
+    f1 = d / "song_01.txt"
+    f2 = d / "song_02.txt"
+    f3 = d / "song_03.txt"
+    f1.write_text("Первый текст песни\nстрока вторая\n", encoding="utf-8")
+    f2.write_text("Второй текст песни\nстрока вторая\n", encoding="utf-8")
+    f3.write_text("Третий текст песни\nстрока вторая\n", encoding="utf-8")
+    items = [{"name": f.name, "path": f, "verdict": ""} for f in (f1, f2, f3)]
+
+    # --- A/B: пакетный разбор открывает первый текст
+    app._batch_start(items, 0)
+    root.update()
+    check("A: пакет из нескольких файлов сохранён в навигаторе",
+          len(app.batch_nav) == 3 and app.batch_nav.index == 0)
+    check("B: открыт первый выбранный текст",
+          app.current_path == f1 and "Первый текст" in app.text.get("1.0", "end"))
+    check("E: показано «Текст 1 из 3»",
+          "Текст 1 из 3" in app.nav_status_label.cget("text"),
+          app.nav_status_label.cget("text"))
+    check("E: строка состояния содержит «На разбор: N» и счётчик сессии",
+          "На разбор:" in app.nav_status_label.cget("text")
+          and "Разобрано в этой сессии:" in app.nav_status_label.cget("text"))
+    check("E: Previous на первом тексте отключён, Next включён",
+          str(app.nav_prev_btn.cget("state")) == "disabled"
+          and str(app.nav_next_btn.cget("state")) == "normal")
+    check("E: у кнопок навигации есть tooltip",
+          bool(mt.get_tooltip_text(app.nav_prev_btn))
+          and bool(mt.get_tooltip_text(app.nav_next_btn)))
+
+    # --- C: следующая стрелка открывает второй текст
+    app._batch_next()
+    root.update()
+    check("C: Следующий открывает второй текст",
+          app.current_path == f2 and "Второй текст" in app.text.get("1.0", "end"))
+    check("C: показано «Текст 2 из 3»",
+          "Текст 2 из 3" in app.nav_status_label.cget("text"))
+
+    # --- D: предыдущая стрелка возвращает первый текст
+    app._batch_prev()
+    root.update()
+    check("D: Предыдущий возвращает первый текст",
+          app.current_path == f1 and app.batch_nav.index == 0)
+    check("D: показано «Текст 1 из 3»",
+          "Текст 1 из 3" in app.nav_status_label.cget("text"))
+
+    # --- F/G: несохранённые изменения и диалог при переходе
+    app._select_cat(0)
+    app._toggle_mark(0)
+    root.update()
+    check("F: несохранённые изменения зафиксированы",
+          app._has_unsaved_changes() is True and bool(app.marks))
+    asked = []
+
+    def _ask_cancel(title, msg, **kw):
+        asked.append((title, msg))
+        return None  # «Отмена» — остаться
+
+    _orig_ask = getattr(mt.messagebox, "askyesnocancel", None)
+    mt.messagebox.askyesnocancel = _ask_cancel
+    app._batch_next()
+    root.update()
+    check("G: при переходе показывается диалог сохранения",
+          len(asked) == 1 and "несохранённые изменения" in asked[0][1].lower(),
+          str(asked))
+    check("F: «Отмена» — остаёмся на текущем тексте, метки не потеряны",
+          app.current_path == f1 and bool(app.marks))
+
+    # «Нет» — перейти без сохранения, сохранённый статус не меняем
+    status_before = mt.mb.get_product_status(f1.name, app._statuses_store())
+    mt.messagebox.askyesnocancel = lambda *a, **k: False
+    app._batch_next()
+    root.update()
+    check("F: «Нет» — переход без сохранения",
+          app.current_path == f2)
+    check("F: при переходе без сохранения сохранённый статус не меняется",
+          mt.mb.get_product_status(f1.name, app._statuses_store())
+          == status_before)
+    check("F: marks текущего текста восстановлены (пустые у второго)",
+          app.marks == {})
+    app._batch_prev()
+    root.update()
+
+    # --- H: метка → статус in_progress
+    app._batch_start(items, 0)
+    root.update()
+    app._select_cat(0)
+    app._toggle_mark(0)
+    root.update()
+    check("H: текст с меткой получает статус in_progress",
+          mt.mb.get_product_status(f1.name, app._statuses_store())
+          == mt.mb.STATUS_IN_PROGRESS,
+          mt.mb.get_product_status(f1.name, app._statuses_store()))
+    check("H: в списке показывается жёлтый индикатор «🟡 Разбирался»",
+          mt.mb.row_label(f1.name, "", app._statuses_store())
+          .startswith("🟡 Разбирался"))
+    # сохранение разметки сохраняет статус
+    app.current_verdict = "ИИ"
+    app._save_marks()
+    root.update()
+    check("H: статус in_progress сохраняется при сохранении разметки",
+          mt.mb.get_product_status(f1.name, app._statuses_store())
+          == mt.mb.STATUS_IN_PROGRESS)
+
+    # --- I: сохранённый итоговый отчёт → reviewed
+    app._note_report_status("ИИ")
+    root.update()
+    check("I: сохранённый итоговый отчёт получает статус reviewed",
+          mt.mb.get_product_status(f1.name, app._statuses_store())
+          == mt.mb.STATUS_REVIEWED)
+    check("I: зелёный индикатор «🟢 Разобран»",
+          mt.mb.row_label(f1.name, "ИИ", app._statuses_store())
+          .startswith("🟢 Разобран"))
+    check("I: счётчик «Разобрано в этой сессии» увеличен",
+          app.session_reviewed >= 1
+          and "Разобрано в этой сессии: %d" % app.session_reviewed
+          in app.nav_status_label.cget("text"),
+          app.nav_status_label.cget("text"))
+    # автоанализ сам по себе НЕ ставит reviewed
+    app2_path = f3
+    app._load_text(f3.read_text(encoding="utf-8"), f3)
+    root.update()
+    app._note_report_status("на разбор")
+    root.update()
+    check("I: вердикт «на разбор» не делает текст разобранным",
+          mt.mb.get_product_status(f3.name, app._statuses_store())
+          != mt.mb.STATUS_REVIEWED)
+    check("I: при вердикте «на разбор» статус — «🔴 На разбор»",
+          mt.mb.effective_status(f3.name, "на разбор",
+                                 app._statuses_store()) == mt.mb.STATUS_QUEUE)
+
+    # --- J: текст «На разбор» получает соответствующий статус
+    rv_dir = mt.VERDICT_DIRS["на разбор"]
+    rv_dir.mkdir(parents=True, exist_ok=True)
+    r1 = rv_dir / "review_01.txt"
+    r1.write_text("Текст для разбора\n", encoding="utf-8")
+    r2 = rv_dir / "review_02.txt"
+    r2.write_text("Второй текст для разбора\n", encoding="utf-8")
+    root.update()
+    check("J: текст в очереди «На разбор» показан красным",
+          mt.mb.row_label(r1.name, "на разбор", app._statuses_store())
+          .startswith("🔴 На разбор"))
+
+    # --- K: на главном экране — количество текстов на разбор
+    app._update_counters()
+    root.update()
+    check("K: баннер «У вас N произведений на разбор» показан",
+          "У вас" in app.review_banner.cget("text")
+          and "на разбор" in app.review_banner.cget("text"),
+          app.review_banner.cget("text"))
+    check("K: баннер видим (pack) и содержит иконку 🔴",
+          app.review_banner.winfo_manager() == "pack"
+          and "🔴" in app.review_banner.cget("text"))
+    check("K: tooltip баннера — про очередь",
+          "очередь произведений" in mt.get_tooltip_text(app.review_banner))
+    check("K: баннер кликабельный (команда задана)",
+          bool(app.review_banner.cget("command")))
+    check("K: панель «Очередь работы» показывает «🔴 На разбор: N»",
+          "🔴 На разбор: 2" in app.work_queue_labels["review"].cget("text"),
+          app.work_queue_labels["review"].cget("text"))
+    check("K: в панели есть строки «В процессе» и «Разобрано»",
+          "🟡 В процессе:" in app.work_queue_labels["in_progress"].cget("text")
+          and "🟢 Разобрано:" in app.work_queue_labels["reviewed"].cget("text"))
+
+    # клик по баннеру открывает первое произведение очереди и пакетный режим
+    app._open_review_queue()
+    root.update()
+    check("K: клик по баннеру открывает первое произведение «На разбор»",
+          app.current_path is not None
+          and app.current_path.name in (r1.name, r2.name),
+          str(app.current_path))
+    check("K: запущен пакетный режим по очереди",
+          len(app.batch_nav) == 2 and app.batch_nav.index == 0)
+
+    # --- L/M: счётчики во вкладке «База»
+    app._open_base()
+    root.update()
+    stats = app._base_update_stats()
+    root.update()
+    label = app.base_stats_label.cget("text")
+    check("L: во вкладке «База» отображается общее количество произведений",
+          "Всего произведений: %d" % stats["total"] in label, label)
+    check("M: во вкладке «База» отображается количество «На разбор»",
+          "На разбор: %d" % stats["review"] in label, label)
+    check("L: в блоке статистики есть «Разобрано», «В процессе», «Архив»",
+          "Разобрано:" in label and "В процессе:" in label
+          and "Архив:" in label)
+    check("L: кнопка «Обновить статистику» с tooltip",
+          app.base_stats_btn is not None
+          and "Пересчитать количество произведений" in
+          mt.get_tooltip_text(app.base_stats_btn))
+    check("M: список «Базы» показывает индикатор статуса",
+          any(app.base_list.get(i).startswith("🔴 На разбор")
+              for i in range(app.base_list.size())),
+          str([app.base_list.get(i) for i in range(app.base_list.size())]))
+
+    # --- N: отключённые источники не входят в счётчики
+    ds = app.mb_dataset
+    src_off = tmp / "src_off133"
+    src_off.mkdir()
+    (src_off / "off133.txt").write_text("Отключённый текст\n", encoding="utf-8")
+    src_on = tmp / "src_on133"
+    src_on.mkdir()
+    (src_on / "on133.txt").write_text("Включённый текст\n", encoding="utf-8")
+    ds.add_source("Откл", src_off, kind="folder", enabled=False)
+    ds.add_source("Вкл", src_on, kind="folder")
+    stats_n = app._base_update_stats()
+    prods = mt.mb.collect_products(ds, mt.VERDICT_DIRS)
+    names = [p["name"] for p in prods]
+    check("N: отключённый источник не входит в счётчики",
+          "off133.txt" not in names and "on133.txt" in names, str(names))
+    check("N: статистика после обновления пересчитана",
+          stats_n["total"] >= stats["total"])
+    # --- O: дубликаты не удваивают количество
+    ds.add_source("Вкл (дубль пути)", src_on, kind="folder")
+    prods2 = mt.mb.collect_products(ds, mt.VERDICT_DIRS)
+    check("O: дубликаты источников не удваивают количество",
+          len(prods2) == len(prods))
+
+    # --- P: список статусов: цвет, текст, tooltip
+    item = app._product_info(r1, "на разбор")
+    tip_p = mt.mb.row_tooltip_text(item, app._statuses_store())
+    check("P: tooltip строки показывает название, путь, статус, вердикт, "
+          "источник, метки, дату, автосовпадения",
+          all(k in tip_p for k in ("Название:", "Путь:", "Статус:", "Вердикт:",
+                                   "Источник:", "Меток:",
+                                   "Последнее сохранение:",
+                                   "Совпадений автоанализа:")), tip_p)
+    check("P: цвет статуса задан отдельно от текста",
+          bool(mt.mb.STATUS_COLORS[mt.mb.STATUS_QUEUE])
+          and "🔴 На разбор" == mt.mb.status_label(mt.mb.STATUS_QUEUE))
+
+    # --- Q: восстановление текста возвращает marks и статус
+    mt.save_marks(r1.name, {0: [0]}, [])
+    app._load_text(r1.read_text(encoding="utf-8"), r1)
+    root.update()
+    check("Q: при возвращении к тексту marks восстановлены",
+          0 in app.marks and mt.mark_cats(app.marks, 0) == [0], str(app.marks))
+    check("Q: статус восстановлен и показан индикатор",
+          mt.mb.effective_status(r1.name, app.current_verdict or "на разбор",
+                                 app._statuses_store()) == mt.mb.STATUS_QUEUE)
+
+    # --- R: недоступный текст не удаляется без подтверждения
+    gone = d / "gone.txt"
+    items_r = [{"name": gone.name, "path": gone, "verdict": ""},
+               {"name": f2.name, "path": f2, "verdict": ""}]
+    _AutoBox.infos = []
+    app._batch_start(items_r, 0)
+    root.update()
+    check("R: недоступный текст — предупреждение и переход к следующему",
+          any("недоступен" in s.lower() or "не удалена" in s.lower()
+              for s in _AutoBox.infos), str(_AutoBox.infos[-2:]))
+    check("R: переход к следующему доступному тексту",
+          app.current_path == f2)
+    check("R: запись о недоступном тексте не удалена из пакета",
+          any(it.get("name") == gone.name for it in app.batch_nav.items))
+
+    # --- S: пустая очередь корректно отображается
+    for p in rv_dir.glob("*.txt"):
+        p.unlink()
+    app._update_counters()
+    root.update()
+    check("S: пустая очередь — баннер скрыт",
+          app.review_banner.winfo_manager() == "")
+    check("S: панель показывает «🔴 На разбор: 0»",
+          "🔴 На разбор: 0" in app.work_queue_labels["review"].cget("text"))
+    _AutoBox.infos = []
+    app._open_review_queue()
+    root.update()
+    check("S: клик по пустой очереди не падает",
+          "пуста" in str(app.hint_bar.cget("text")).lower()
+          or "пуста" in " ".join(_AutoBox.infos).lower())
+
+    # --- окно пакетного разбора
+    app._open_batch_window()
+    root.update()
+    check("A: окно пакетного разбора открывается со списком",
+          app.batch_win is not None and app.batch_list is not None
+          and app.batch_list.size() > 0)
+    check("A: в окне есть кнопка «Открыть в редакторе» и фильтры",
+          app.batch_open_btn.cget("text") == "Открыть в редакторе"
+          and bool(mt.get_tooltip_text(app.batch_open_btn)))
+    app.batch_filter_var.set(mt.mb.BATCH_FILTER_REVIEW)
+    app._batch_fill()
+    root.update()
+    check("A: фильтр «На разбор» в окне пакетного разбора",
+          all("На разбор" in app.batch_list.get(i)
+              for i in range(app.batch_list.size())))
+    app._close_batch_window()
+    root.update()
+
+    # --- T: реальная data/ не изменена тестами
+    check("T: реальная data/datasets не изменена тестами",
+          (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) == _REAL_DS_SNAPSHOT
+           if _REAL_DATASETS_DIR.exists() else True))
+    check("T: реальная data/marker_bases не изменена тестами",
+          (sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir()) == _REAL_MB_SNAPSHOT
+           if _REAL_MARKER_BASES_DIR.exists() else True))
+
+    try:
+        app._on_close()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -5322,6 +5824,8 @@ def main():
         test_task13_reports(tmp)
         gui_task13_reports(tmp)
         gui_task132_manual_marking(tmp)
+        test_task133_logic(tmp)
+        gui_task133_batch(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

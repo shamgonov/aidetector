@@ -3773,3 +3773,397 @@ def source_sync_report(dataset, source_id):
     rep = scan_text_source(dataset, source_id)
     state = get_source_sync_state(dataset, source_id)
     return rep, sync_status_info(src, rep, state)
+
+
+# ============================================================================
+# Задача 13.3: статусы произведений, пакетный разбор, навигация, статистика
+# ============================================================================
+
+# Хранимые статусы произведения (метаданные, отдельно от файла на диске).
+STATUS_NOT_REVIEWED = "not_reviewed"
+STATUS_IN_PROGRESS = "in_progress"
+STATUS_REVIEWED = "reviewed"
+STATUS_SKIPPED = "skipped"
+STATUS_ARCHIVED = "archived"
+REVIEW_STATUSES = (STATUS_NOT_REVIEWED, STATUS_IN_PROGRESS, STATUS_REVIEWED,
+                   STATUS_SKIPPED, STATUS_ARCHIVED)
+
+# Отображаемые статусы (очередь «На разбор» важнее сохранённого статуса).
+STATUS_QUEUE = "queue"
+STATUS_UNAVAILABLE = "unavailable"
+
+STATUS_ICONS = {
+    STATUS_NOT_REVIEWED: "⚪",
+    STATUS_IN_PROGRESS: "🟡",
+    STATUS_REVIEWED: "🟢",
+    STATUS_QUEUE: "🔴",
+    STATUS_SKIPPED: "🟠",
+    STATUS_ARCHIVED: "⚫",
+    STATUS_UNAVAILABLE: "⚠️",
+}
+
+STATUS_LABELS = {
+    STATUS_NOT_REVIEWED: "Не просмотрен",
+    STATUS_IN_PROGRESS: "Разбирался",
+    STATUS_REVIEWED: "Разобран",
+    STATUS_QUEUE: "На разбор",
+    STATUS_SKIPPED: "Пропущен",
+    STATUS_ARCHIVED: "В архиве",
+    STATUS_UNAVAILABLE: "Источник недоступен",
+}
+
+STATUS_COLORS = {
+    STATUS_NOT_REVIEWED: "#9E9E9E",
+    STATUS_IN_PROGRESS: "#F9A825",
+    STATUS_REVIEWED: "#2E7D32",
+    STATUS_QUEUE: "#C62828",
+    STATUS_SKIPPED: "#EF6C00",
+    STATUS_ARCHIVED: "#616161",
+    STATUS_UNAVAILABLE: "#8D6E63",
+}
+
+
+def status_label(status):
+    """«🔴 На разбор» — иконка + текст (цвет не единственный носитель)."""
+    st = status if status in STATUS_LABELS else STATUS_NOT_REVIEWED
+    return "%s %s" % (STATUS_ICONS.get(st, "⚪"), STATUS_LABELS.get(st, st))
+
+
+def load_statuses(path):
+    """Хранилище статусов произведений: {"items": {имя: {status, ...}}}."""
+    p = Path(path) if path else None
+    if p is not None and p.exists():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                items = d.get("items")
+                if isinstance(items, dict):
+                    return {"items": {str(k): dict(v) for k, v in items.items()
+                                      if isinstance(v, dict)}}
+                # старый/плоский формат {имя: {...}}
+                flat = {str(k): dict(v) for k, v in d.items()
+                        if isinstance(v, dict) and k != "_meta"}
+                if flat:
+                    return {"items": flat}
+        except Exception:
+            pass
+    return {"items": {}}
+
+
+def save_statuses(path, data):
+    """Атомарная запись хранилища статусов (чужие поля сохраняются)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(data or {})
+    payload.setdefault("items", {})
+    payload["updated_at"] = now_iso()
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, p)
+    return payload
+
+
+def statuses_items(store):
+    if isinstance(store, dict) and isinstance(store.get("items"), dict):
+        return store["items"]
+    if isinstance(store, dict):
+        return store
+    return {}
+
+
+def get_product_status(name, store):
+    rec = statuses_items(store).get(str(name or "")) or {}
+    st = rec.get("status") if isinstance(rec, dict) else None
+    return st if st in REVIEW_STATUSES else STATUS_NOT_REVIEWED
+
+
+def set_product_status(name, store, status, **extra):
+    """Установить статус произведению name (мутирует store, возвращает запись)."""
+    if status not in REVIEW_STATUSES:
+        status = STATUS_NOT_REVIEWED
+    items = store.setdefault("items", {}) if isinstance(store, dict) else None
+    if items is None:
+        return {}
+    rec = dict(items.get(str(name)) or {})
+    rec["status"] = status
+    rec["updated_at"] = now_iso()
+    for k, v in (extra or {}).items():
+        if v is not None:
+            rec[k] = v
+    items[str(name)] = rec
+    return rec
+
+
+def effective_status(name, verdict, store=None):
+    """Отображаемый статус произведения.
+
+    Текст в очереди «На разбор» (вердикт «на разбор») показывается красным
+    независимо от наличия меток — сохранённый статус при этом не теряется.
+    Иначе — сохранённый статус, а без него: «пропуск» → Пропущен,
+    всё остальное → Не просмотрен."""
+    vd = (verdict or "").strip().lower()
+    if vd == "на разбор":
+        return STATUS_QUEUE
+    st = get_product_status(name, store)
+    if st != STATUS_NOT_REVIEWED:
+        return st
+    if vd == "пропуск":
+        return STATUS_SKIPPED
+    return STATUS_NOT_REVIEWED
+
+
+def effective_status_label(name, verdict, store=None):
+    return status_label(effective_status(name, verdict, store))
+
+
+def row_label(name, verdict, store=None, width=0):
+    """Строка списка произведений: «🔴 На разбор      song_01.txt»."""
+    head = effective_status_label(name, verdict, store)
+    if width and len(head) < width:
+        head = head + " " * (width - len(head))
+    return "%s      %s" % (head, name) if not width else "%s %s" % (head, name)
+
+
+def row_tooltip_text(item, store=None, labels=None):
+    """Подробная подсказка строки списка произведений."""
+    item = item or {}
+    name = item.get("name") or ""
+    verdict = item.get("verdict") or ""
+    st = effective_status(name, verdict, store)
+    labels = labels or {}
+    marks = item.get("marks_count")
+    auto = item.get("auto_matches")
+    lines = [
+        "Название: %s" % (item.get("title") or name or "—"),
+        "Путь: %s" % (item.get("path") or "—"),
+        "Статус: %s" % status_label(st),
+        "Вердикт: %s" % (verdict or "—"),
+        "Источник: %s" % (item.get("source_name") or "—"),
+        "Меток: %s" % ("—" if marks is None else marks),
+        "Последнее сохранение: %s" % (item.get("last_saved") or "—"),
+        "Совпадений автоанализа: %s" % ("—" if auto is None else auto),
+    ]
+    return "\n".join(lines)
+
+
+# --- фильтры пакетного разбора --------------------------------------------
+
+BATCH_FILTER_ALL = "all"
+BATCH_FILTER_REVIEW = "review"
+BATCH_FILTER_AI = "ai"
+BATCH_FILTER_HUMAN = "human"
+BATCH_FILTER_NOT_REVIEWED = "not_reviewed"
+BATCH_FILTER_MANUAL = "manual"
+BATCH_FILTERS = (BATCH_FILTER_ALL, BATCH_FILTER_REVIEW, BATCH_FILTER_AI,
+                 BATCH_FILTER_HUMAN, BATCH_FILTER_NOT_REVIEWED,
+                 BATCH_FILTER_MANUAL)
+BATCH_FILTER_LABELS = {
+    BATCH_FILTER_ALL: "Все тексты",
+    BATCH_FILTER_REVIEW: "Только «На разбор»",
+    BATCH_FILTER_AI: "Только ИИ-тексты",
+    BATCH_FILTER_HUMAN: "Только человеческие тексты",
+    BATCH_FILTER_NOT_REVIEWED: "Только неразобранные",
+    BATCH_FILTER_MANUAL: "Только с ручными метками",
+}
+
+
+def batch_filter_items(items, flt=BATCH_FILTER_ALL, store=None,
+                       marked_names=None):
+    """Отфильтровать произведения для пакетного разбора.
+
+    items: [{"name", "path", "verdict", ...}]; marked_names — имена файлов с
+    ручными метками; store — хранилище статусов (для «неразобранных»)."""
+    marked = set(marked_names or [])
+    out = []
+    for it in (items or []):
+        vd = (it.get("verdict") or "").strip()
+        name = it.get("name") or ""
+        if flt == BATCH_FILTER_REVIEW and vd != "на разбор":
+            continue
+        if flt == BATCH_FILTER_AI and vd != "ИИ":
+            continue
+        if flt == BATCH_FILTER_HUMAN and vd != "человек":
+            continue
+        if flt == BATCH_FILTER_NOT_REVIEWED:
+            eff = effective_status(name, vd, store)
+            if eff not in (STATUS_NOT_REVIEWED, STATUS_QUEUE):
+                continue
+        if flt == BATCH_FILTER_MANUAL and name not in marked:
+            continue
+        out.append(it)
+    return out
+
+
+class BatchNavigator:
+    """Список выбранных произведений + текущий индекс (пакетный разбор)."""
+
+    def __init__(self, items=None):
+        self.items = list(items or [])
+        self.index = 0
+
+    def set_items(self, items, index=0):
+        self.items = list(items or [])
+        self.index = max(0, min(int(index or 0),
+                                max(0, len(self.items) - 1)))
+        return self
+
+    def __len__(self):
+        return len(self.items)
+
+    def current(self):
+        if 0 <= self.index < len(self.items):
+            return self.items[self.index]
+        return None
+
+    def has_prev(self):
+        return self.index > 0 and bool(self.items)
+
+    def has_next(self):
+        return 0 <= self.index < len(self.items) - 1
+
+    def next(self):
+        if self.has_next():
+            self.index += 1
+            return self.current()
+        return None
+
+    def prev(self):
+        if self.has_prev():
+            self.index -= 1
+            return self.current()
+        return None
+
+    def position_text(self):
+        if not self.items:
+            return "Текст 0 из 0"
+        return "Текст %d из %d" % (self.index + 1, len(self.items))
+
+    def index_of(self, path_or_name):
+        key = str(path_or_name)
+        for i, it in enumerate(self.items):
+            p = it.get("path")
+            if p is not None and str(p) == key:
+                return i
+            if str(it.get("name") or "") == key:
+                return i
+        return -1
+
+
+def collect_products(dataset=None, labeled_dirs=None):
+    """Произведения для счётчиков и пакетного разбора.
+
+    Источники: ВКЛЮЧЁННЫЕ источники активного датасета (dataset.texts()) и
+    папки вердиктов станка (labeled_dirs: {вердикт: Path}). Отключённые
+    источники не входят. Один и тот же файл (по resolved-пути) считается
+    один раз, даже если подключён несколькими источниками."""
+    out = []
+    seen = set()
+
+    def _key(p):
+        try:
+            return str(Path(p).resolve())
+        except Exception:
+            return str(p)
+
+    if dataset is not None:
+        try:
+            texts = dataset.texts()
+        except Exception:
+            texts = []
+        for t in texts:
+            p = Path(t.get("path"))
+            key = _key(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "name": t.get("file") or p.name,
+                "path": p,
+                "verdict": t.get("verdict") or "на разбор",
+                "source_id": t.get("source_id"),
+                "source_name": t.get("source_name") or "",
+                "exists": p.exists(),
+            })
+    for verdict, d in (labeled_dirs or {}).items():
+        try:
+            d = Path(d)
+        except Exception:
+            continue
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.txt")):
+            key = _key(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "name": p.name,
+                "path": p,
+                "verdict": verdict,
+                "source_id": "labeled",
+                "source_name": "База вердиктов",
+                "exists": True,
+            })
+    return out
+
+
+def product_stats(products, store=None):
+    """Статистика произведений: всего, ИИ, человек, на разбор, разобрано,
+    в процессе, архив, пропуск, не просмотрено, недоступно, возможные
+    дубликаты (по хэшу нормализованного текста)."""
+    st = {"total": 0, "ai": 0, "human": 0, "review": 0, "reviewed": 0,
+          "in_progress": 0, "archive": 0, "skipped": 0, "not_reviewed": 0,
+          "unavailable": 0, "duplicates": 0}
+    hashes = {}
+    for pr in (products or []):
+        st["total"] += 1
+        verdict = (pr.get("verdict") or "").strip()
+        if verdict == "ИИ":
+            st["ai"] += 1
+        elif verdict == "человек":
+            st["human"] += 1
+        elif verdict == "на разбор":
+            st["review"] += 1
+        elif verdict == "пропуск":
+            st["skipped"] += 1
+        name = pr.get("name") or ""
+        eff = effective_status(name, verdict, store)
+        if eff == STATUS_REVIEWED:
+            st["reviewed"] += 1
+        elif eff == STATUS_IN_PROGRESS:
+            st["in_progress"] += 1
+        elif eff == STATUS_ARCHIVED:
+            st["archive"] += 1
+        elif eff == STATUS_NOT_REVIEWED:
+            st["not_reviewed"] += 1
+        p = pr.get("path")
+        try:
+            p = Path(p)
+            if not p.exists():
+                st["unavailable"] += 1
+                continue
+            h = DatasetStore._text_hash(p.read_text(encoding="utf-8-sig",
+                                                    errors="replace"))
+            if h in hashes:
+                st["duplicates"] += 1
+            else:
+                hashes[h] = name
+        except Exception:
+            st["unavailable"] += 1
+    return st
+
+
+def product_stats_text(stats):
+    """Текст блока «Статистика произведений» для вкладки «База»."""
+    s = stats or {}
+    return "\n".join([
+        "Всего произведений: %d" % s.get("total", 0),
+        "ИИ: %d" % s.get("ai", 0),
+        "Человек: %d" % s.get("human", 0),
+        "На разбор: %d" % s.get("review", 0),
+        "Разобрано: %d" % s.get("reviewed", 0),
+        "В процессе: %d" % s.get("in_progress", 0),
+        "Архив: %d" % s.get("archive", 0),
+        "Возможные дубликаты: %d" % s.get("duplicates", 0),
+    ])

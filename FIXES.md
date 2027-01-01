@@ -1,5 +1,51 @@
 # Журнал фиксов
 
+## 2027-01-01 — Задача 13.3: пакетный разбор, навигация, статусы и очередь «На разбор»
+
+### Проблема
+
+- Нужно разбирать тексты пачкой: выбирать несколько произведений, переходить
+  между ними стрелками, видеть статус разбора каждого и не терять
+  несохранённую разметку при переходе.
+- Статусы произведений раньше нигде не хранились, а очередь «На разбор» не
+  была видна на главном экране.
+- Требовались счётчики произведений по активному датасету и включённым
+  источникам без двойного учёта.
+
+### Исправление
+
+- `marker_base.py`: статусы (`STATUS_*`, `STATUS_ICONS/LABELS/COLORS`,
+  `load_statuses` / `save_statuses` / `get_product_status` /
+  `set_product_status` / `effective_status` / `row_label` /
+  `row_tooltip_text`), фильтры пакета (`BATCH_FILTERS`,
+  `batch_filter_items`), `BatchNavigator` («Текст N из M», next/prev),
+  `collect_products` (дедуп по resolved-пути, только включённые источники),
+  `product_stats` / `product_stats_text`.
+- `marker_tool.py`: `statuses_file()` (динамически от `MARKERS_DIR`),
+  `_mark_in_progress`, `_note_report_status`, `_mark_saved` /
+  `_has_unsaved_changes` / `_ask_save_on_switch` / `_switch_to`,
+  `_batch_start` / `_batch_next` / `_batch_prev` / `_batch_open_index`
+  (недоступный текст — предупреждение, переход к следующему, запись не
+  удаляется; индекс меняется только при успешном переходе),
+  `_update_nav_ui` (кнопки + «Текст N из M · На разбор: K · Разобрано в этой
+  сессии: S»), `_open_review_queue`, `_update_review_banner` (скрыт при N=0),
+  панель «Очередь работы», окно «Пакетный разбор текстов» (источник, фильтр,
+  «Выбрать файлы…», «Выбрать папку…», «Открыть в редакторе», двойной клик),
+  в «Базе» — блок «Статистика произведений», кнопка «Обновить статистику»,
+  `base_row_info` (tooltip строки), строки списка через `mb.row_label`.
+- `test_marker_tool_logic.py`: `test_task133_logic` и `gui_task133_batch`
+  (тесты A–T), зарегистрированы в `main()`.
+- Документация: `docs/FAQ.md` (раздел 16), `docs/USER_GUIDE.md`,
+  `docs/DATASETS.md`, `docs/TROUBLESHOOTING.md`, `AGENTS.md`,
+  `docs/diagrams/batch-review-navigation.svg`.
+
+### Проверки
+
+- `python -m py_compile marker_tool.py convert_dataset_to_txt.py
+  marker_base.py pdf_export.py` — OK.
+- `python audit_marker_tool.py` — 0 ошибок.
+- `python test_marker_tool_logic.py` — PASSED=1109 FAILED=0.
+
 ## 2027-01-01 — Задача 13.2: ручная разметка мышью в двух направлениях
 
 ### Что сделано

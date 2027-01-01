@@ -372,6 +372,40 @@ def drop_marks(name):
             pass
 
 
+# --- статусы произведений (задача 13.3) -----------------------------------
+# Путь вычисляется ДИНАМИЧЕСКИ от MARKERS_DIR: тесты подменяют MARKERS_DIR
+# на временную папку и не должны трогать реальную data/.
+def statuses_file():
+    return MARKERS_DIR / "statuses.json"
+
+
+def load_statuses():
+    """Хранилище статусов произведений: {"items": {имя: {status, ...}}}."""
+    return mb.load_statuses(statuses_file())
+
+
+def save_statuses_store(store):
+    return mb.save_statuses(statuses_file(), store)
+
+
+def marked_file_names():
+    """Имена файлов, у которых есть ручные метки (marks-файл с метками)."""
+    out = set()
+    try:
+        d = MARKS_DIR
+        if d.is_dir():
+            for p in d.glob("*.json"):
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(data, dict) and norm_marks(data.get("marks") or {}):
+                    out.add(p.stem)
+    except Exception:
+        pass
+    return out
+
+
 def unique_name(folder, name):
     target = folder / name
     if not target.exists():
@@ -2432,6 +2466,34 @@ class App:
         # Redo-стек (задача 13.2): снимки, снятые кнопкой «Снять последнее»
         # (Ctrl+Z). Любое новое действие очищает redo.
         self.redo_stack = []
+        # Задача 13.3: статусы произведений, пакетный разбор, навигация.
+        # _statuses_cache — загруженное хранилище статусов (statuses.json);
+        # batch_nav — список выбранных произведений и текущий индекс;
+        # session_reviewed — сколько произведений разобрано в этой сессии;
+        # _loading — идёт загрузка текста (не ставить статус in_progress);
+        # _saved_snapshot — снимок разметки на момент загрузки/сохранения.
+        self._statuses_cache = None
+        self.batch_nav = mb.BatchNavigator([])
+        self.session_reviewed = 0
+        self._loading = False
+        self._saved_snapshot = None
+        self.batch_win = None
+        self.batch_list = None
+        self.batch_entries = []
+        self.batch_source_var = None
+        self.batch_filter_var = None
+        self.batch_counts_label = None
+        self.batch_open_btn = None
+        self.batch_prev_btn = None
+        self.batch_next_btn = None
+        self.batch_status_label = None
+        self.review_banner = None
+        self.work_queue_labels = {}
+        self.work_queue_title = None
+        self.base_stats_label = None
+        self.base_stats_btn = None
+        self.base_row_info = None
+        self.base_stats_data = {}
         # Источник каждой метки: (индекс слова, ключ категории) -> {"source",
         # "fragment_id", "category_id"}. Ключ категории — её стабильный id,
         # поэтому сдвиг индексов категорий привязку не рвёт.
@@ -3134,6 +3196,11 @@ class App:
             "Esc — снять пару · Ctrl+Z откат · Ctrl+S сохранить · Ctrl+1–4 — вердикт · Ctrl+Alt+1–4 — буфер в базу · "
             "2x клик по отчёту — удалить метку"))
         self.hint_bar.pack(side="bottom", fill="x")
+        # Нижняя информационная панель «Очередь работы» (задача 13.3)
+        try:
+            self._build_work_queue_panel()
+        except Exception:
+            pass
 
         top = tk.Frame(self.root)
         top.pack(side="top", fill="x", padx=4, pady=3)
@@ -3283,6 +3350,44 @@ class App:
                     "Что делать при повторном автоанализе: добавить только "
                     "новые совпадения (безопасно), пересчитать только "
                     "автоматические метки или пересчитать всю разметку.")
+        # Навигация по пакету текстов (задача 13.3): «◀ Предыдущий текст» /
+        # «Следующий текст ▶» + строка состояния «Текст 1 из 5».
+        nav_row = tk.Frame(mid)
+        nav_row.pack(side="top", fill="x", pady=(0, 2))
+        self.nav_prev_btn = tk.Button(nav_row, text="◀ Предыдущий текст",
+                                      command=self._batch_prev, state="disabled")
+        self.nav_prev_btn.pack(side="left")
+        add_tooltip(self.nav_prev_btn,
+                    "Открыть предыдущий текст из пакета (выбранного списка "
+                    "произведений). На первом тексте кнопка недоступна.")
+        self.nav_next_btn = tk.Button(nav_row, text="Следующий текст ▶",
+                                      command=self._batch_next, state="disabled")
+        self.nav_next_btn.pack(side="left", padx=(4, 0))
+        add_tooltip(self.nav_next_btn,
+                    "Открыть следующий текст из пакета (выбранного списка "
+                    "произведений). На последнем тексте кнопка недоступна.")
+        self.nav_status_label = tk.Label(nav_row, text="Текст 0 из 0", anchor="w")
+        self.nav_status_label.pack(side="left", padx=(10, 0))
+        add_tooltip(self.nav_status_label,
+                    "Положение в пакете, количество произведений на разбор и "
+                    "сколько разобрано в этой сессии.")
+        self.batch_btn = tk.Button(nav_row, text="Пакетный разбор…",
+                                   command=self._open_batch_window)
+        self.batch_btn.pack(side="right")
+        add_tooltip(self.batch_btn,
+                    "Выбрать папку, датасет, источник или несколько файлов и "
+                    "открыть их в редакторе для последовательного разбора.")
+
+        # Баннер очереди «На разбор» (задача 13.3): кликабельный, с иконкой,
+        # текстом и полужирным начертанием (цвет — не единственный носитель).
+        self.review_banner = tk.Button(
+            mid, text="", anchor="w", bg="#FDECEA", fg="#B71C1C",
+            font=("TkDefaultFont", 10, "bold"), relief="ridge", bd=2,
+            command=self._open_review_queue)
+        add_tooltip(self.review_banner,
+                    "Открыть очередь произведений, которые ещё нужно разобрать.")
+        self.review_banner.pack_forget()
+
         self.text = tk.Text(mid, wrap="word", font=self._text_font(), undo=False)
         self.text.pack(fill="both", expand=True)
         self.text.bind("<Button-1>", self._on_click)
@@ -3751,6 +3856,18 @@ class App:
         self._load_text(text, path)
 
     def _load_text(self, text, path):
+        self._loading = True
+        try:
+            self._load_text_inner(text, path)
+        finally:
+            self._loading = False
+        # снимок «сохранённого» состояния: по нему проверяются несохранённые
+        # изменения при пакетном переходе (задача 13.3)
+        self._mark_saved()
+        self._sync_batch_index_for(path)
+        self._update_nav_ui()
+
+    def _load_text_inner(self, text, path):
         self._push_undo()
         self.words, self.spans = [], []
         for m in re.finditer(r"\S+", text):
@@ -3791,6 +3908,424 @@ class App:
         name = self.current_path.name if self.current_path else "—"
         self.queue_label.config(text="%d файлов в очереди (положите .txt в data\\texts) · сейчас: %s%s" % (
             n, name, (" [%s]" % self.current_verdict) if self.current_verdict else ""))
+
+    # --- статусы произведений и пакетный разбор (задача 13.3) -------------
+
+    def _statuses_store(self):
+        """Хранилище статусов произведений (ленивая загрузка)."""
+        if getattr(self, "_statuses_cache", None) is None:
+            self._statuses_cache = load_statuses()
+        return self._statuses_cache
+
+    def _statuses_reload(self):
+        self._statuses_cache = load_statuses()
+        return self._statuses_cache
+
+    def _product_status(self, name, verdict=None):
+        """Отображаемый статус произведения (с учётом очереди «На разбор»)."""
+        return mb.effective_status(name, verdict, self._statuses_store())
+
+    def _set_status(self, name, status, **extra):
+        """Установить и СОХРАНИТЬ статус произведения в statuses.json."""
+        if not name:
+            return None
+        store = self._statuses_store()
+        rec = mb.set_product_status(name, store, status, **extra)
+        try:
+            save_statuses_store(store)
+        except Exception:
+            pass
+        self._refresh_status_ui()
+        return rec
+
+    def _mark_in_progress(self):
+        """Любое изменение разметки текущего текста → статус in_progress.
+        Разобранный текст (reviewed) не понижается."""
+        if self.current_path is None:
+            return
+        name = self.current_path.name
+        cur = mb.get_product_status(name, self._statuses_store())
+        if cur == mb.STATUS_REVIEWED:
+            return
+        if cur != mb.STATUS_IN_PROGRESS:
+            self._set_status(name, mb.STATUS_IN_PROGRESS,
+                             last_saved=self._now_str())
+
+    @staticmethod
+    def _now_str():
+        return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _refresh_status_ui(self):
+        """Обновить индикаторы статусов в открытых окнах и панелях."""
+        self._update_review_banner()
+        self._update_work_queue_panel()
+        self._update_nav_ui()
+        if self._base_alive():
+            try:
+                self._base_fill_list()
+            except Exception:
+                pass
+
+    # --- несохранённые изменения ------------------------------------------
+
+    def _current_snapshot(self):
+        return (self.current_path.name if self.current_path else None,
+                {i: sorted(cs) for i, cs in norm_marks(self.marks).items()},
+                [tuple(pr) for pr in self.pairs])
+
+    def _mark_saved(self):
+        self._saved_snapshot = self._current_snapshot()
+
+    def _has_unsaved_changes(self):
+        """Есть ли несохранённые изменения разметки текущего текста."""
+        if self.current_path is None:
+            return False
+        if self._saved_snapshot is None:
+            return bool(self.marks or self.pairs)
+        return self._current_snapshot() != self._saved_snapshot
+
+    def _ask_save_on_switch(self):
+        """Диалог при переходе к другому тексту.
+
+        True — сохранить и перейти; False — перейти без сохранения;
+        None — отменить переход (остаться на текущем тексте)."""
+        msg = ("В текущем тексте есть несохранённые изменения.\n\n"
+               "«Да» — сохранить и перейти.\n"
+               "«Нет» — перейти без сохранения.\n"
+               "«Отмена» — остаться на текущем тексте.")
+        fn = getattr(messagebox, "askyesnocancel", None)
+        if fn is not None:
+            return fn("Несохранённые изменения", msg, parent=self.root)
+        if messagebox.askyesno("Несохранённые изменения", msg, parent=self.root):
+            return True
+        return False
+
+    def _switch_to(self, path, force=False):
+        """Перейти к тексту path (с проверкой несохранённых изменений).
+
+        Недоступный текст не удаляется молча: предупреждение + False.
+        Возвращает True, если текст открыт."""
+        path = Path(path)
+        if not path.exists():
+            self._flash_status("Источник недоступен: %s" % path.name)
+            try:
+                messagebox.showwarning(
+                    "Источник недоступен",
+                    "Текст недоступен: %s\nЗапись не удалена." % path,
+                    parent=self.root)
+            except Exception:
+                pass
+            return False
+        if not force and self._has_unsaved_changes():
+            ans = self._ask_save_on_switch()
+            if ans is None:
+                return False
+            if ans:
+                old_path = self.current_path
+                self._save_marks()
+                self._batch_sync_item_path(old_path, self.current_path)
+        try:
+            text = read_text_file(path)
+        except Exception as exc:
+            messagebox.showerror("Открыть текст", str(exc), parent=self.root)
+            return False
+        self._load_text(text, path)
+        return True
+
+    # --- пакетный разбор и навигация --------------------------------------
+
+    def _batch_start(self, items, index=0):
+        """Запустить пакетный разбор по выбранному списку произведений."""
+        items = [dict(it) for it in (items or [])]
+        self.batch_nav = mb.BatchNavigator(items).set_items(items, index)
+        self._update_nav_ui()
+        if not items:
+            self._flash_status("Список текстов пуст")
+            return False
+        return self._batch_open_index(self.batch_nav.index)
+
+    def _batch_sync_item_path(self, old_path, new_path):
+        """После сохранения разметки файл мог переехать (вердикт «на
+        разбор») — обновить путь элемента пакета, чтобы переход не сломался."""
+        nav = getattr(self, "batch_nav", None)
+        if nav is None or not nav.items or old_path is None or new_path is None:
+            return
+        try:
+            old_p, new_p = Path(old_path), Path(new_path)
+        except Exception:
+            return
+        for it in nav.items:
+            try:
+                if Path(it.get("path")) == old_p:
+                    it["path"] = new_p
+                    it["name"] = new_p.name
+                    it["verdict"] = self.current_verdict or it.get("verdict")
+                    break
+            except Exception:
+                continue
+
+    def _batch_find_available(self, start, tried=None):
+        """Следующий доступный индекс (по кругу) или None."""
+        nav = self.batch_nav
+        tried = set(tried or ())
+        for j in range(start + 1, len(nav.items)):
+            if j in tried:
+                continue
+            try:
+                if Path(nav.items[j].get("path")).exists():
+                    return j
+            except Exception:
+                continue
+        for j in range(0, start):
+            if j in tried:
+                continue
+            try:
+                if Path(nav.items[j].get("path")).exists():
+                    return j
+            except Exception:
+                continue
+        return None
+
+    def _batch_open_index(self, i, force=False):
+        """Открыть элемент пакета по индексу. Недоступные тексты пропускаются
+        с предупреждением (запись НЕ удаляется молча)."""
+        nav = self.batch_nav
+        if not nav.items:
+            return False
+        i = max(0, min(int(i), len(nav.items) - 1))
+        tried = set()
+        while i not in tried:
+            tried.add(i)
+            item = nav.items[i]
+            path = Path(item.get("path"))
+            if path.exists():
+                ok = self._switch_to(path, force=force)
+                # индекс меняем только при успешном переходе: при «Отмене»
+                # в диалоге сохранения остаёмся на текущем тексте
+                if ok:
+                    nav.index = i
+                self._update_nav_ui()
+                return ok
+            # недоступный текст: предупреждение, запись остаётся в списке
+            self._flash_status("Источник недоступен: %s" % path.name)
+            item["unavailable"] = True
+            try:
+                messagebox.showwarning(
+                    "Источник недоступен",
+                    "Текст недоступен: %s\nЗапись не удалена, переход к "
+                    "следующему доступному." % path.name,
+                    parent=self.root)
+            except Exception:
+                pass
+            nxt = self._batch_find_available(i, tried)
+            if nxt is None:
+                nav.index = i
+                self._update_nav_ui()
+                return False
+            i = nxt
+        return False
+
+    def _batch_next(self):
+        nav = self.batch_nav
+        if not nav.has_next():
+            return False
+        return self._batch_open_index(nav.index + 1)
+
+    def _batch_prev(self):
+        nav = self.batch_nav
+        if not nav.has_prev():
+            return False
+        return self._batch_open_index(nav.index - 1)
+
+    def _sync_batch_index_for(self, path):
+        """Если открытый текст есть в пакете — обновить текущий индекс."""
+        nav = getattr(self, "batch_nav", None)
+        if nav is None or not nav.items or path is None:
+            return
+        try:
+            target = Path(path)
+        except Exception:
+            return
+        for i, it in enumerate(nav.items):
+            try:
+                if Path(it.get("path")) == target:
+                    nav.index = i
+                    break
+            except Exception:
+                continue
+
+    def _update_nav_ui(self):
+        """Кнопки Previous/Next и строка «Текст N из M»."""
+        nav = getattr(self, "batch_nav", None) or mb.BatchNavigator([])
+        if getattr(self, "nav_prev_btn", None) is not None:
+            try:
+                self.nav_prev_btn.config(
+                    state="normal" if nav.has_prev() else "disabled")
+            except Exception:
+                pass
+        if getattr(self, "nav_next_btn", None) is not None:
+            try:
+                self.nav_next_btn.config(
+                    state="normal" if nav.has_next() else "disabled")
+            except Exception:
+                pass
+        if getattr(self, "nav_status_label", None) is not None:
+            try:
+                self.nav_status_label.config(
+                    text="%s · На разбор: %d · Разобрано в этой сессии: %d"
+                         % (nav.position_text(), self._count_dir("на разбор"),
+                            getattr(self, "session_reviewed", 0)))
+            except Exception:
+                pass
+
+    # --- очередь «На разбор» и панель «Очередь работы» ---------------------
+
+    def _review_queue_items(self):
+        """Произведения из очереди «На разбор» (папка вердикта «на разбор»)."""
+        out = []
+        d = VERDICT_DIRS.get("на разбор")
+        if d is not None and Path(d).is_dir():
+            for p in sorted(Path(d).glob("*.txt")):
+                out.append({"name": p.name, "path": p, "verdict": "на разбор",
+                            "source_name": "База вердиктов"})
+        return out
+
+    def _open_review_queue(self):
+        """Клик по баннеру: открыть список «На разбор», первое произведение
+        и пакетный режим по очереди."""
+        items = self._review_queue_items()
+        if not items:
+            self._flash_status("Очередь «На разбор» пуста")
+            self._update_review_banner()
+            return
+        self._open_base()
+        try:
+            if getattr(self, "base_filter", None) is not None:
+                self.base_filter.set("на разбор")
+                self._base_fill_list()
+        except Exception:
+            pass
+        self._batch_start(items, 0)
+
+    def _update_review_banner(self):
+        """Баннер «У вас N произведений на разбор» (скрыт при N = 0)."""
+        lbl = getattr(self, "review_banner", None)
+        if lbl is None:
+            return
+        n = self._count_dir("на разбор")
+        try:
+            if n > 0:
+                lbl.config(text="🔴 У вас %d %s на разбор"
+                                % (n, self._plural(n, "произведение",
+                                                   "произведения",
+                                                   "произведений")))
+                lbl.pack(side="top", fill="x", pady=(0, 2))
+            else:
+                lbl.pack_forget()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _plural(n, one, few, many):
+        n = abs(int(n))
+        if n % 10 == 1 and n % 100 != 11:
+            return one
+        if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+            return few
+        return many
+
+    def _build_work_queue_panel(self):
+        """Нижняя информационная панель «Очередь работы» (задача 13.3)."""
+        panel = tk.Frame(self.root, bd=1, relief="groove")
+        self.work_queue_frame = panel
+        self.work_queue_title = tk.Label(panel, text="Очередь работы:",
+                                         anchor="w",
+                                         font=("TkDefaultFont", 9, "bold"))
+        self.work_queue_title.pack(side="left", padx=(6, 4))
+        add_tooltip(self.work_queue_title,
+                    "Сводка очереди работы по активному датасету. Клик по "
+                    "строке открывает соответствующий фильтр.")
+        self.work_queue_labels = {}
+        for key, text, tip in (
+                ("review", "🔴 На разбор: 0",
+                 "Клик — открыть список «На разбор» и пакетный режим."),
+                ("in_progress", "🟡 В процессе: 0",
+                 "Клик — открыть тексты, которые уже разбирались."),
+                ("reviewed", "🟢 Разобрано: 0",
+                 "Клик — открыть разобранные тексты.")):
+            lbl = tk.Label(panel, text=text, anchor="w", cursor="hand2")
+            lbl.pack(side="left", padx=8)
+            lbl.bind("<Button-1>", lambda e, k=key: self._open_status_filter(k))
+            add_tooltip(lbl, tip)
+            self.work_queue_labels[key] = lbl
+        try:
+            panel.pack(side="bottom", fill="x", before=self.hint_bar)
+        except Exception:
+            panel.pack(side="bottom", fill="x")
+        self._update_work_queue_panel()
+
+    def _work_queue_stats(self):
+        """Лёгкие счётчики для нижней панели: на разбор / в процессе /
+        разобрано (по активному датасету и статусам)."""
+        store = self._statuses_store()
+        items = mb.statuses_items(store)
+        in_prog = sum(1 for rec in items.values()
+                      if (rec or {}).get("status") == mb.STATUS_IN_PROGRESS)
+        reviewed = sum(1 for rec in items.values()
+                       if (rec or {}).get("status") == mb.STATUS_REVIEWED)
+        return {"review": self._count_dir("на разбор"),
+                "in_progress": in_prog, "reviewed": reviewed}
+
+    def _update_work_queue_panel(self):
+        labels = getattr(self, "work_queue_labels", None) or {}
+        if not labels:
+            return
+        stats = self._work_queue_stats()
+        ds_name = ""
+        try:
+            if self.mb_dataset is not None:
+                ds_name = self.mb_dataset.meta.get("name") or ""
+        except Exception:
+            ds_name = ""
+        title = getattr(self, "work_queue_title", None)
+        if title is not None:
+            try:
+                title.config(text=("Очередь работы (%s):" % ds_name) if ds_name
+                             else "Очередь работы:")
+            except Exception:
+                pass
+        for key, icon, name in (("review", "🔴", "На разбор"),
+                                ("in_progress", "🟡", "В процессе"),
+                                ("reviewed", "🟢", "Разобрано")):
+            lbl = labels.get(key)
+            if lbl is None:
+                continue
+            try:
+                lbl.config(text="%s %s: %d" % (icon, name, stats.get(key, 0)))
+            except Exception:
+                pass
+
+    def _open_status_filter(self, key):
+        """Клик по строке панели «Очередь работы»: открыть фильтр и пакет."""
+        self._open_base()
+        try:
+            if key == "review":
+                self.base_filter.set("на разбор")
+                items = self._review_queue_items()
+            else:
+                self.base_filter.set("все")
+                want = (mb.STATUS_IN_PROGRESS if key == "in_progress"
+                        else mb.STATUS_REVIEWED)
+                store = self._statuses_store()
+                items = [p for p in mb.collect_products(self.mb_dataset,
+                                                        VERDICT_DIRS)
+                         if mb.get_product_status(p["name"], store) == want]
+            self._base_fill_list()
+        except Exception:
+            items = []
+        if items:
+            self._batch_start(items, 0)
+        return items
 
     # --- разметка ---------------------------------------------------------
 
@@ -4680,6 +5215,13 @@ class App:
                     s, e = self.spans[i]
                     self.text.tag_add("pair", self._to_linecol(s), self._to_linecol(e))
         self._refresh_categories()
+        # Задача 13.3: любая метка/изменение разметки → статус in_progress
+        # (при загрузке текста статус не трогаем — _loading=True).
+        if not getattr(self, "_loading", False):
+            try:
+                self._mark_in_progress()
+            except Exception:
+                pass
 
     def _refresh_report(self):
         self.report.delete(0, "end")
@@ -4818,6 +5360,8 @@ class App:
                        mark_meta=self.mark_meta,
                        auto_exclusions=self.auto_exclusions)
             self._flash_status("Сохранено: %s → %s" % (name, verdict))
+            self._mark_saved()
+            self._note_saved_status(name)
             self._update_counters()
             return
         name = self.current_path.name
@@ -4837,7 +5381,21 @@ class App:
                        mark_meta=self.mark_meta,
                        auto_exclusions=self.auto_exclusions)
         self._flash_status("Разметка сохранена: %s" % name)
+        self._mark_saved()
+        self._note_saved_status(name)
         self._update_queue_label()
+
+    def _note_saved_status(self, name):
+        """Статус при сохранении разметки (задача 13.3): reviewed остаётся,
+        иначе при наличии меток — in_progress; дата последнего сохранения
+        пишется в метаданные произведения."""
+        if not name:
+            return
+        cur = mb.get_product_status(name, self._statuses_store())
+        st = mb.STATUS_REVIEWED if cur == mb.STATUS_REVIEWED else (
+            mb.STATUS_IN_PROGRESS if self.marks else cur)
+        self._set_status(name, st, last_saved=self._now_str(),
+                         marks_count=len(self.marks))
 
     def _collect_phrases(self):
         if not self.marks:
@@ -5020,6 +5578,12 @@ class App:
         else:
             self.base_btn.config(text="База", bg=accent_color(self.var_warmth.get()))
         self._update_queue_label()
+        try:
+            self._update_review_banner()
+            self._update_work_queue_panel()
+            self._update_nav_ui()
+        except Exception:
+            pass
 
     def _counter_loop(self):
         self._update_counters()
@@ -5152,6 +5716,35 @@ class App:
         tk.Button(bot2, text="Подключить датасет…", command=self._import_dataset).pack(side="left", padx=2)
         tk.Button(bot2, text="Удалить", command=self._base_delete).pack(side="right", padx=2)
 
+        # --- Блок «Статистика произведений» (задача 13.3)
+        self.base_row_info = tk.Label(files_tab, text="", anchor="w",
+                                      fg="#555555", justify="left")
+        self.base_row_info.pack(fill="x", padx=6)
+        add_tooltip(self.base_row_info,
+                    "Подсказка строки: название, путь, статус, вердикт, "
+                    "источник, количество меток, дата сохранения, совпадения "
+                    "автоанализа.")
+        self.base_list.bind("<Motion>", self._base_row_motion, add="+")
+        add_tooltip(self.base_list,
+                    "Список произведений: «🔴 На разбор / 🟡 Разбирался / "
+                    "🟢 Разобран / ⚪ Не просмотрен» + имя файла. Клик "
+                    "открывает текст.")
+
+        stats_row = tk.Frame(files_tab)
+        stats_row.pack(fill="x", padx=6, pady=(2, 4))
+        self.base_stats_label = tk.Label(stats_row, text="", anchor="w",
+                                         justify="left")
+        self.base_stats_label.pack(side="left")
+        add_tooltip(self.base_stats_label,
+                    "Статистика произведений по активному датасету и "
+                    "включённым источникам.")
+        self.base_stats_btn = tk.Button(stats_row, text="Обновить статистику",
+                                        command=self._base_update_stats)
+        self.base_stats_btn.pack(side="right")
+        add_tooltip(self.base_stats_btn,
+                    "Пересчитать количество произведений и очередь «На разбор» "
+                    "по активному датасету и включённым источникам.")
+
         # --- вкладка «Отчёты»
         rrow = tk.Frame(reports_tab)
         rrow.pack(fill="both", expand=True, padx=6, pady=4)
@@ -5232,9 +5825,15 @@ class App:
         self.base_list.delete(0, "end")
         self.base_entries = self._base_files()
         custom = load_custom_verdicts()
+        store = self._statuses_store()
         for v, f, ver in self.base_entries:
             prefix = custom.get(f.name) or ver
-            self.base_list.insert("end", "[%s] %s" % (prefix, f.name))
+            # Индикатор статуса: «🔴 На разбор      song_01.txt» (иконка +
+            # текст, не только цвет — задача 13.3)
+            line = mb.row_label(f.name, prefix, store)
+            if custom.get(f.name):
+                line = "%s  [%s]" % (line, custom[f.name])
+            self.base_list.insert("end", line)
         counts = {v: self._count_dir(v) for v in VERDICTS}
         self.base_counts.config(text="ИИ: %d  человек: %d  на разбор: %d  пропуск: %d" % (
             counts["ИИ"], counts["человек"], counts["на разбор"], counts["пропуск"]))
@@ -5243,6 +5842,377 @@ class App:
             self.base_search_info.config(text=("найдено: %d" % len(self.base_entries)) if query else "")
         except Exception:
             pass
+        try:
+            self._base_update_stats()
+        except Exception:
+            pass
+
+    # --- статистика произведений (задача 13.3) -----------------------------
+
+    def _base_product_stats(self, filter_verdict=None):
+        """Пересчёт статистики произведений: активный датасет (включённые
+        источники) + папки вердиктов; дубликаты не удваиваются."""
+        products = mb.collect_products(self.mb_dataset, VERDICT_DIRS)
+        if filter_verdict and filter_verdict != "все":
+            products = [p for p in products
+                        if (p.get("verdict") or "") == filter_verdict]
+        return mb.product_stats(products, self._statuses_store())
+
+    def _base_update_stats(self):
+        """Кнопка «Обновить статистику» и автообновление блока."""
+        flt = "все"
+        try:
+            if getattr(self, "base_filter", None) is not None:
+                flt = self.base_filter.get()
+        except Exception:
+            flt = "все"
+        stats = self._base_product_stats(flt)
+        self.base_stats_data = stats
+        lbl = getattr(self, "base_stats_label", None)
+        if lbl is not None:
+            try:
+                lbl.config(text=mb.product_stats_text(stats))
+            except Exception:
+                pass
+        return stats
+
+    def _base_row_motion(self, event=None):
+        """Наведение на строку списка: подробная подсказка (tooltip) строки."""
+        info = getattr(self, "base_row_info", None)
+        if info is None:
+            return
+        try:
+            idx = self.base_list.nearest(event.y) if event is not None else -1
+            if idx is None or idx < 0 or idx >= len(self.base_entries):
+                return
+            v, f, ver = self.base_entries[idx]
+            item = self._product_info(f, v, ver)
+            info.config(text=mb.row_tooltip_text(item, self._statuses_store())
+                        .replace("\n", " · "))
+        except Exception:
+            pass
+
+    def _product_info(self, path, verdict=None, label=None):
+        """Данные произведения для подсказки строки списка."""
+        path = Path(path)
+        name = path.name
+        verdict = label if label is not None else verdict
+        marks = load_marks(name)
+        extras = load_marks_extras(name)
+        auto = sum(1 for v in (extras.get("mark_meta") or {}).values()
+                   if (v or {}).get("source") == SRC_AUTO)
+        store = self._statuses_store()
+        rec = mb.statuses_items(store).get(name) or {}
+        return {"name": name, "title": name, "path": str(path),
+                "verdict": verdict or "",
+                "source_name": self._product_source_name(path),
+                "marks_count": len(marks[0]) + len(marks[1]),
+                "auto_matches": auto,
+                "last_saved": (rec.get("last_saved") or rec.get("updated_at")
+                               or "")}
+
+    def _product_source_name(self, path):
+        try:
+            p = Path(path)
+            for parent in p.parents:
+                if parent.parent == LABELED_DIR:
+                    return "База вердиктов (%s)" % parent.name
+                if parent == QUEUE_DIR:
+                    return "Очередь data/texts"
+            return p.parent.name or "—"
+        except Exception:
+            return "—"
+
+    # --- окно пакетного разбора (задача 13.3) ------------------------------
+
+    def _batch_sources(self):
+        """Источники для выбора: активный датасет (включённые), папки
+        вердиктов станка, очередь data/texts."""
+        out = [{"id": "__all__", "name": "Все источники", "items": None}]
+        ds = getattr(self, "mb_dataset", None)
+        if ds is not None:
+            try:
+                for src in ds.sources():
+                    if not src.get("enabled", True):
+                        continue
+                    out.append({"id": "src:" + str(src.get("id")),
+                                "name": "Датасет: %s" % (src.get("name") or "?"),
+                                "source_id": src.get("id")})
+            except Exception:
+                pass
+        for v in VERDICTS:
+            d = VERDICT_DIRS.get(v)
+            if d is not None and Path(d).is_dir():
+                out.append({"id": "labeled:" + v,
+                            "name": "База вердиктов: %s" % v,
+                            "labeled": v})
+        if QUEUE_DIR.is_dir():
+            out.append({"id": "queue", "name": "Очередь data/texts",
+                        "queue": True})
+        return out
+
+    def _batch_collect(self, source_id="__all__", flt=mb.BATCH_FILTER_ALL):
+        """Собрать произведения для пакетного разбора по источнику и фильтру."""
+        ds = getattr(self, "mb_dataset", None)
+        items = []
+        if source_id in ("__all__", None):
+            items = mb.collect_products(ds, VERDICT_DIRS)
+            if QUEUE_DIR.is_dir():
+                seen = {str(Path(it["path"]).resolve()) for it in items}
+                for p in sorted(QUEUE_DIR.glob("*.txt")):
+                    if str(p.resolve()) in seen:
+                        continue
+                    items.append({"name": p.name, "path": p,
+                                  "verdict": "на разбор",
+                                  "source_name": "Очередь data/texts"})
+        elif source_id.startswith("src:"):
+            sid = source_id[4:]
+            if ds is not None:
+                for t in ds.texts(source_ids=[sid]):
+                    p = Path(t.get("path"))
+                    items.append({"name": t.get("file") or p.name, "path": p,
+                                  "verdict": t.get("verdict") or "на разбор",
+                                  "source_name": t.get("source_name") or ""})
+        elif source_id.startswith("labeled:"):
+            v = source_id[8:]
+            d = VERDICT_DIRS.get(v)
+            if d is not None and Path(d).is_dir():
+                for p in sorted(Path(d).glob("*.txt")):
+                    items.append({"name": p.name, "path": p, "verdict": v,
+                                  "source_name": "База вердиктов"})
+        elif source_id == "queue":
+            for p in sorted(QUEUE_DIR.glob("*.txt")):
+                items.append({"name": p.name, "path": p, "verdict": "на разбор",
+                              "source_name": "Очередь data/texts"})
+        return mb.batch_filter_items(items, flt, self._statuses_store(),
+                                     marked_file_names())
+
+    def _open_batch_window(self):
+        """Окно «Пакетный разбор»: выбор источника, фильтра, нескольких
+        файлов; кнопка «Открыть в редакторе» открывает первый выбранный."""
+        if self.batch_win is not None:
+            try:
+                if self.batch_win.winfo_exists():
+                    activate_window(self.batch_win, self.root)
+                    self._batch_fill()
+                    return
+            except Exception:
+                self.batch_win = None
+        win = tk.Toplevel(self.root)
+        win.title("Пакетный разбор текстов")
+        win.geometry("720x560")
+        self.batch_win = win
+        activate_window(win, self.root)
+
+        top = tk.Frame(win)
+        top.pack(fill="x", padx=8, pady=(8, 2))
+        tk.Label(top, text="Источник:").pack(side="left")
+        self.batch_source_var = tk.StringVar(value="__all__")
+        srcs = self._batch_sources()
+        self._batch_source_map = {s["id"]: s["name"] for s in srcs}
+        cb = ttk.Combobox(top, textvariable=self.batch_source_var,
+                          values=[s["name"] for s in srcs], width=34,
+                          state="readonly")
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._batch_fill())
+        add_tooltip(cb, "Выберите источник текстов: датасет, папку вердиктов, "
+                        "очередь data/texts или все источники.")
+
+        frow = tk.Frame(win)
+        frow.pack(fill="x", padx=8, pady=2)
+        tk.Label(frow, text="Фильтр:").pack(side="left")
+        self.batch_filter_var = tk.StringVar(value=mb.BATCH_FILTER_ALL)
+        for val in mb.BATCH_FILTERS:
+            rb = tk.Radiobutton(frow, text=mb.BATCH_FILTER_LABELS[val],
+                                value=val, variable=self.batch_filter_var,
+                                command=self._batch_fill)
+            rb.pack(side="left", padx=3)
+            add_tooltip(rb, "Фильтр списка: %s."
+                        % mb.BATCH_FILTER_LABELS[val])
+
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=2)
+        tk.Button(row, text="Выбрать файлы…",
+                  command=self._batch_choose_files).pack(side="left")
+        tk.Button(row, text="Выбрать папку…",
+                  command=self._batch_choose_folder).pack(side="left", padx=4)
+        self.batch_counts_label = tk.Label(row, text="")
+        self.batch_counts_label.pack(side="left", padx=8)
+
+        body = tk.Frame(win)
+        body.pack(fill="both", expand=True, padx=8, pady=4)
+        self.batch_list = tk.Listbox(body, selectmode="extended",
+                                     exportselection=False,
+                                     font=self._list_font())
+        self.batch_list.pack(side="left", fill="both", expand=True)
+        ysb = tk.Scrollbar(body, orient="vertical",
+                           command=self.batch_list.yview)
+        ysb.pack(side="right", fill="y")
+        self.batch_list.configure(yscrollcommand=ysb.set)
+        add_tooltip(self.batch_list,
+                    "Список произведений: «🔴 На разбор / 🟡 Разбирался / "
+                    "🟢 Разобран / ⚪ Не просмотрен» + имя файла. "
+                    "Ctrl/Shift — выбрать несколько.")
+        self.batch_list.bind("<Double-Button-1>",
+                             lambda e: self._batch_open_selected())
+
+        bot = tk.Frame(win)
+        bot.pack(fill="x", padx=8, pady=(2, 8))
+        self.batch_open_btn = tk.Button(bot, text="Открыть в редакторе",
+                                        command=self._batch_open_selected)
+        self.batch_open_btn.pack(side="left")
+        add_tooltip(self.batch_open_btn,
+                    "Открыть первый выбранный текст в основном редакторе и "
+                    "запустить пакетный переход по списку.")
+        tk.Button(bot, text="Закрыть",
+                  command=self._close_batch_window).pack(side="right")
+        self._batch_fill()
+
+    def _close_batch_window(self):
+        try:
+            if self.batch_win is not None and self.batch_win.winfo_exists():
+                self.batch_win.destroy()
+        except Exception:
+            pass
+        self.batch_win = None
+
+    def _batch_fill(self):
+        """Заполнить список пакетного разбора по источнику и фильтру."""
+        if self.batch_list is None:
+            return
+        try:
+            if not self.batch_list.winfo_exists():
+                return
+        except Exception:
+            return
+        src_name = ""
+        try:
+            src_name = self._batch_source_map.get(
+                self.batch_source_var.get(), "")
+        except Exception:
+            pass
+        source_id = "__all__"
+        for sid, nm in getattr(self, "_batch_source_map", {}).items():
+            if nm == src_name:
+                source_id = sid
+                break
+        flt = self.batch_filter_var.get() if self.batch_filter_var else mb.BATCH_FILTER_ALL
+        self.batch_entries = self._batch_collect(source_id, flt)
+        self.batch_list.delete(0, "end")
+        store = self._statuses_store()
+        for it in self.batch_entries:
+            try:
+                exists = Path(it.get("path")).exists()
+            except Exception:
+                exists = False
+            if not exists:
+                # недоступный текст: запись НЕ удаляется, показывается статус
+                self.batch_list.insert(
+                    "end", "%s      %s"
+                    % (mb.status_label(mb.STATUS_UNAVAILABLE), it["name"]))
+                continue
+            self.batch_list.insert("end", mb.row_label(it["name"],
+                                                       it.get("verdict") or "",
+                                                       store))
+        try:
+            self.batch_counts_label.config(
+                text="Найдено: %d" % len(self.batch_entries))
+        except Exception:
+            pass
+
+    def _batch_choose_files(self):
+        """Выбрать несколько .txt файлов и добавить в пакет."""
+        paths = filedialog.askopenfilenames(
+            title="Выберите тексты", filetypes=[("Текст", "*.txt")],
+            initialdir=str(QUEUE_DIR if QUEUE_DIR.exists() else BASE_DIR))
+        if not paths:
+            return
+        items = []
+        for p in paths:
+            p = Path(p)
+            items.append({"name": p.name, "path": p, "verdict": "",
+                          "source_name": self._product_source_name(p)})
+        self.batch_entries = items
+        try:
+            self.batch_list.delete(0, "end")
+            store = self._statuses_store()
+            for it in items:
+                self.batch_list.insert("end", mb.row_label(it["name"], "", store))
+            self.batch_counts_label.config(text="Выбрано: %d" % len(items))
+        except Exception:
+            pass
+        self._batch_start(items, 0)
+
+    def _batch_choose_folder(self):
+        """Выбрать папку с текстами и добавить все .txt в пакет."""
+        folder = filedialog.askdirectory(
+            title="Выберите папку с текстами",
+            initialdir=str(DATASETS_DIR if DATASETS_DIR.exists() else BASE_DIR))
+        if not folder:
+            return
+        items = []
+        for p in sorted(Path(folder).rglob("*.txt")):
+            items.append({"name": p.name, "path": p,
+                          "verdict": self._verdict_for_path(p),
+                          "source_name": Path(folder).name})
+        self.batch_entries = items
+        try:
+            self.batch_list.delete(0, "end")
+            store = self._statuses_store()
+            for it in items:
+                self.batch_list.insert("end",
+                                       mb.row_label(it["name"], it["verdict"],
+                                                    store))
+            self.batch_counts_label.config(text="Найдено: %d" % len(items))
+        except Exception:
+            pass
+        if items:
+            self._batch_start(items, 0)
+
+    def _verdict_for_path(self, path):
+        """Вердикт по расположению файла (папка вердикта / labels.csv)."""
+        try:
+            p = Path(path)
+            name = p.name
+            vd = load_labels().get(name)
+            if vd:
+                return vd
+            for v, d in VERDICT_DIRS.items():
+                try:
+                    if Path(d) in p.parents:
+                        return v
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return ""
+
+    def _batch_open_selected(self):
+        """Кнопка «Открыть в редакторе»: первый выбранный текст (или первый
+        в списке), пакетный режим по выбранным/всем строкам."""
+        items = list(self.batch_entries or [])
+        if not items:
+            self._flash_status("Список текстов пуст")
+            return False
+        chosen = []
+        try:
+            sel = list(self.batch_list.curselection()) if self.batch_list else []
+        except Exception:
+            sel = []
+        if sel:
+            chosen = [items[i] for i in sel if 0 <= i < len(items)]
+        else:
+            chosen = items
+        if not chosen:
+            chosen = items
+        self._batch_start(chosen, 0)
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+        return True
 
     def _base_current(self):
         pos = self.base_list.curselection()
@@ -7801,7 +8771,36 @@ class App:
         save_report_html(slug, bundle["html"])
         # отчёт сохранён → фрагменты разметки уходят в активную базу маркеров
         self._mb_after_markup_saved()
+        # Задача 13.3: сохранённый итоговый отчёт с финальным вердиктом
+        # (ИИ / человек) → статус reviewed + счётчик сессии. Автоанализ сам
+        # по себе статус reviewed НЕ ставит.
+        try:
+            self._note_report_status(verdict)
+        except Exception:
+            pass
         return rec
+
+    def _note_report_status(self, verdict):
+        """Статус произведения после сохранения итогового отчёта."""
+        if self.current_path is None:
+            return
+        name = self.current_path.name
+        vd = (verdict or "").strip()
+        if vd in ("ИИ", "человек"):
+            prev = mb.get_product_status(name, self._statuses_store())
+            self._set_status(name, mb.STATUS_REVIEWED, verdict=vd,
+                             last_saved=self._now_str(),
+                             marks_count=len(self.marks))
+            if prev != mb.STATUS_REVIEWED:
+                self.session_reviewed = getattr(self, "session_reviewed", 0) + 1
+                self._update_nav_ui()
+        elif vd == "на разбор":
+            # остаётся в очереди «На разбор»: отображается красным
+            cur = mb.get_product_status(name, self._statuses_store())
+            if cur == mb.STATUS_NOT_REVIEWED:
+                self._set_status(name, mb.STATUS_IN_PROGRESS,
+                                 last_saved=self._now_str(),
+                                 marks_count=len(self.marks))
 
     def _export_report(self):
         """Диалог выгрузки: название, автор, вердикт, формат, длина,
