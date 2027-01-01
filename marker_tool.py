@@ -184,6 +184,26 @@ def normalize_categories(raw):
             # сохраняем, переименование не ломает связи
             if item.get("id"):
                 cat["id"] = str(item["id"])
+            # Задача 14: метаданные полярности/веса НЕ теряются при чтении
+            # settings.json (полярность никогда не выводится из имени).
+            if item.get("polarity"):
+                cat["polarity"] = mb.normalize_polarity(item.get("polarity"))
+            if item.get("marker_group"):
+                cat["marker_group"] = str(item["marker_group"])
+            if item.get("weight") is not None:
+                try:
+                    cat["weight"] = float(item["weight"])
+                except (TypeError, ValueError):
+                    pass
+            if item.get("enabled_for_score") is not None:
+                cat["enabled_for_score"] = mb.cat_enabled_for_score(item)
+            if item.get("active") is not None:
+                cat["active"] = mb.cat_active(item)
+            # описание категории (desc/description/note/meaning) — для отчёта
+            for key in ("desc", "description", "note", "meaning"):
+                if isinstance(item.get(key), str) and item[key].strip():
+                    cat[key] = item[key].strip()
+                    break
             out.append(cat)
         elif isinstance(item, (list, tuple)) and item:
             name = str(item[0])
@@ -585,6 +605,34 @@ def accent_color(warmth):
     g = int(round(ACCENT_COLD[1] + (ACCENT_WARM[1] - ACCENT_COLD[1]) * w))
     b = int(round(ACCENT_COLD[2] + (ACCENT_WARM[2] - ACCENT_COLD[2]) * w))
     return "#%02X%02X%02X" % (r, g, b)
+
+
+def _dim_color(color, amount=0.72):
+    """Бледный вариант цвета для режима «Приглушить остальные» (задача 14).
+    amount 0..1 — доля смешивания с белым. Невалидный цвет → серый."""
+    try:
+        c = str(color or "").strip()
+        if not re.match(r"^#[0-9A-Fa-f]{6}$", c):
+            return "#D8D8D8"
+        r = int(c[1:3], 16)
+        g = int(c[3:5], 16)
+        b = int(c[5:7], 16)
+        k = max(0.0, min(1.0, float(amount)))
+        r = int(round(r + (255 - r) * k))
+        g = int(round(g + (255 - g) * k))
+        b = int(round(b + (255 - b) * k))
+        return "#%02X%02X%02X" % (r, g, b)
+    except Exception:
+        return "#D8D8D8"
+
+
+def _category_label_with_polarity(cat):
+    """Подпись категории для списков: «🟢 Имя» / «🔴 Имя» / «🔵 Имя».
+    Полярность — из метаданных категории (не из названия)."""
+    if not isinstance(cat, dict):
+        return str(cat)
+    pol = mb.cat_polarity(cat)
+    return "%s %s" % (mb.POLARITY_ICONS.get(pol, ""), cat.get("name", "?"))
 
 
 def theme_palette(name):
@@ -1264,6 +1312,7 @@ def review_facts(text, words, marks, pairs, cats, meta=None):
             if isinstance(cat.get(key), str) and cat.get(key).strip():
                 desc = cat[key].strip()
                 break
+        pol = mb.cat_polarity(cat)
         cat_items.append({
             "id": cat.get("id") or "",
             "name": cat.get("name", "?"),
@@ -1275,6 +1324,11 @@ def review_facts(text, words, marks, pairs, cats, meta=None):
             "quotes": quotes,
             "quote_items": quote_items,
             "idxs": idxs,
+            # Задача 14: полярность/вес — ТОЛЬКО из метаданных категории
+            "polarity": pol,
+            "marker_group": mb.cat_marker_group(cat),
+            "weight": mb.cat_weight(cat),
+            "enabled_for_score": mb.cat_enabled_for_score(cat),
         })
     # Структура фрагментов отчёта (задача 13.1): один и тот же фрагмент
     # может относиться к НЕСКОЛЬКИМ категориям — сохраняем все category_ids,
@@ -1284,6 +1338,13 @@ def review_facts(text, words, marks, pairs, cats, meta=None):
     for seg in segments:
         names = [cats[c2].get("name", "?") for c2 in seg["cats"]]
         ids = [cats[c2].get("id") or "" for c2 in seg["cats"]]
+        # Задача 14: полярность каждого фрагмента — из метаданных категорий
+        # (один диапазон может быть одновременно positive и negative).
+        pols = []
+        for c2 in seg["cats"]:
+            p2 = mb.cat_polarity(cats[c2])
+            if p2 not in pols:
+                pols.append(p2)
         src = SRC_MANUAL
         if meta:
             srcs = set()
@@ -1302,6 +1363,8 @@ def review_facts(text, words, marks, pairs, cats, meta=None):
             "category_ids": ids,
             "category_names": names,
             "categories": names,
+            "polarities": pols,
+            "polarity": pols[0] if pols else mb.POLARITY_NEGATIVE,
             "source": src,
             "multi": len(names) > 1,
             "repeat_count": 1,
@@ -1311,6 +1374,10 @@ def review_facts(text, words, marks, pairs, cats, meta=None):
     marked_names = {c["name"] for c in cat_items}
     unmarked = [c.get("name", "?") for c in cats if c.get("name") not in marked_names]
     text_marks = text_with_marks(text, words, wspans, marks, cats)
+    # Задача 14: статистика по полярностям (по фрагментам, а не по именам
+    # категорий) + снимок метаданных категорий для исторических отчётов.
+    pol_stats = mb.polarity_stats(fragments)
+    cat_meta = [mb.category_meta(c) for c in cats]
     return {
         "lines": len(lines),
         "words": len(words),
@@ -1332,28 +1399,82 @@ def review_facts(text, words, marks, pairs, cats, meta=None):
         "chars": len(text),
         "text_norm": text_norm,
         "text_marks": text_marks,
+        # Задача 14: полярность маркеров
+        "polarity_stats": pol_stats,
+        "category_meta": cat_meta,
     }
+
+
+def filter_review_facts(facts, flt, cats=None):
+    """Отфильтрованный снимок фактов отчёта (задача 14, «Сформировать отчёт
+    только по выбранным маркерам»). ИСХОДНЫЕ facts НЕ меняются; marks,
+    разметка и полный отчёт остаются как были.
+
+    Фильтр — словарь {mode, category_ids, polarities}: работает по
+    стабильным category_id и polarity (не по отображаемому имени)."""
+    flt = flt or {}
+    if str(flt.get("mode") or mb.VIEW_FILTER_ALL) == mb.VIEW_FILTER_ALL \
+            and not flt.get("category_ids") and not flt.get("polarities"):
+        return facts
+    src = facts or {}
+    frags = mb.filter_fragments(src.get("fragments") or [], flt, cats)
+    by_cat = {}
+    word_sets = {}
+    for fr in frags:
+        ids = fr.get("category_ids") or []
+        names = fr.get("category_names") or []
+        for n, cid in enumerate(ids):
+            name = names[n] if n < len(names) else "?"
+            rec = by_cat.setdefault(cid or name, {"id": cid or "",
+                                                  "name": name,
+                                                  "count": 0,
+                                                  "words": set()})
+            rec["count"] += 1
+            rec["words"].update(range(int(fr.get("start", 0)),
+                                      int(fr.get("end", 0))))
+    old_by_id = {}
+    for c in src.get("cats") or []:
+        old_by_id[c.get("id") or c.get("name")] = c
+    new_cats = []
+    for key, rec in sorted(by_cat.items(), key=lambda kv: (-kv[1]["count"],
+                                                           kv[1]["name"])):
+        old = old_by_id.get(key) or old_by_id.get(rec["id"]) or {}
+        nc = dict(old) if old else {}
+        nc.update({
+            "id": rec["id"], "name": rec["name"],
+            "count": rec["count"], "word_count": len(rec["words"]),
+            "quotes": list(old.get("quotes") or [])[:rec["count"]],
+            "quote_items": list(old.get("quote_items") or [])[:rec["count"]],
+        })
+        new_cats.append(nc)
+    out = dict(src)
+    out["cats"] = new_cats
+    out["fragments"] = frags
+    out["polarity_stats"] = mb.polarity_stats(frags)
+    # marks_total — слова отфильтрованных фрагментов (для формулы оценки)
+    out["marks_total"] = sum(int(c.get("word_count", 0)) for c in new_cats)
+    out["filter"] = dict(flt)
+    return out
 
 
 def _review_score(facts, verdict=None):
     """Оценка 1..10 строго по формуле из данных (вердикт НЕ участвует).
 
-    формула:  оценка = 10
-                       − min(5, 0.5 × плотность_меток)
-                       − min(3, 10 × доля_повторов)
-      плотность_меток = marks_total / words × 100  (меток на 100 слов);
-      доля_повторов   = (words − uniq) / words     (доля повторных словоформ).
-    Малый объём (< SCORE_MIN_WORDS слов) — формула не осмысленна → None
-    (оценка в рецензию не выводится). Аргумент verdict оставлен для
-    совместимости вызовов и на оценку не влияет.
+    Задача 14 — формула расширена положительными маркерами:
+        оценка = 10 + positive_score − negative_score − repeat_penalty
+      positive_score = min(5, 0.5 × взвешенная плотность положительных);
+      negative_score = min(5, 0.5 × взвешенная плотность негативных);
+      repeat_penalty = min(3, 10 × доля повторов) — как раньше.
+    Плотность = Σ(вес категории × число фрагментов) / слова × 100.
+    Вес и полярность берутся из МЕТАДАННЫХ категории (не из имени).
+    Категории с enabled_for_score=false в оценку не входят.
+    ОБРАТНАЯ СОВМЕСТИМОСТЬ: без положительных маркеров и с весом 1.0
+    результат совпадает со старой формулой
+        10 − min(5, 0.5×метки_на_100_слов) − min(3, 10×доля_повторов).
+    Малый объём (< SCORE_MIN_WORDS слов) — оценка не выводится (None).
+    Аргумент verdict оставлен для совместимости и на оценку не влияет.
     """
-    if not facts or facts.get("words", 0) < SCORE_MIN_WORDS:
-        return None
-    words = float(facts["words"])
-    density = facts.get("marks_total", 0) / words * 100.0
-    repeat_share = (words - facts.get("uniq", 0)) / words
-    score = 10.0 - min(5.0, 0.5 * density) - min(3.0, 10.0 * repeat_share)
-    return max(1, min(10, int(round(score))))
+    return mb.review_score(facts, min_words=SCORE_MIN_WORDS)
 
 
 def _verdict_tone(verdict):
@@ -1415,6 +1536,16 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
             facts["marks_total"], detail, facts["pairs_total"]))
     else:
         p1.append("Меток разметки: 0; пар: %d." % facts["pairs_total"])
+    # Задача 14: счётчики по полярностям (из metadata категорий, а не из имён).
+    # В компактном отчёте это главные числа; в расширенном — дополнение.
+    pst = facts.get("polarity_stats") or mb.polarity_stats(facts.get("fragments"))
+    pos_n = int((pst.get(mb.POLARITY_POSITIVE) or {}).get("unique", 0))
+    neg_n = int((pst.get(mb.POLARITY_NEGATIVE) or {}).get("unique", 0))
+    neu_n = int((pst.get(mb.POLARITY_NEUTRAL) or {}).get("unique", 0))
+    p1.append("Положительные маркеры: %d" % pos_n)
+    p1.append("Негативные маркеры: %d" % neg_n)
+    if neu_n:
+        p1.append("Нейтральные маркеры: %d" % neu_n)
     secs.append({"heading": "Общая характеристика", "emoji": "📋",
                  "social_title": "СЧЁТЧИКИ", "paragraphs": p1,
                  "blocks": [{"kind": "text", "text": x} for x in p1]})
@@ -1468,6 +1599,80 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
                  "social_title": "МАРКЕРЫ", "paragraphs": paras, "blocks": blocks,
                  "unmarked": unmarked})
 
+    # 2.2) Сильные стороны и зоны для внимания (задача 14) — ТОЛЬКО по
+    # полярности категории из метаданных (не по названию). Секция есть,
+    # только если есть положительные или негативные категории с метками.
+    pos_cats = [c for c in facts["cats"]
+                if mb.cat_polarity(c) == mb.POLARITY_POSITIVE]
+    neg_cats = [c for c in facts["cats"]
+                if mb.cat_polarity(c) == mb.POLARITY_NEGATIVE]
+    neu_cats = [c for c in facts["cats"]
+                if mb.cat_polarity(c) == mb.POLARITY_NEUTRAL]
+    if pos_cats or neg_cats:
+        comp = mb.score_components(facts)
+        p2, b2 = [], []
+        if pos_cats:
+            if neg_cats:
+                p2.append("Сильные стороны:")
+            else:
+                p2.append("В тексте обнаружены сильные стороны:")
+            b2.append({"kind": "text", "text": p2[-1]})
+            for c in pos_cats:
+                line = "- %s — %d" % (c["name"], c["count"])
+                p2.append(line)
+                b2.append({"kind": "text", "text": line})
+                if not compact:
+                    w = mb.cat_weight(c)
+                    contrib = abs(w) * float(c.get("word_count", c["count"]))
+                    wl = ("    вес: %+.1f, вклад в формулу: +%.1f"
+                          % (w, contrib))
+                    p2.append(wl)
+                    b2.append({"kind": "text", "text": wl})
+        if neg_cats:
+            if pos_cats:
+                p2.append("Зоны для внимания:")
+            else:
+                p2.append("В тексте обнаружены проблемные признаки:")
+            b2.append({"kind": "text", "text": p2[-1]})
+            for c in neg_cats:
+                line = "- %s — %d" % (c["name"], c["count"])
+                p2.append(line)
+                b2.append({"kind": "text", "text": line})
+                if not compact:
+                    w = mb.cat_weight(c)
+                    contrib = abs(w) * float(c.get("word_count", c["count"]))
+                    wl = ("    вес: %+.1f, вклад в формулу: -%.1f"
+                          % (w, contrib))
+                    p2.append(wl)
+                    b2.append({"kind": "text", "text": wl})
+        if not compact and neu_cats:
+            p2.append("Нейтральные маркеры:")
+            b2.append({"kind": "text", "text": p2[-1]})
+            for c in neu_cats:
+                line = "- %s — %d" % (c["name"], c["count"])
+                p2.append(line)
+                b2.append({"kind": "text", "text": line})
+        if pos_cats and neg_cats:
+            p2.append("Итоговая оценка учитывает положительные и "
+                      "отрицательные признаки.")
+        elif pos_cats:
+            p2.append("Негативные маркеры не обнаружены.")
+        else:
+            p2.append("Положительные маркеры не обнаружены.")
+        b2.append({"kind": "text", "text": p2[-1]})
+        if not compact:
+            expl = ("Формула: 10 + %.1f (положительные) − %.1f (негативные) "
+                    "− %.1f (повторы)."
+                    % (comp.get("positive_score", 0.0),
+                       comp.get("negative_score", 0.0),
+                       comp.get("repeat_penalty", 0.0)))
+            p2.append(expl)
+            b2.append({"kind": "text", "text": expl})
+        secs.append({"heading": "Сильные стороны и зоны для внимания",
+                     "emoji": "⚖️", "social_title": "БАЛАНС",
+                     "paragraphs": p2, "blocks": b2,
+                     "is_polarity": True})
+
     # 2.5) Текст с пометками — ПОСЛЕ разбора по категориям, ПЕРЕД «Выводом».
     # Полный текст произведения; размеченные фрагменты: >>фрагмент<< (Категория).
     # Управляется галочкой «Приложить текст с пометками» (attach_text).
@@ -1494,8 +1699,14 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
     b3.append({"kind": "verdict", "text": vline, "verdict": verdict or ""})
     score = _review_score(facts)
     if score is not None:
-        sline = ("Оценка: %d/10 (формула: 10 − 0.5 × метки на 100 слов − "
-                 "10 × доля повторов)." % score)
+        comp3 = mb.score_components(facts)
+        if comp3.get("positive_score", 0.0) > 0:
+            # Задача 14: положительные маркеры учитываются в оценке
+            sline = ("Оценка: %d/10 (формула: 10 + положительные − "
+                     "негативные − повторы)." % score)
+        else:
+            sline = ("Оценка: %d/10 (формула: 10 − 0.5 × метки на 100 слов − "
+                     "10 × доля повторов)." % score)
         p3.append(sline)
         b3.append({"kind": "text", "text": sline})
     secs.append({"heading": "Вывод", "emoji": "💭", "social_title": "ОСНОВАНИЕ",
@@ -1643,6 +1854,12 @@ def render_review_social(sections, title, author, reviewer, verdict, length="с�
             if short:
                 paras = paras[:3]
             blocks.append((_em("analysis"), "СЧЁТЧИКИ", paras))
+        elif sec.get("is_polarity"):
+            # Задача 14: «БАЛАНС» — сильные стороны и зоны для внимания.
+            paras = list(sec["paragraphs"])
+            if short:
+                paras = paras[:3]
+            blocks.append((_em("analysis", 1), "БАЛАНС", paras))
         elif heading == "Разбор по категориям":
             marked = []
             for b in sec["blocks"]:
@@ -1850,7 +2067,7 @@ def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
                      reviewer_info="", reviewer_info_pos=REVIEWER_INFO_BOTTOM,
                      view=REVIEW_VIEW_EXTENDED,
                      emoji_style=EMOJI_STYLE_STANDARD, use_emoji=True,
-                     meta=None):
+                     meta=None, mark_filter=None):
     """Все формы отчёта из ОДНОГО набора фактов: review / social / html.
     comment — необязательный комментарий рецензента (пусто → блока нет);
     в «Рецензию» и HTML вставляется после «Вывода» с подписью рецензента,
@@ -1866,6 +2083,11 @@ def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
     meta — mark_meta станка (источник метки в структуре фрагментов).
     """
     facts = review_facts(text, words, marks, pairs, cats, meta=meta)
+    if mark_filter:
+        # Задача 14: «Сформировать отчёт только по выбранным маркерам».
+        # Исходная разметка (marks) и полный отчёт НЕ меняются — это
+        # отдельный снимок фактов; выбранный фильтр сохраняется в отчёте.
+        facts = filter_review_facts(facts, mark_filter, cats)
     sections = build_review_sections(facts, verdict, title, author, reviewer,
                                      comment=comment, attach_text=attach_text,
                                      reviewer_info=reviewer_info,
@@ -1873,6 +2095,7 @@ def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
                                      view=view)
     return {
         "facts": facts,
+        "filter": dict(mark_filter or {}),
         "sections": sections,
         "review": render_review_md(sections, title, author, reviewer, verdict,
                                    brand=brand),
@@ -2363,6 +2586,13 @@ class App:
 
         st = self._raw_settings()
         self.cats = normalize_categories(st.get("categories"))
+        # Задача 14: безопасная миграция полярности. Старые категории без
+        # polarity получают negative (так работала прежняя формула) и
+        # результат ФИКСИРУЕТСЯ в settings.json (не угадывается по имени).
+        self.cats, _pol_migrated = mb.migrate_categories_polarity(self.cats)
+        # миграция фиксируется в settings.json при следующем сохранении
+        # настроек (до построения интерфейса _save_settings не вызываем)
+        self.polarity_migrated = list(_pol_migrated)
 
         def _int(key, default, lo, hi):
             try:
@@ -2494,6 +2724,19 @@ class App:
         self.base_stats_btn = None
         self.base_row_info = None
         self.base_stats_data = {}
+        # Задача 14: фильтр просмотра разметки (ТОЛЬКО отображение — marks,
+        # отчёт и сохранённые файлы не меняются) и режим визуализации.
+        self.view_filter = {"mode": mb.VIEW_FILTER_ALL, "category_ids": [],
+                            "polarities": []}
+        self.view_mode = mb.VIEW_MODE_ALL
+        self.view_filter_label = None
+        self.view_legend = None
+        self.view_filter_combo = None
+        self.view_cat_combo = None
+        self.view_mode_combo = None
+        self.view_matches = []
+        self.view_matches_win = None
+        self.view_report_scope = "display"
         # Источник каждой метки: (индекс слова, ключ категории) -> {"source",
         # "fragment_id", "category_id"}. Ключ категории — её стабильный id,
         # поэтому сдвиг индексов категорий привязку не рвёт.
@@ -3378,6 +3621,67 @@ class App:
                     "Выбрать папку, датасет, источник или несколько файлов и "
                     "открыть их в редакторе для последовательного разбора.")
 
+        # Задача 14: «Просмотр разметки» — фильтр ТОЛЬКО отображения (marks
+        # не меняются) + режим визуализации (все окраски / только выбранные /
+        # приглушить остальные / только контуры / без подсветки).
+        view_row = tk.Frame(mid)
+        view_row.pack(side="top", fill="x", pady=(0, 2))
+        tk.Label(view_row, text="Просмотр разметки:").pack(side="left")
+        self.var_view_filter = tk.StringVar(value=mb.VIEW_FILTER_LABELS[mb.VIEW_FILTER_ALL])
+        self.view_filter_combo = ttk.Combobox(
+            view_row, textvariable=self.var_view_filter, width=30,
+            state="readonly",
+            values=[mb.VIEW_FILTER_LABELS[k] for k in mb.VIEW_FILTERS])
+        self.view_filter_combo.pack(side="left", padx=(4, 4))
+        self.view_filter_combo.bind("<<ComboboxSelected>>",
+                                    lambda e: self._apply_view_filter())
+        add_tooltip(self.view_filter_combo,
+                    "Фильтр отображения разметки: все маркеры, только "
+                    "положительные/негативные/нейтральные, выбранная "
+                    "категория, мультикатегорийные фрагменты, авто- или "
+                    "ручная разметка. Разметка текста не изменяется.")
+        self.var_view_cat = tk.StringVar(value="")
+        self.view_cat_combo = ttk.Combobox(
+            view_row, textvariable=self.var_view_cat, width=22,
+            state="readonly", values=[])
+        self.view_cat_combo.pack(side="left", padx=(0, 4))
+        self.view_cat_combo.bind("<<ComboboxSelected>>",
+                                 lambda e: self._apply_view_filter())
+        add_tooltip(self.view_cat_combo,
+                    "Категория для фильтра «Только выбранная категория». "
+                    "Фильтр работает по стабильному ID категории — "
+                    "переименование категории его не ломает.")
+        self.var_view_mode = tk.StringVar(value=mb.VIEW_MODE_LABELS[mb.VIEW_MODE_ALL])
+        self.view_mode_combo = ttk.Combobox(
+            view_row, textvariable=self.var_view_mode, width=20,
+            state="readonly",
+            values=[mb.VIEW_MODE_LABELS[k] for k in mb.VIEW_MODES])
+        self.view_mode_combo.pack(side="left", padx=(0, 4))
+        self.view_mode_combo.bind("<<ComboboxSelected>>",
+                                  lambda e: self._apply_view_filter())
+        add_tooltip(self.view_mode_combo,
+                    "Режим визуализации: все окраски / только выбранные / "
+                    "приглушить остальные / только контуры / без подсветки. "
+                    "Метки при этом не удаляются.")
+        self.view_reset_btn = tk.Button(view_row, text="Сбросить фильтры",
+                                        command=self._reset_view_filter)
+        self.view_reset_btn.pack(side="left")
+        add_tooltip(self.view_reset_btn,
+                    "Вернуть режим «Все маркеры» и «Все окраски».")
+        self.view_matches_btn = tk.Button(view_row,
+                                          text="Показать список совпадений",
+                                          command=self._show_view_matches)
+        self.view_matches_btn.pack(side="left", padx=(4, 0))
+        add_tooltip(self.view_matches_btn,
+                    "Открыть список фрагментов, подходящих под текущий "
+                    "фильтр. Клик по строке прокручивает текст к фрагменту.")
+        self.view_legend = tk.Label(mid, text="", anchor="w", justify="left")
+        self.view_legend.pack(side="top", fill="x")
+        add_tooltip(self.view_legend,
+                    "Текущий просмотр и легенда полярностей: 🟢 положительные, "
+                    "🔴 негативные, 🔵 нейтральные, 🟣 мультикатегорийный "
+                    "фрагмент.")
+
         # Баннер очереди «На разбор» (задача 13.3): кликабельный, с иконкой,
         # текстом и полужирным начертанием (цвет — не единственный носитель).
         self.review_banner = tk.Button(
@@ -3509,7 +3813,11 @@ class App:
         mode_on = bool(getattr(self, "active_cat_mode", False))
         for i, c in enumerate(self.cats):
             hot = str(i + 1) if i < 9 else ""
-            label = "%s%s [%d]" % (("%s. " % hot) if hot else "", c["name"], counts.get(c["name"], 0))
+            # Задача 14: иконка полярности из МЕТАДАННЫХ категории
+            pol_icon = mb.POLARITY_ICONS.get(mb.cat_polarity(c), "")
+            label = "%s%s%s [%d]" % (("%s. " % hot) if hot else "",
+                                     (pol_icon + " ") if pol_icon else "",
+                                     c["name"], counts.get(c["name"], 0))
             active_now = (i == self.active_cat and mode_on)
             if active_now:
                 label = "▶ " + label + " — Активна"
@@ -3541,6 +3849,11 @@ class App:
                                 % self.cats[self.active_cat]["name"])
             else:
                 lbl.config(text="Активная категория: нет")
+        # Задача 14: список категорий в фильтре просмотра — по стабильному ID
+        try:
+            self._refresh_view_cats()
+        except Exception:
+            pass
 
     def _select_cat(self, k):
         """Нажатие категории в левой панели (задача 13.2).
@@ -3633,8 +3946,112 @@ class App:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="Переименовать", command=lambda: self._rename_category(k))
         menu.add_command(label="Сменить цвет", command=lambda: self._set_cat_color(k))
+        # Задача 14: тип маркера (полярность) и вес в формуле оценки
+        pol_now = mb.cat_polarity(self.cats[k]) if 0 <= k < len(self.cats) else ""
+        pol_menu = tk.Menu(menu, tearoff=0)
+        for pol in (mb.POLARITY_POSITIVE, mb.POLARITY_NEGATIVE, mb.POLARITY_NEUTRAL):
+            mark = "• " if pol == pol_now else "  "
+            pol_menu.add_command(
+                label="%s%s %s" % (mark, mb.POLARITY_ICONS.get(pol, ""),
+                                   mb.POLARITY_LABELS.get(pol, pol)),
+                command=lambda p=pol: self._set_cat_polarity(k, p))
+        menu.add_cascade(label="Тип маркера", menu=pol_menu)
+        menu.add_command(label="Вес в оценке…",
+                         command=lambda: self._set_cat_weight(k))
+        enabled = (mb.cat_enabled_for_score(self.cats[k])
+                   if 0 <= k < len(self.cats) else True)
+        menu.add_command(
+            label=("Учитывать в оценке: %s" % ("Да" if enabled else "Нет")),
+            command=lambda: self._toggle_cat_score(k))
+        menu.add_command(label="Восстановить рекомендуемые веса",
+                         command=self._restore_recommended_weights)
+        menu.add_separator()
         menu.add_command(label="Удалить категорию", command=lambda: self._remove_category(k))
         menu.tk_popup(event.x_root, event.y_root)
+
+    def _set_cat_polarity(self, k, polarity):
+        """Изменить тип маркера (полярность) категории k.
+
+        Полярность хранится в метаданных категории (не выводится из имени).
+        Исторические отчёты не меняются: они сохраняют снимок категорий."""
+        if not (0 <= k < len(self.cats)):
+            return
+        pol = mb.normalize_polarity(polarity)
+        old = mb.cat_polarity(self.cats[k])
+        self.cats[k]["polarity"] = pol
+        self.cats[k]["marker_group"] = mb.cat_marker_group(self.cats[k])
+        if pol != old:
+            # рекомендуемый вес меняем только если пользователь его не задавал
+            if self.cats[k].get("weight") is None:
+                self.cats[k]["weight"] = mb.DEFAULT_WEIGHT_BY_POLARITY.get(pol, 1.0)
+            self.cats[k]["enabled_for_score"] = (pol != mb.POLARITY_NEUTRAL)
+        self._save_settings()
+        self._refresh_categories()
+        try:
+            self._render_marks()
+            self._refresh_report()
+        except Exception:
+            pass
+
+    def _set_cat_weight(self, k):
+        """Вес категории в формуле оценки (настраивается, не зашит в код)."""
+        if not (0 <= k < len(self.cats)):
+            return
+        cur = mb.cat_weight(self.cats[k])
+        val = simpledialog.askstring(
+            "Вес категории",
+            "Вес «%s» в формуле оценки (например 1.5):" % self.cats[k].get("name"),
+            initialvalue=str(cur), parent=self.root)
+        if val is None or not str(val).strip():
+            return
+        try:
+            w = float(str(val).strip().replace(",", "."))
+        except ValueError:
+            messagebox.showerror("Вес", "Нужно число, например 1.5.", parent=self.root)
+            return
+        pol = mb.cat_polarity(self.cats[k])
+        # Предупреждения о «неправильном» знаке веса (без блокировки)
+        if pol == mb.POLARITY_POSITIVE and w < 0:
+            if not messagebox.askyesno(
+                    "Вес", "Для положительной категории указан отрицательный "
+                           "вес.\nПродолжить?", parent=self.root):
+                return
+        if pol == mb.POLARITY_NEGATIVE and w > 0:
+            if not messagebox.askyesno(
+                    "Вес", "Для негативной категории указан положительный "
+                           "вес.\nПродолжить?", parent=self.root):
+                return
+        self.cats[k]["weight"] = w
+        self._save_settings()
+        try:
+            self._refresh_report()
+        except Exception:
+            pass
+
+    def _toggle_cat_score(self, k):
+        """Включить/выключить участие категории в формуле оценки."""
+        if not (0 <= k < len(self.cats)):
+            return
+        cur = mb.cat_enabled_for_score(self.cats[k])
+        self.cats[k]["enabled_for_score"] = not cur
+        self._save_settings()
+        try:
+            self._refresh_report()
+        except Exception:
+            pass
+
+    def _restore_recommended_weights(self):
+        """«Восстановить рекомендуемые веса»: веса по полярности для всех
+        категорий. Исторические отчёты не меняются (они хранят снимок)."""
+        for c in self.cats:
+            pol = mb.cat_polarity(c)
+            c["weight"] = mb.DEFAULT_WEIGHT_BY_POLARITY.get(pol, 1.0)
+            c["enabled_for_score"] = (pol != mb.POLARITY_NEUTRAL)
+        self._save_settings()
+        try:
+            self._refresh_report()
+        except Exception:
+            pass
 
     def _new_category(self):
         name = simpledialog.askstring("Новая категория", "Название:", parent=self.root)
@@ -3643,7 +4060,14 @@ class App:
         cat = {"name": name.strip(),
                "color": PALETTE[len(self.cats) % len(PALETTE)],
                # стабильный ID — связь со базой маркеров переживает переименования
-               "id": mb.new_id("cat")}
+               "id": mb.new_id("cat"),
+               # Задача 14: тип маркера (полярность) в МЕТАДАННЫХ категории.
+               # Новая категория по умолчанию — негативная (как старые);
+               # тип меняется в меню категории «Тип маркера».
+               "polarity": mb.POLARITY_NEGATIVE,
+               "marker_group": mb.MARKER_GROUP_NEGATIVE,
+               "weight": mb.DEFAULT_WEIGHT_BY_POLARITY[mb.POLARITY_NEGATIVE],
+               "enabled_for_score": True}
         self.cats.append(cat)
         self._mb_mirror_new_category(cat)
         self._save_settings()
@@ -5188,22 +5612,49 @@ class App:
                        catv_<N> (зачёркивание цветом 3-й и далее).
         Границы разных категорий не сливаются: сегменты с разными наборами
         категорий получают разные наборы тегов. Fallback допустим (Tk не
-        умеет несколько background), но в отчёте показаны ВСЕ категории."""
+        умеет несколько background), но в отчёте показаны ВСЕ категории.
+
+        Задача 14: фильтр просмотра (self.view_filter) и режим визуализации
+        (self.view_mode) влияют ТОЛЬКО на отрисовку. Сама разметка (marks),
+        отчёт и сохранённые файлы не меняются."""
         for tag in list(self.text.tag_names()):
             if (tag.startswith("cat_") or tag.startswith("catu_")
-                    or tag.startswith("catv_") or tag == "pair"):
+                    or tag.startswith("catv_") or tag.startswith("catd_")
+                    or tag.startswith("cato_") or tag == "pair"):
                 self.text.tag_delete(tag)
+        view_mode = getattr(self, "view_mode", mb.VIEW_MODE_ALL)
         for k, c in enumerate(self.cats):
             self.text.tag_configure("cat_%d" % k, background=c["color"])
             self.text.tag_configure("catu_%d" % k, underline=True,
                                     foreground=c["color"])
             self.text.tag_configure("catv_%d" % k, overstrike=True,
                                     foreground=c["color"])
+            # приглушённая заливка (режим «Приглушить остальные»)
+            self.text.tag_configure("catd_%d" % k,
+                                    background=_dim_color(c["color"], 0.72))
+            # «только контуры»: без заливки, цветная рамка-подчёркивание
+            self.text.tag_configure("cato_%d" % k, background="",
+                                    foreground=mb.POLARITY_COLORS.get(
+                                        mb.cat_polarity(c), "#333333"),
+                                    underline=True)
         text = self.text.get("1.0", "end-1c")
         for seg in mark_segments(text, self.words, self.spans, self.marks, self.cats):
             s_idx = self._to_linecol(seg["start"])
             e_idx = self._to_linecol(seg["end"])
             cats = seg["cats"]
+            if view_mode == mb.VIEW_MODE_NONE:
+                continue  # «Без подсветки»: метки на месте, заливки нет
+            match = self._segment_matches_view(seg)
+            if view_mode == mb.VIEW_MODE_SELECTED and not match:
+                continue
+            if view_mode == mb.VIEW_MODE_OUTLINE and not match:
+                continue
+            if view_mode == mb.VIEW_MODE_OUTLINE:
+                self.text.tag_add("cato_%d" % cats[0], s_idx, e_idx)
+                continue
+            if view_mode == mb.VIEW_MODE_DIM and not match:
+                self.text.tag_add("catd_%d" % cats[0], s_idx, e_idx)
+                continue
             self.text.tag_add("cat_%d" % cats[0], s_idx, e_idx)
             for j, ci in enumerate(cats[1:], start=1):
                 t = "catu_%d" % ci if j == 1 else "catv_%d" % ci
@@ -5222,6 +5673,222 @@ class App:
                 self._mark_in_progress()
             except Exception:
                 pass
+
+    # --- задача 14: фильтр просмотра разметки ---------------------------
+    # ВАЖНО: фильтр влияет ТОЛЬКО на отображение. Он не меняет marks,
+    # отчёт (по умолчанию) и сохранённые файлы разметки.
+
+    def _segment_source(self, seg):
+        """Источник метки сегмента: auto — все слова пришли из автоанализа."""
+        if not getattr(self, "mark_meta", None):
+            return SRC_MANUAL
+        for i in seg.get("word_indexes") or []:
+            for ci in seg.get("cats") or []:
+                try:
+                    if self._mark_source(i, ci) != SRC_AUTO:
+                        return SRC_MANUAL
+                except Exception:
+                    return SRC_MANUAL
+        return SRC_AUTO
+
+    def _segment_as_fragment(self, seg):
+        """Представление сегмента как фрагмента отчёта (для фильтра)."""
+        cats = seg.get("cats") or []
+        ids = []
+        names = []
+        pols = []
+        for ci in cats:
+            if 0 <= ci < len(self.cats):
+                c = self.cats[ci]
+                ids.append(str(c.get("id") or ""))
+                names.append(c.get("name") or "?")
+                p = mb.cat_polarity(c)
+                if p not in pols:
+                    pols.append(p)
+        return {
+            "text": seg.get("text") or "",
+            "start": seg.get("start", 0), "end": seg.get("end", 0),
+            "category_ids": ids, "category_names": names,
+            "polarities": pols, "source": self._segment_source(seg),
+            "multi": len(ids) > 1,
+        }
+
+    def _segment_matches_view(self, seg):
+        flt = getattr(self, "view_filter", None) or {}
+        if not flt or str(flt.get("mode") or mb.VIEW_FILTER_ALL) == mb.VIEW_FILTER_ALL:
+            return True
+        return mb.fragment_matches_filter(self._segment_as_fragment(seg), flt)
+
+    def _refresh_view_cats(self):
+        """Обновить выпадающий список категорий (по стабильному ID)."""
+        combo = getattr(self, "view_cat_combo", None)
+        if combo is None:
+            return
+        labels, ids = [], []
+        for c in self.cats:
+            labels.append(_category_label_with_polarity(c))
+            ids.append(str(c.get("id") or c.get("name") or ""))
+        self._view_cat_labels = labels
+        self._view_cat_ids = ids
+        try:
+            combo.configure(values=labels)
+        except Exception:
+            pass
+
+    def _view_filter_from_widgets(self):
+        """Собрать фильтр из виджетов (по подписям/индексам)."""
+        mode = mb.VIEW_FILTER_ALL
+        combo = getattr(self, "view_filter_combo", None)
+        if combo is not None:
+            try:
+                idx = combo.current()
+                if 0 <= idx < len(mb.VIEW_FILTERS):
+                    mode = mb.VIEW_FILTERS[idx]
+            except Exception:
+                mode = mb.VIEW_FILTER_ALL
+        cat_ids = []
+        ccombo = getattr(self, "view_cat_combo", None)
+        if ccombo is not None and mode == mb.VIEW_FILTER_CATEGORY:
+            try:
+                idx = ccombo.current()
+                ids = getattr(self, "_view_cat_ids", [])
+                if 0 <= idx < len(ids):
+                    cat_ids = [ids[idx]]
+            except Exception:
+                cat_ids = []
+        vm = mb.VIEW_MODE_ALL
+        mcombo = getattr(self, "view_mode_combo", None)
+        if mcombo is not None:
+            try:
+                idx = mcombo.current()
+                if 0 <= idx < len(mb.VIEW_MODES):
+                    vm = mb.VIEW_MODES[idx]
+            except Exception:
+                vm = mb.VIEW_MODE_ALL
+        return {"mode": mode, "category_ids": cat_ids, "polarities": []}, vm
+
+    def _apply_view_filter(self, flt=None, mode=None):
+        """Применить фильтр просмотра (только отображение)."""
+        if flt is None or mode is None:
+            wflt, wmode = self._view_filter_from_widgets()
+            flt = flt if flt is not None else wflt
+            mode = mode if mode is not None else wmode
+        self.view_filter = dict(flt or {"mode": mb.VIEW_FILTER_ALL,
+                                        "category_ids": [], "polarities": []})
+        self.view_mode = mode or mb.VIEW_MODE_ALL
+        try:
+            self._render_marks()
+        except Exception:
+            pass
+        self._update_view_legend()
+
+    def _reset_view_filter(self):
+        self.view_filter = {"mode": mb.VIEW_FILTER_ALL, "category_ids": [],
+                            "polarities": []}
+        self.view_mode = mb.VIEW_MODE_ALL
+        for var, val in ((getattr(self, "var_view_filter", None),
+                          mb.VIEW_FILTER_LABELS[mb.VIEW_FILTER_ALL]),
+                         (getattr(self, "var_view_mode", None),
+                          mb.VIEW_MODE_LABELS[mb.VIEW_MODE_ALL])):
+            if var is not None:
+                try:
+                    var.set(val)
+                except Exception:
+                    pass
+        try:
+            self._render_marks()
+        except Exception:
+            pass
+        self._update_view_legend()
+
+    def _view_fragments(self):
+        """Фрагменты текущего текста для фильтра/легенды (не изменяются)."""
+        text = self.text.get("1.0", "end-1c")
+        if not text.strip():
+            return []
+        try:
+            facts = review_facts(text, self.words, self.marks, self.pairs,
+                                 self.cats, meta=getattr(self, "mark_meta", None))
+            return facts.get("fragments") or []
+        except Exception:
+            return []
+
+    def _update_view_legend(self):
+        lbl = getattr(self, "view_legend", None)
+        if lbl is None:
+            return
+        flt = getattr(self, "view_filter", None) or {}
+        mode = str(flt.get("mode") or mb.VIEW_FILTER_ALL)
+        frags = self._view_fragments()
+        self.view_matches = mb.filter_fragments(frags, flt, self.cats)
+        try:
+            if mode == mb.VIEW_FILTER_ALL and self.view_mode == mb.VIEW_MODE_ALL:
+                txt = ("Текущий просмотр: Все маркеры · Все окраски   "
+                       "🟢 положительные · 🔴 негативные · 🔵 нейтральные · "
+                       "🟣 мультикатегорийный фрагмент")
+            else:
+                legend = mb.filter_stats_text(frags, flt, self.cats)
+                txt = "%s\n%s" % (
+                    mb.VIEW_MODE_LABELS.get(self.view_mode, ""), legend)
+            lbl.configure(text=txt)
+        except Exception:
+            pass
+
+    def _show_view_matches(self):
+        """Окно «Показать список совпадений» (клик — прокрутка к фрагменту)."""
+        frags = self._view_fragments()
+        chosen = mb.filter_fragments(frags, getattr(self, "view_filter", {}),
+                                     self.cats)
+        self.view_matches = chosen
+        win = getattr(self, "view_matches_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        except Exception:
+            pass
+        win = tk.Toplevel(self.root)
+        win.title("Совпадения по фильтру")
+        win.geometry("620x420")
+        self.view_matches_win = win
+        tk.Label(win, text="Совпадения (клик — прокрутить текст к фрагменту):",
+                 anchor="w").pack(fill="x", padx=6, pady=4)
+        lb = tk.Listbox(win, exportselection=False)
+        lb.pack(fill="both", expand=True, padx=6, pady=4)
+        lines = mb.matches_list_text(frags, getattr(self, "view_filter", {}),
+                                     self.cats)
+        for ln in lines:
+            lb.insert("end", ln)
+        self._view_matches_lines = lines
+        # индексы строк списка -> фрагмент (для прокрутки)
+        self._view_matches_rowmap = []
+        for fr in chosen:
+            for _ in range(5):
+                self._view_matches_rowmap.append(fr)
+        lb.bind("<Button-1>", self._view_match_jump)
+        self._view_matches_lb = lb
+        tk.Button(win, text="Закрыть", command=win.destroy).pack(pady=4)
+
+    def _view_match_jump(self, event=None):
+        lb = getattr(self, "_view_matches_lb", None)
+        if lb is None and event is not None:
+            lb = event.widget
+        if lb is None:
+            return
+        try:
+            pos = lb.nearest(event.y)
+        except Exception:
+            return
+        rowmap = getattr(self, "_view_matches_rowmap", [])
+        if not (0 <= pos < len(rowmap)):
+            return
+        fr = rowmap[pos]
+        start = int(fr.get("start") or 0)
+        try:
+            idx = self._to_linecol(start)
+            self.text.mark_set("insert", idx)
+            self.text.see(idx)
+        except Exception:
+            pass
 
     def _refresh_report(self):
         self.report.delete(0, "end")
@@ -5261,6 +5928,10 @@ class App:
             self.report_labels.append(label)
         self._refresh_review_view()
         self._update_queue_label()
+        try:
+            self._update_view_legend()
+        except Exception:
+            pass
 
     def _report_index(self, event):
         try:
@@ -8766,6 +9437,11 @@ class App:
             "view": view if view else self._report_view(),
             "social_emoji": bool(use_emoji),
             "social_emoji_style": emoji_style,
+            # Задача 14: снимок категорий (polarity, marker_group, weight) —
+            # исторический отчёт не меняется при смене типа категории; плюс
+            # фильтр просмотра, с которым сформирован отчёт.
+            "category_meta": list(bundle["facts"].get("category_meta") or []),
+            "view_filter": dict(getattr(self, "view_filter", {}) or {}),
         }
         save_report_record(rec)
         save_report_html(slug, bundle["html"])

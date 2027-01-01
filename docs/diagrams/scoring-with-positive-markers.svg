@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="660" viewBox="0 0 1120 660" font-family="Segoe UI, Arial, sans-serif">
+  <rect width="1120" height="660" fill="#f7f8fa"/>
+  <text x="30" y="40" font-size="22" font-weight="700" fill="#1f2430">Формула оценки с положительными маркерами</text>
+  <text x="30" y="64" font-size="13" fill="#6b7280">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <!-- входные данные -->
+  <rect x="30" y="96" width="250" height="300" rx="10" fill="#ffffff" stroke="#8aa4c8" stroke-width="2"/>
+  <text x="46" y="122" font-size="14" font-weight="700" fill="#1f2430">Входные данные</text>
+  <text x="46" y="150" font-size="12" fill="#374151">• слова текста</text>
+  <text x="46" y="172" font-size="12" fill="#374151">• уникальные словоформы</text>
+  <text x="46" y="194" font-size="12" fill="#374151">• фрагменты по категориям</text>
+  <text x="46" y="216" font-size="12" fill="#374151">• polarity категории</text>
+  <text x="46" y="238" font-size="12" fill="#374151">• weight категории</text>
+  <text x="46" y="260" font-size="12" fill="#374151">• enabled_for_score</text>
+  <text x="46" y="290" font-size="12" fill="#6b7280">Вердикт в оценке</text>
+  <text x="46" y="308" font-size="12" fill="#6b7280">НЕ участвует.</text>
+  <text x="46" y="338" font-size="12" fill="#C62828" font-weight="700">Объём &lt; 20 слов →</text>
+  <text x="46" y="356" font-size="12" fill="#C62828" font-weight="700">оценка не выводится</text>
+  <text x="46" y="380" font-size="12" fill="#374151">SCORE_MIN_WORDS = 20</text>
+
+  <path d="M280 246 H330" stroke="#4b5563" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- компоненты -->
+  <rect x="330" y="96" width="360" height="80" rx="10" fill="#eaf6ea" stroke="#2E7D32" stroke-width="2"/>
+  <text x="346" y="122" font-size="13" font-weight="700" fill="#1f2430">positive_score = min(5, 0.5 × плотность_pos)</text>
+  <text x="346" y="146" font-size="12" fill="#374151">плотность_pos = Σ(weight × слова) / слова × 100</text>
+  <text x="346" y="166" font-size="12" fill="#2E7D32">только категории polarity = positive и enabled</text>
+
+  <rect x="330" y="188" width="360" height="80" rx="10" fill="#fdecec" stroke="#C62828" stroke-width="2"/>
+  <text x="346" y="214" font-size="13" font-weight="700" fill="#1f2430">negative_score = min(5, 0.5 × плотность_neg)</text>
+  <text x="346" y="238" font-size="12" fill="#374151">плотность_neg = Σ(weight × слова) / слова × 100</text>
+  <text x="346" y="258" font-size="12" fill="#C62828">только категории polarity = negative и enabled</text>
+
+  <rect x="330" y="280" width="360" height="70" rx="10" fill="#eaf2fd" stroke="#1565C0" stroke-width="2"/>
+  <text x="346" y="306" font-size="13" font-weight="700" fill="#1f2430">repeat_penalty = min(3, 10 × доля повторов)</text>
+  <text x="346" y="330" font-size="12" fill="#374151">доля повторов = (слова − уникальные) / слова</text>
+
+  <rect x="330" y="362" width="360" height="60" rx="10" fill="#f3e8fb" stroke="#7B1FA2" stroke-width="2"/>
+  <text x="346" y="388" font-size="13" font-weight="700" fill="#1f2430">neutral_adjustment = 0</text>
+  <text x="346" y="408" font-size="12" fill="#374151">нейтральные маркеры на оценку не влияют</text>
+
+  <path d="M690 246 H740" stroke="#4b5563" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- итог -->
+  <rect x="740" y="140" width="350" height="160" rx="10" fill="#ffffff" stroke="#1f2430" stroke-width="2"/>
+  <text x="756" y="168" font-size="14" font-weight="700" fill="#1f2430">Итог</text>
+  <text x="756" y="198" font-size="13" fill="#374151" font-family="Consolas, monospace">score = 10</text>
+  <text x="756" y="222" font-size="13" fill="#2E7D32" font-family="Consolas, monospace">      + positive_score</text>
+  <text x="756" y="246" font-size="13" fill="#C62828" font-family="Consolas, monospace">      − negative_score</text>
+  <text x="756" y="270" font-size="13" fill="#1565C0" font-family="Consolas, monospace">      − repeat_penalty</text>
+  <text x="756" y="292" font-size="12" fill="#6b7280">оценка = max(1, min(10, round(score)))</text>
+
+  <!-- обратная совместимость -->
+  <rect x="30" y="420" width="520" height="200" rx="10" fill="#fff7e6" stroke="#B26A00" stroke-width="2"/>
+  <text x="46" y="446" font-size="14" font-weight="700" fill="#1f2430">Обратная совместимость</text>
+  <text x="46" y="472" font-size="12" fill="#374151">Если положительных маркеров нет и все веса = 1.0,</text>
+  <text x="46" y="492" font-size="12" fill="#374151">формула совпадает со старой:</text>
+  <text x="46" y="518" font-size="12" fill="#374151" font-family="Consolas, monospace">10 − min(5, 0.5 × метки на 100 слов)</text>
+  <text x="46" y="538" font-size="12" fill="#374151" font-family="Consolas, monospace">   − min(3, 10 × доля повторов)</text>
+  <text x="46" y="566" font-size="12" fill="#374151">Старые категории без polarity мигрируют в negative.</text>
+  <text x="46" y="590" font-size="12" fill="#374151">Оценка из данных, не из имени категории.</text>
+
+  <!-- настройка -->
+  <rect x="570" y="420" width="520" height="200" rx="10" fill="#ffffff" stroke="#d1d5db"/>
+  <text x="586" y="446" font-size="14" font-weight="700" fill="#1f2430">Настройка весов</text>
+  <text x="586" y="472" font-size="12" fill="#374151">Правый клик по категории →</text>
+  <text x="586" y="494" font-size="12" fill="#374151">«Тип маркера: 🟢 / 🔴 / 🔵»</text>
+  <text x="586" y="516" font-size="12" fill="#374151">«Вес в оценке…» (weight)</text>
+  <text x="586" y="538" font-size="12" fill="#374151">«Учитывать в оценке: Да/Нет» (enabled_for_score)</text>
+  <text x="586" y="560" font-size="12" fill="#374151">«Восстановить рекомендуемые веса»</text>
+  <text x="586" y="590" font-size="12" fill="#6b7280">Исторические отчёты хранят снимок весов (category_meta).</text>
+
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#4b5563"/>
+    </marker>
+  </defs>
+</svg>

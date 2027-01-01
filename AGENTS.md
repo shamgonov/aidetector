@@ -501,3 +501,45 @@ data\reports\<slug>.html     — HTML-версия рецензии (рядом 
 Пользователь размечает тексты песен для обучения детектора ИИ-текстов; потоки:
 скачанная база → импорт пачки → вердикты → доразметка в станке → фразы в
 библиотеку. Важны скорость и отсутствие лишних диалогов. Iron — слабое.
+
+### Положительные маркеры, полярность, оценка и фильтры просмотра (задача 14)
+
+Обязательные правила (не ломать):
+
+1. **Полярность маркера хранится в metadata категории** (`polarity`:
+   `positive` / `negative` / `neutral`, плюс `marker_group`, `weight`,
+   `enabled_for_score`, `active`). Полярность НИКОГДА не выводится из
+   отображаемого имени категории.
+2. **Нельзя определять polarity по имени категории** (`if "позитив" in
+   name` — запрещено). Только `cat_polarity(cat)` из метаданных.
+3. **Переименование категории не должно ломать формулу, фильтры или
+   отчёты**: связь по `category_id`, фильтр по `category_id`/`polarity`,
+   а не по имени.
+4. **Один фрагмент может иметь несколько категорий с разной polarity**
+   (мультикатегорийность): в детальной статистике учитываются обе связи,
+   физически фрагмент один.
+5. **Режим просмотра не изменяет исходную разметку**: `view_filter` и
+   `view_mode` (`all` / `selected` / `dim` / `outline` / `none`) влияют
+   только на отрисовку; `marks`, отчёт и файлы разметки не меняются.
+6. **Фильтры работают по стабильным ID и metadata** (`category_id`,
+   `polarity`, `marker_group`, `source`, `fragment_id`).
+7. **Старые отчёты сохраняют snapshot использованных категорий и весов**:
+   `category_meta` (id, name, polarity, marker_group, weight,
+   enabled_for_score) и `view_filter` в `data/reports/<slug>.json`.
+8. Миграция старых категорий без полярности: `negative` (как работала
+   прежняя формула), результат фиксируется в `settings.json`
+   (`mb.migrate_categories_polarity`).
+9. Формула оценки: `10 + positive_score − negative_score − repeat_penalty`;
+   `positive/negative_score = min(5, 0.5 × взвешенная плотность)`;
+   `repeat_penalty = min(3, 10 × доля повторов)`. **Без положительных
+   маркеров и с весом 1.0 результат совпадает со старой формулой**
+   (`mb.score_components` / `mb.review_score`, `_review_score` делегирует).
+   Категории с `enabled_for_score=false` в оценку не входят.
+10. Веса настраиваются (правый клик по категории → «Вес в оценке…»,
+    «Учитывать в оценке», «Восстановить рекомендуемые веса»); в коде они не
+    зашиты.
+11. Проверки задачи 14 — тесты A–AF в `test_marker_tool_logic.py`
+    (`test_task14_logic`, `gui_task14_filters`).
+12. Схемы: `docs/diagrams/positive-negative-neutral.svg`,
+    `docs/diagrams/marker-view-filters.svg`,
+    `docs/diagrams/scoring-with-positive-markers.svg`.

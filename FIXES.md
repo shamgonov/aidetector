@@ -1,5 +1,51 @@
 # Журнал фиксов
 
+## 2027-01-01 — Положительные маркеры, оценка и фильтры просмотра
+
+### Что сделано
+
+- Добавлены положительные маркеры: полярность категории (`polarity`:
+  `positive` / `negative` / `neutral`) хранится в метаданных категории
+  (`marker_base`: `normalize_polarity`, `cat_polarity`, `cat_marker_group`,
+  `cat_weight`, `cat_enabled_for_score`, `category_meta`,
+  `migrate_categories_polarity`). Полярность не определяется по имени
+  категории.
+- Добавлены группы маркеров `positive` / `negative` / `neutral` / `custom`.
+- Положительные маркеры влияют на формулу оценки: `score_components` и
+  `review_score` (`10 + positive_score − negative_score − repeat_penalty`),
+  обратная совместимость сохранена: без положительных маркеров и с весом 1.0
+  результат совпадает со старой формулой. Веса и участие в оценке
+  настраиваются.
+- Обновлена рецензия: секция «Сильные стороны и зоны для внимания» (только по
+  polarity), счётчики «Положительные маркеры: N» / «Негативные маркеры: N» в
+  компактном отчёте, веса и вклад в формулу — в расширенном.
+- Добавлена статистика по полярности: `polarity_stats`,
+  `polarity_stats_text`, `polarity_stats_detail_text` (уникальные фрагменты,
+  вхождения, категории).
+- Добавлен режим просмотра разметки: панель «Просмотр разметки» (фильтр,
+  категория, режим визуализации, «Сбросить фильтры», «Показать список
+  совпадений», легенда). Фильтры по группам и по стабильным `category_id`,
+  переименование категории не ломает фильтр.
+- Добавлены режимы визуализации: все окраски, только выбранные, приглушить
+  остальные, только контуры, без подсветки. Метки не изменяются.
+- Добавлен экспорт с фильтром: `filter_review_facts`,
+  `build_review_all(..., mark_filter=...)`, запись отчёта хранит
+  `view_filter` и `category_meta`.
+- Обновлены `docs/FAQ.md` (раздел 17), `docs/USER_GUIDE.md`,
+  `docs/MARKER_BASES.md`, `docs/SEARCH_AND_STATISTICS.md`,
+  `docs/IMPORT_EXPORT.md`, `docs/TROUBLESHOOTING.md`, `AGENTS.md`.
+- Добавлены схемы: `docs/diagrams/positive-negative-neutral.svg`,
+  `docs/diagrams/marker-view-filters.svg`,
+  `docs/diagrams/scoring-with-positive-markers.svg`.
+
+### Проверки
+
+- `python -m py_compile marker_tool.py convert_dataset_to_txt.py
+  marker_base.py pdf_export.py` — OK.
+- `python audit_marker_tool.py` — 0 ошибок.
+- `python test_marker_tool_logic.py` — PASSED=1159 FAILED=0
+  (новые тесты A–AF: `test_task14_logic`, `gui_task14_filters`).
+
 ## 2027-01-01 — Задача 13.3: пакетный разбор, навигация, статусы и очередь «На разбор»
 
 ### Проблема

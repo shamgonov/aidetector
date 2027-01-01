@@ -323,7 +323,7 @@ def test_reviews():
           "Основание: ИИ-маркер — 2 фрагм.; Клише — 1 фрагм." in rev_ai)
     banned = ("нет отмеченных клише", "без механических повторов", "ровный ритм",
               "читается гладко", "переписать сценарий", "образы не выглядят шаблонными",
-              "Сильные стороны", "Слабые места")
+              "Слабые места")
     check("рецензия: нет выдуманных утверждений и противоречий",
           not any(x.lower() in rev_ai.lower() for x in banned))
     check("соцсети: без markdown", not any(l.startswith("#") for l in soc_ai.splitlines())
@@ -5787,6 +5787,396 @@ def gui_task133_batch(tmp):
         pass
 
 
+def test_task14_logic(tmp):
+    """Задача 14 (логика): полярность категорий, статистика по полярности,
+    формула оценки с положительными маркерами, рецензия (A–V)."""
+    print("\n[25] Задача 14: положительные маркеры, оценка, статистика (A–V)")
+    import marker_base as mb
+
+    cats = [
+        {"id": "cat-img", "name": "Сильные образы", "color": "#66BB6A",
+         "polarity": "positive", "weight": 1.0, "enabled_for_score": True},
+        {"id": "cat-cl", "name": "Клише", "color": "#EF5350",
+         "polarity": "negative", "weight": 1.0, "enabled_for_score": True},
+        {"id": "cat-neu", "name": "Сюжетные детали", "color": "#42A5F5",
+         "polarity": "neutral", "weight": 0.0},
+    ]
+
+    # --- A/B/C: категория поддерживает polarity positive/negative/neutral
+    check("A: категория поддерживает polarity positive",
+          mb.cat_polarity(cats[0]) == "positive"
+          and mb.cat_marker_group(cats[0]) == "positive")
+    check("B: категория поддерживает polarity negative",
+          mb.cat_polarity(cats[1]) == "negative"
+          and mb.cat_marker_group(cats[1]) == "negative")
+    check("C: категория поддерживает polarity neutral",
+          mb.cat_polarity(cats[2]) == "neutral"
+          and mb.cat_marker_group(cats[2]) == "neutral")
+    check("A: полярность НЕ определяется по имени категории",
+          mb.cat_polarity({"name": "Сильные образы"}) == "negative"
+          and mb.cat_polarity({"name": "ИИ-маркер", "polarity": "positive"})
+          == "positive")
+    # миграция старых категорий: без polarity → negative (старая формула)
+    mig, changed = mb.migrate_categories_polarity(
+        [{"name": "Старая", "color": "#ccc"}])
+    check("A: безопасная миграция старых категорий (без polarity → negative)",
+          mig[0]["polarity"] == "negative" and changed == ["Старая"])
+    mig2, changed2 = mb.migrate_categories_polarity(
+        [{"name": "X", "polarity": "positive"}])
+    check("A: миграция не переписывает уже заданную полярность",
+          mig2[0]["polarity"] == "positive" and not changed2)
+
+    # --- D/E: переименование не ломает полярность и фильтр
+    cats_ren = [dict(c) for c in cats]
+    cats_ren[1]["name"] = "ИИ-текст"
+    check("D: переименование категории не ломает polarity",
+          mb.cat_polarity(cats_ren[1]) == "negative"
+          and cats_ren[1]["id"] == "cat-cl")
+    fr_neg = {"text": "неон", "category_ids": ["cat-cl"],
+              "category_names": ["ИИ-текст"], "polarities": ["negative"],
+              "source": "manual", "multi": False}
+    check("E: переименование категории не ломает фильтр по category_id",
+          mb.fragment_matches_filter(
+              fr_neg, {"mode": "category", "category_ids": ["cat-cl"]})
+          and not mb.fragment_matches_filter(
+              fr_neg, {"mode": "category", "category_ids": ["cat-img"]}))
+
+    # --- автоанализ (F/G/H/I): positive и negative сосуществуют
+    text = ("ночь дышит серебром\n"
+            "и неон зовёт меня опять\n"
+            "ночь дышит серебром\n")
+    words = text.split()
+    # индексы слов: 0 ночь, 1 дышит, 2 серебром, 3 и, 4 неон, ...
+    i_night = 0
+    i_neon = 4
+    frags_base = [
+        {"id": "frag-img", "text": "ночь", "normalized": "ночь",
+         "category_id": "cat-img", "category_name": "Сильные образы"},
+        {"id": "frag-cl", "text": "неон", "normalized": "неон",
+         "category_id": "cat-cl", "category_name": "Клише"},
+    ]
+    matches = mb.find_text_matches(text, frags_base)
+    found = {(m.get("category_id"), m.get("text")) for m in matches}
+    check("F: автоанализ находит positive-фрагмент",
+          any(cid == "cat-img" for cid, _ in found), str(found))
+    check("G: автоанализ находит negative-фрагмент",
+          any(cid == "cat-cl" for cid, _ in found), str(found))
+    marks = {i_night: [0], i_neon: [1]}
+    facts = mt.review_facts(text, words, marks, [], cats)
+    pols = [f.get("polarity") for f in facts["fragments"]]
+    check("H: положительные и негативные фрагменты сосуществуют",
+          "positive" in pols and "negative" in pols, str(pols))
+    # один диапазон с двумя категориями разной полярности
+    marks_multi = {i_neon: [0, 1]}
+    facts_multi = mt.review_facts(text, words, marks_multi, [], cats)
+    seg = [f for f in facts_multi["fragments"]
+           if "неон" in (f.get("text") or "")]
+    check("I: один диапазон может иметь positive и negative категории",
+          seg and sorted(seg[0]["polarities"]) == ["negative", "positive"]
+          and seg[0]["multi"] is True, str(seg))
+
+    # --- статистика J/K/L/M
+    pst = mb.polarity_stats(facts["fragments"])
+    check("J: positive считается отдельно",
+          pst["positive"]["unique"] == 1 and pst["positive"]["categories"] == 1,
+          str(pst["positive"]))
+    check("K: negative считается отдельно",
+          pst["negative"]["unique"] == 1, str(pst["negative"]))
+    pst_multi = mb.polarity_stats(facts_multi["fragments"])
+    check("L: neutral считается отдельно",
+          pst["neutral"]["unique"] == 0 and "neutral" in pst)
+    check("M: мультикатегорийный фрагмент не создаёт лишнее физическое "
+          "вхождение",
+          len(facts_multi["fragments"]) == 1
+          and pst_multi["positive"]["unique"] == 1
+          and pst_multi["negative"]["unique"] == 1
+          and pst_multi["positive"]["occurrences"] == 1)
+    txt_stats = mb.polarity_stats_text(pst)
+    check("J: текст статистики по полярностям",
+          "Положительные маркеры: 1" in txt_stats
+          and "Негативные маркеры: 1" in txt_stats
+          and "Всего отмеченных фрагментов:" in txt_stats, txt_stats)
+
+    # --- формула N/O/P/Q/R
+    long_text = " ".join("слово%d" % (i % 25) for i in range(50))
+    long_words = long_text.split()
+    base_marks = {0: [1], 1: [1], 2: [1], 3: [1]}  # 4 негативных метки
+    f_neg = mt.review_facts(long_text, long_words, base_marks, [], cats)
+    score_neg = mt._review_score(f_neg)
+    pos_marks = dict(base_marks)
+    pos_marks.update({10: [0], 11: [0], 12: [0], 13: [0]})
+    f_pos = mt.review_facts(long_text, long_words, pos_marks, [], cats)
+    score_pos = mt._review_score(f_pos)
+    check("N: positive влияет на оценку", score_pos > score_neg,
+          "%s vs %s" % (score_pos, score_neg))
+    only_pos = {10: [0], 11: [0], 12: [0], 13: [0]}
+    f_only_pos = mt.review_facts(long_text, long_words, only_pos, [], cats)
+    comp_only_pos = mb.score_components(f_only_pos)
+    check("O: negative влияет на оценку (штраф)",
+          mb.score_components(f_neg)["negative_score"] > 0
+          and mb.score_components(f_only_pos)["negative_score"] == 0)
+    # P: обратная совместимость — без positive старая формула
+    old_words = float(f_neg["words"])
+    old_density = f_neg["marks_total"] / old_words * 100.0
+    old_share = (old_words - f_neg["uniq"]) / old_words
+    old_score = max(1, min(10, int(round(
+        10.0 - min(5.0, 0.5 * old_density) - min(3.0, 10.0 * old_share)))))
+    check("P: при отсутствии positive сохраняется старая формула",
+          score_neg == old_score, "%s vs %s" % (score_neg, old_score))
+    # Q: изменение веса меняет вклад
+    cats_w = [dict(c) for c in cats]
+    cats_w[0]["weight"] = 3.0
+    f_w = mt.review_facts(long_text, long_words, pos_marks, [], cats_w)
+    comp_w = mb.score_components(f_w)
+    check("Q: изменение веса меняет вклад",
+          comp_w["positive_score"] > mb.score_components(f_pos)["positive_score"])
+    # R: enabled_for_score=false не влияет на оценку
+    cats_off = [dict(c) for c in cats]
+    cats_off[0]["enabled_for_score"] = False
+    f_off = mt.review_facts(long_text, long_words, pos_marks, [], cats_off)
+    comp_off = mb.score_components(f_off)
+    check("R: категория с enabled_for_score=false не влияет на оценку",
+          comp_off["positive_score"] == 0
+          and mb.review_score(f_off) == score_neg)
+
+    # --- рецензия S/T/U/V
+    bundle = mt.build_review_all(long_text, long_words, pos_marks, [], cats,
+                                 "на разбор", "Т", "А", "Р")
+    rev = bundle["review"]
+    check("S: рецензия содержит сильные стороны",
+          "Сильные стороны:" in rev or "В тексте обнаружены сильные стороны:"
+          in rev)
+    check("T: рецензия содержит зоны для внимания",
+          "Зоны для внимания:" in rev or "проблемные признаки:" in rev)
+    check("T: рецензия с только положительными — «Негативные маркеры не "
+          "обнаружены»",
+          "Негативные маркеры не обнаружены."
+          in mt.build_review_all(long_text, long_words, only_pos, [], cats,
+                                 "человек", "Т", "А", "Р")["review"])
+    check("T: рецензия с только негативными — «Положительные маркеры не "
+          "обнаружены»",
+          "Положительные маркеры не обнаружены."
+          in mt.build_review_all(long_text, long_words, base_marks, [], cats,
+                                 "ИИ", "Т", "А", "Р")["review"])
+    comp_b = mt.build_review_all(long_text, long_words, pos_marks, [], cats,
+                                 "на разбор", "Т", "А", "Р",
+                                 view=mt.REVIEW_VIEW_COMPACT)
+    check("U: компактный отчёт показывает positive/negative счётчики",
+          "Положительные маркеры:" in comp_b["review"]
+          and "Негативные маркеры:" in comp_b["review"]
+          and "вес:" not in comp_b["review"])
+    check("V: расширенный отчёт показывает веса и вклад в формулу",
+          "вес:" in rev and "вклад в формулу:" in rev
+          and "Формула:" in rev)
+    # HTML и соцсети собираются без ошибок и содержат те же факты
+    check("S: HTML и соцсети собираются из тех же фактов",
+          "Положительные маркеры:" in bundle["social"]
+          and "Сильные стороны" in bundle["html"])
+    # снимок метаданных категорий для исторического отчёта
+    check("S: факты несут снимок категорий (polarity, weight)",
+          any(c.get("polarity") == "positive"
+              and c.get("weight") == 1.0
+              for c in bundle["facts"]["category_meta"]))
+
+
+def gui_task14_filters(tmp):
+    """Задача 14 (GUI): фильтры просмотра разметки, режимы визуализации,
+    список совпадений, экспорт с фильтром (W–AF)."""
+    print("\n[26] Задача 14 GUI: фильтры просмотра разметки и режимы (W–AF)")
+    import tkinter as tk
+
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    make_workspace()
+    root = tk.Tk()
+    root.geometry("1280x800")
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update_idletasks()
+    root.update()
+
+    app.cats = [
+        {"id": "cat-img", "name": "Сильные образы", "color": "#66BB6A",
+         "polarity": "positive", "weight": 1.0, "enabled_for_score": True},
+        {"id": "cat-cl", "name": "Клише", "color": "#EF5350",
+         "polarity": "negative", "weight": 1.0, "enabled_for_score": True},
+        {"id": "cat-neu", "name": "Сюжетные детали", "color": "#42A5F5",
+         "polarity": "neutral", "weight": 0.0},
+    ]
+    song = ("ночь дышит серебром\n"
+            "и неон зовёт меня опять\n"
+            "и снова неон зовёт меня\n")
+    app._load_text(song, None)
+    root.update()
+
+    def widx(word, nth=0):
+        hits = [i for i, w in enumerate(app.words)
+                if w.strip(".,!?:;").lower() == word.lower()]
+        return hits[nth] if len(hits) > nth else None
+
+    i_night = widx("ночь")
+    i_neon1 = widx("неон", 0)
+    i_neon2 = widx("неон", 1)
+    app.marks = {i_night: [0], i_neon1: [1], i_neon2: [1]}
+    app.mark_meta = {}
+    app._render_marks()
+    root.update()
+
+    def tags_of(i):
+        s, e = app.spans[i]
+        return set(app.text.tag_names(app._to_linecol(s)))
+
+    marks_before = {k: list(v) for k, v in app.marks.items()}
+
+    # --- W: фильтр «Все» показывает все метки
+    app._apply_view_filter({"mode": "all", "category_ids": [],
+                            "polarities": []}, mb_mod().VIEW_MODE_ALL)
+    root.update()
+    check("W: фильтр «Все» показывает все метки",
+          any(t.startswith("cat_") for t in tags_of(i_night))
+          and any(t.startswith("cat_") for t in tags_of(i_neon1)))
+
+    # --- X: только положительные
+    app._apply_view_filter({"mode": "positive", "category_ids": [],
+                            "polarities": []}, mb_mod().VIEW_MODE_SELECTED)
+    root.update()
+    check("X: фильтр «Положительные» показывает только positive",
+          any(t.startswith("cat_") for t in tags_of(i_night))
+          and not any(t.startswith("cat_") for t in tags_of(i_neon1)),
+          str(tags_of(i_night)) + " / " + str(tags_of(i_neon1)))
+    check("X: легенда показывает текущий просмотр",
+          "Текущий просмотр" in app.view_legend.cget("text")
+          and "положительные" in app.view_legend.cget("text").lower(),
+          app.view_legend.cget("text"))
+
+    # --- Y: только негативные
+    app._apply_view_filter({"mode": "negative", "category_ids": [],
+                            "polarities": []}, mb_mod().VIEW_MODE_SELECTED)
+    root.update()
+    check("Y: фильтр «Негативные» показывает только negative",
+          not any(t.startswith("cat_") for t in tags_of(i_night))
+          and any(t.startswith("cat_") for t in tags_of(i_neon1)))
+
+    # --- Z: фильтр по category_id после переименования категории
+    app.cats[1]["name"] = "ИИ-текст"
+    app._refresh_categories()
+    app._apply_view_filter({"mode": "category", "category_ids": ["cat-cl"],
+                            "polarities": []}, mb_mod().VIEW_MODE_SELECTED)
+    root.update()
+    check("Z: фильтр по category_id работает после переименования",
+          any(t.startswith("cat_") for t in tags_of(i_neon1))
+          and not any(t.startswith("cat_") for t in tags_of(i_night)))
+
+    # --- AA: фильтр по нескольким категориям
+    app._apply_view_filter({"mode": "category",
+                            "category_ids": ["cat-cl", "cat-img"],
+                            "polarities": []}, mb_mod().VIEW_MODE_SELECTED)
+    root.update()
+    check("AA: фильтр по нескольким категориям работает",
+          any(t.startswith("cat_") for t in tags_of(i_neon1))
+          and any(t.startswith("cat_") for t in tags_of(i_night)))
+
+    # --- AB: фильтр не изменяет marks
+    check("AB: фильтр не изменяет marks",
+          {k: list(v) for k, v in app.marks.items()} == marks_before)
+
+    # --- AC: режим «Без подсветки» не удаляет marks
+    app._apply_view_filter({"mode": "all", "category_ids": [],
+                            "polarities": []}, mb_mod().VIEW_MODE_NONE)
+    root.update()
+    check("AC: режим «Без подсветки» не удаляет marks",
+          {k: list(v) for k, v in app.marks.items()} == marks_before
+          and not any(t.startswith("cat_") for t in tags_of(i_night)))
+    # режим «Приглушить остальные»
+    app._apply_view_filter({"mode": "positive", "category_ids": [],
+                            "polarities": []}, mb_mod().VIEW_MODE_DIM)
+    root.update()
+    check("AC: режим «Приглушить остальные» оставляет метки бледными",
+          any(t.startswith("catd_") for t in tags_of(i_neon1))
+          and any(t.startswith("cat_") for t in tags_of(i_night))
+          and {k: list(v) for k, v in app.marks.items()} == marks_before)
+
+    # --- AD: клик по совпадению прокручивает к фрагменту
+    app._apply_view_filter({"mode": "negative", "category_ids": [],
+                            "polarities": []}, mb_mod().VIEW_MODE_ALL)
+    root.update()
+    app._show_view_matches()
+    root.update()
+    lb = getattr(app, "_view_matches_lb", None)
+    check("AD: окно списка совпадений открыто со строками",
+          lb is not None and lb.size() > 0)
+    rowmap = getattr(app, "_view_matches_rowmap", [])
+    check("AD: строки списка сопоставлены фрагментам", len(rowmap) > 0)
+    if lb is not None and rowmap:
+        app.text.mark_set("insert", "1.0")
+        pos = 0
+        fr = rowmap[0]
+        app._view_match_jump(type("E", (), {"widget": lb, "y": 1})())
+        root.update()
+        moved = app.text.index("insert")
+        check("AD: клик по совпадению прокручивает к фрагменту",
+              moved != "1.0" or int(fr.get("start", 0)) == 0, moved)
+    try:
+        app.view_matches_win.destroy()
+    except Exception:
+        pass
+
+    # --- AE: экспорт filtered report сохраняет выбранный фильтр
+    flt = {"mode": "negative", "category_ids": [], "polarities": []}
+    bundle = mt.build_review_all(song, app.words, app.marks, [], app.cats,
+                                 "на разбор", "Т", "А", "Р",
+                                 mark_filter=flt)
+    check("AE: filtered report сохраняет выбранный фильтр",
+          bundle["filter"].get("mode") == "negative"
+          and bundle["facts"].get("filter", {}).get("mode") == "negative")
+    check("AE: filtered report не содержит положительных фрагментов",
+          all("positive" not in (f.get("polarities") or [])
+              for f in bundle["facts"]["fragments"]))
+    check("AE: исходные marks не изменились после filtered report",
+          {k: list(v) for k, v in app.marks.items()} == marks_before)
+    rec = app._store_report_record("Тест14", "Автор", "на разбор", "средний")
+    root.update()
+    check("AE: запись отчёта сохраняет фильтр просмотра",
+          isinstance(rec.get("view_filter"), dict)
+          and rec.get("category_meta"))
+    check("AE: запись отчёта сохраняет снимок категорий (polarity)",
+          any(c.get("polarity") == "positive"
+              for c in rec.get("category_meta") or []))
+
+    # --- фильтр «Все маркеры» через виджеты (сброс)
+    app._reset_view_filter()
+    root.update()
+    check("W: сброс фильтров возвращает все окраски",
+          app.view_filter.get("mode") == "all"
+          and app.view_mode == mb_mod().VIEW_MODE_ALL)
+
+    # --- AF: реальная data/ не изменена тестами
+    check("AF: реальная data/datasets не изменена тестами",
+          (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) == _REAL_DS_SNAPSHOT
+           if _REAL_DATASETS_DIR.exists() else True))
+    check("AF: реальная data/marker_bases не изменена тестами",
+          (sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir()) == _REAL_MB_SNAPSHOT
+           if _REAL_MARKER_BASES_DIR.exists() else True))
+
+    try:
+        app._on_close()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
+def mb_mod():
+    import marker_base as _mb
+    return _mb
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -5826,6 +6216,8 @@ def main():
         gui_task132_manual_marking(tmp)
         test_task133_logic(tmp)
         gui_task133_batch(tmp)
+        test_task14_logic(tmp)
+        gui_task14_filters(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

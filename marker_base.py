@@ -4167,3 +4167,511 @@ def product_stats_text(stats):
         "Архив: %d" % s.get("archive", 0),
         "Возможные дубликаты: %d" % s.get("duplicates", 0),
     ])
+
+
+# ---------------------------------------------------------------- задача 14:
+# полярность маркеров (positive / negative / neutral), веса категорий,
+# статистика по полярностям, фильтры просмотра и оценка с положительными
+# маркерами. Полярность хранится В МЕТАДАННЫХ категории и НИКОГДА не
+# определяется по её отображаемому имени.
+
+POLARITY_POSITIVE = "positive"
+POLARITY_NEGATIVE = "negative"
+POLARITY_NEUTRAL = "neutral"
+POLARITIES = (POLARITY_POSITIVE, POLARITY_NEGATIVE, POLARITY_NEUTRAL)
+
+POLARITY_ICONS = {
+    POLARITY_POSITIVE: "\U0001F7E2",   # зелёный круг
+    POLARITY_NEGATIVE: "\U0001F534",   # красный круг
+    POLARITY_NEUTRAL: "\U0001F535",    # синий круг
+}
+
+POLARITY_LABELS = {
+    POLARITY_POSITIVE: "Положительный",
+    POLARITY_NEGATIVE: "Негативный",
+    POLARITY_NEUTRAL: "Нейтральный",
+}
+
+POLARITY_GROUP_TITLES = {
+    POLARITY_POSITIVE: "Положительные маркеры",
+    POLARITY_NEGATIVE: "Негативные маркеры",
+    POLARITY_NEUTRAL: "Нейтральные маркеры",
+}
+
+# цветовая гамма полярности (подсказка для темы/легенды; конкретная
+# категория может иметь свой пользовательский цвет)
+POLARITY_COLORS = {
+    POLARITY_POSITIVE: "#2E7D32",
+    POLARITY_NEGATIVE: "#C62828",
+    POLARITY_NEUTRAL: "#1565C0",
+}
+
+MARKER_GROUP_POSITIVE = "positive"
+MARKER_GROUP_NEGATIVE = "negative"
+MARKER_GROUP_NEUTRAL = "neutral"
+MARKER_GROUP_CUSTOM = "custom"
+MARKER_GROUPS = (MARKER_GROUP_POSITIVE, MARKER_GROUP_NEGATIVE,
+                 MARKER_GROUP_NEUTRAL, MARKER_GROUP_CUSTOM)
+
+# рекомендуемые веса (кнопка «Восстановить рекомендуемые веса»)
+DEFAULT_WEIGHT_BY_POLARITY = {
+    POLARITY_POSITIVE: 1.0,
+    POLARITY_NEGATIVE: 1.0,
+    POLARITY_NEUTRAL: 0.0,
+}
+
+# предел вклада положительных маркеров в оценку (симметрично штрафу
+# негативных: старый штраф ограничен 5 баллами)
+MAX_POSITIVE_BOOST = 5.0
+
+_POLARITY_ALIASES = {
+    "positive": POLARITY_POSITIVE,
+    "pos": POLARITY_POSITIVE,
+    "plus": POLARITY_POSITIVE,
+    "плюс": POLARITY_POSITIVE,
+    "положительный": POLARITY_POSITIVE,
+    "положительная": POLARITY_POSITIVE,
+    "положительные": POLARITY_POSITIVE,
+    "negative": POLARITY_NEGATIVE,
+    "neg": POLARITY_NEGATIVE,
+    "minus": POLARITY_NEGATIVE,
+    "минус": POLARITY_NEGATIVE,
+    "негативный": POLARITY_NEGATIVE,
+    "негативная": POLARITY_NEGATIVE,
+    "негативные": POLARITY_NEGATIVE,
+    "neutral": POLARITY_NEUTRAL,
+    "нейтральный": POLARITY_NEUTRAL,
+    "нейтральная": POLARITY_NEUTRAL,
+    "нейтральные": POLARITY_NEUTRAL,
+}
+
+
+def normalize_polarity(value, default=POLARITY_NEGATIVE):
+    """Приводит значение полярности к одному из POLARITIES.
+
+    Принимает английские и русские варианты («positive», «Положительный»…).
+    Неизвестное/пустое значение -> default. Полярность НЕ выводится из
+    названия категории — только из этого поля метаданных."""
+    if value is None:
+        return default
+    s = str(value).strip().lower()
+    if s in POLARITIES:
+        return s
+    return _POLARITY_ALIASES.get(s, default)
+
+
+def cat_polarity(cat, default=POLARITY_NEGATIVE):
+    """Полярность категории из МЕТАДАННЫХ (cat['polarity']).
+
+    Старые категории без поля трактуются как negative (старая система
+    штрафовала любые метки) — это и есть безопасная миграция без угадывания
+    по имени. См. migrate_categories_polarity()."""
+    if not isinstance(cat, dict):
+        return default
+    if cat.get("polarity") is not None:
+        return normalize_polarity(cat.get("polarity"), default)
+    # поле marker_group тоже может нести полярность (positive/negative/neutral)
+    grp = str(cat.get("marker_group") or "").strip().lower()
+    if grp in POLARITIES:
+        return grp
+    return default
+
+
+def cat_marker_group(cat, default=None):
+    """Логическая группа маркера (positive/negative/neutral/custom)."""
+    if not isinstance(cat, dict):
+        return default or MARKER_GROUP_NEGATIVE
+    grp = str(cat.get("marker_group") or "").strip().lower()
+    if grp in MARKER_GROUPS:
+        return grp
+    pol = cat_polarity(cat)
+    return {POLARITY_POSITIVE: MARKER_GROUP_POSITIVE,
+            POLARITY_NEGATIVE: MARKER_GROUP_NEGATIVE,
+            POLARITY_NEUTRAL: MARKER_GROUP_NEUTRAL}.get(pol,
+                                                         MARKER_GROUP_NEGATIVE)
+
+
+def cat_weight(cat, default=None):
+    """Вес категории в формуле оценки (настраивается, не зашит в код)."""
+    if isinstance(cat, dict):
+        w = cat.get("weight")
+        if w is not None:
+            try:
+                return float(w)
+            except (TypeError, ValueError):
+                pass
+    if default is not None:
+        return float(default)
+    return DEFAULT_WEIGHT_BY_POLARITY.get(cat_polarity(cat), 1.0)
+
+
+def cat_enabled_for_score(cat):
+    """Учитывается ли категория в формуле оценки (по умолчанию — да,
+    кроме neutral, если вес не задан явно)."""
+    if not isinstance(cat, dict):
+        return True
+    if cat.get("enabled_for_score") is None:
+        return cat_polarity(cat) != POLARITY_NEUTRAL
+    v = cat.get("enabled_for_score")
+    if isinstance(v, str):
+        return v.strip().lower() not in ("0", "false", "нет", "no", "")
+    return bool(v)
+
+
+def cat_active(cat):
+    """Активна ли категория (мягкое удаление/архив — active=false)."""
+    if not isinstance(cat, dict):
+        return True
+    v = cat.get("active")
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v.strip().lower() not in ("0", "false", "нет", "no", "")
+    return bool(v)
+
+
+def category_meta(cat):
+    """Snapshot метаданных категории для отчёта: полярность, группа, вес,
+    участие в оценке. Старые отчёты сохраняют этот снимок на момент
+    создания — изменение типа категории не переписывает историю."""
+    cat = cat if isinstance(cat, dict) else {}
+    pol = cat_polarity(cat)
+    return {
+        "id": str(cat.get("id") or ""),
+        "name": cat.get("name") or "?",
+        "color": cat.get("color") or "#888888",
+        "polarity": pol,
+        "marker_group": cat_marker_group(cat),
+        "weight": cat_weight(cat),
+        "enabled_for_score": cat_enabled_for_score(cat),
+        "active": cat_active(cat),
+    }
+
+
+def migrate_categories_polarity(cats, default=POLARITY_NEGATIVE):
+    """Безопасная миграция категорий без полярности.
+
+    Старые категории без `polarity` получают `default` (negative — так
+    работала прежняя формула: любая метка штрафовала) и `marker_group`.
+    Результат ФИКСИРУЕТСЯ в данных (а не угадывается по названию при каждом
+    чтении). Возвращает (cats, changed_names) — исходный список не
+    мутируется."""
+    out = []
+    changed = []
+    for c in (cats or []):
+        if not isinstance(c, dict):
+            out.append(c)
+            continue
+        c2 = dict(c)
+        if not c2.get("polarity"):
+            c2["polarity"] = normalize_polarity(default, POLARITY_NEGATIVE)
+            if not c2.get("marker_group"):
+                c2["marker_group"] = cat_marker_group(c2)
+            changed.append(str(c2.get("name") or ""))
+        out.append(c2)
+    return out, changed
+
+
+def polarity_stats(fragments, cats=None):
+    """Статистика по полярностям: positive / negative / neutral.
+
+    fragments — список фрагментов отчёта (review_facts['fragments']):
+    {text, start, end, category_ids, polarity, categories...}.
+    Считаем: уникальные фрагменты (по нормализованному тексту), вхождения
+    (все связи фрагмент-категория), категории (уникальные id).
+    Мультикатегорийный фрагмент учитывается в детальной статистике в обеих
+    полярностях, но физически остаётся ОДНИМ фрагментом."""
+    out = {}
+    for pol in POLARITIES:
+        out[pol] = {"unique": 0, "occurrences": 0, "categories": 0,
+                    "category_ids": []}
+    seen_unique = {pol: set() for pol in POLARITIES}
+    for fr in (fragments or []):
+        pols = fr.get("polarities")
+        if pols is None:
+            pol = fr.get("polarity")
+            pols = [normalize_polarity(pol)] if pol else []
+        pols = [normalize_polarity(p) for p in (pols or [])]
+        if not pols:
+            continue
+        key = normalize_fragment(fr.get("text") or "")
+        for pol in pols:
+            rec = out[pol]
+            rec["occurrences"] += 1
+            if key not in seen_unique[pol]:
+                seen_unique[pol].add(key)
+                rec["unique"] += 1
+            for cid in (fr.get("category_ids") or []):
+                if cid and cid not in rec["category_ids"]:
+                    rec["category_ids"].append(cid)
+    for pol in POLARITIES:
+        out[pol]["categories"] = len(out[pol]["category_ids"])
+    return out
+
+
+def polarity_stats_text(stats):
+    """Текстовый блок статистики по полярностям для отчёта/окна статистики."""
+    st = stats or {}
+    lines = []
+    for pol in (POLARITY_POSITIVE, POLARITY_NEGATIVE, POLARITY_NEUTRAL):
+        rec = st.get(pol) or {}
+        lines.append("%s %s: %d" % (
+            POLARITY_ICONS.get(pol, ""), POLARITY_GROUP_TITLES[pol],
+            int(rec.get("unique", 0))))
+    total = sum(int((st.get(p) or {}).get("unique", 0)) for p in POLARITIES)
+    lines.append("Всего отмеченных фрагментов: %d" % total)
+    return "\n".join(lines)
+
+
+def polarity_stats_detail_text(stats):
+    """Детальная статистика: уникальные фрагменты, вхождения, категории."""
+    st = stats or {}
+    lines = []
+    for pol in (POLARITY_POSITIVE, POLARITY_NEGATIVE, POLARITY_NEUTRAL):
+        rec = st.get(pol) or {}
+        lines.append("%s %s:" % (POLARITY_ICONS.get(pol, ""),
+                                 POLARITY_GROUP_TITLES[pol]))
+        lines.append("    %d уникальных фрагментов" % int(rec.get("unique", 0)))
+        lines.append("    %d вхождений" % int(rec.get("occurrences", 0)))
+        lines.append("    %d категорий" % int(rec.get("categories", 0)))
+    return "\n".join(lines)
+
+
+# --- фильтры просмотра разметки (задача 14) -----------------------------
+
+VIEW_FILTER_ALL = "all"
+VIEW_FILTER_POSITIVE = "positive"
+VIEW_FILTER_NEGATIVE = "negative"
+VIEW_FILTER_NEUTRAL = "neutral"
+VIEW_FILTER_CATEGORY = "category"
+VIEW_FILTER_MULTI = "multi"
+VIEW_FILTER_AUTO = "auto"
+VIEW_FILTER_MANUAL = "manual"
+
+VIEW_FILTERS = (VIEW_FILTER_ALL, VIEW_FILTER_POSITIVE, VIEW_FILTER_NEGATIVE,
+                VIEW_FILTER_NEUTRAL, VIEW_FILTER_CATEGORY, VIEW_FILTER_MULTI,
+                VIEW_FILTER_AUTO, VIEW_FILTER_MANUAL)
+
+VIEW_FILTER_LABELS = {
+    VIEW_FILTER_ALL: "Все маркеры",
+    VIEW_FILTER_POSITIVE: "Только положительные",
+    VIEW_FILTER_NEGATIVE: "Только негативные",
+    VIEW_FILTER_NEUTRAL: "Только нейтральные",
+    VIEW_FILTER_CATEGORY: "Только выбранная категория",
+    VIEW_FILTER_MULTI: "Только мультикатегорийные фрагменты",
+    VIEW_FILTER_AUTO: "Только авторазметка",
+    VIEW_FILTER_MANUAL: "Только ручная разметка",
+}
+
+VIEW_MODE_ALL = "all"
+VIEW_MODE_SELECTED = "selected"
+VIEW_MODE_DIM = "dim"
+VIEW_MODE_OUTLINE = "outline"
+VIEW_MODE_NONE = "none"
+
+VIEW_MODES = (VIEW_MODE_ALL, VIEW_MODE_SELECTED, VIEW_MODE_DIM,
+              VIEW_MODE_OUTLINE, VIEW_MODE_NONE)
+
+VIEW_MODE_LABELS = {
+    VIEW_MODE_ALL: "Все окраски",
+    VIEW_MODE_SELECTED: "Только выбранные",
+    VIEW_MODE_DIM: "Приглушить остальные",
+    VIEW_MODE_OUTLINE: "Только контуры",
+    VIEW_MODE_NONE: "Без подсветки",
+}
+
+
+def fragment_matches_filter(fragment, flt=None, cats=None):
+    """Подходит ли фрагмент под фильтр просмотра.
+
+    flt — словарь:
+      mode: all|positive|negative|neutral|category|multi|auto|manual
+      category_ids: список стабильных ID категорий (для mode=category)
+      polarities: список полярностей (несколько категорий/групп)
+    Фильтрация идёт ТОЛЬКО по category_id / polarity / marker_group /
+    source — НЕ по отображаемому имени категории (переименование не ломает
+    фильтр)."""
+    flt = flt or {}
+    mode = str(flt.get("mode") or VIEW_FILTER_ALL).strip().lower()
+    if mode in ("", VIEW_FILTER_ALL):
+        return True
+    pols = [normalize_polarity(p) for p in (flt.get("polarities") or [])]
+    cat_ids = [str(x) for x in (flt.get("category_ids") or []) if x]
+    f_pols = fragment.get("polarities")
+    if f_pols is None:
+        p = fragment.get("polarity")
+        f_pols = [normalize_polarity(p)] if p else []
+    f_pols = [normalize_polarity(p) for p in f_pols]
+    f_ids = [str(x) for x in (fragment.get("category_ids") or []) if x]
+    if mode == VIEW_FILTER_POSITIVE:
+        return POLARITY_POSITIVE in f_pols
+    if mode == VIEW_FILTER_NEGATIVE:
+        return POLARITY_NEGATIVE in f_pols
+    if mode == VIEW_FILTER_NEUTRAL:
+        return POLARITY_NEUTRAL in f_pols
+    if mode == VIEW_FILTER_MULTI:
+        return bool(fragment.get("multi")) or len(f_ids) > 1
+    if mode == VIEW_FILTER_AUTO:
+        return str(fragment.get("source") or "") == "auto"
+    if mode == VIEW_FILTER_MANUAL:
+        return str(fragment.get("source") or "manual") != "auto"
+    if mode == VIEW_FILTER_CATEGORY:
+        if cat_ids:
+            return any(cid in f_ids for cid in cat_ids)
+        if pols:
+            return any(p in f_pols for p in pols)
+        return True
+    if pols and any(p in f_pols for p in pols):
+        return True
+    if cat_ids and any(cid in f_ids for cid in cat_ids):
+        return True
+    return not (pols or cat_ids)
+
+
+def filter_fragments(fragments, flt=None, cats=None):
+    """Отфильтрованный список фрагментов (исходный список не меняется)."""
+    return [fr for fr in (fragments or [])
+            if fragment_matches_filter(fr, flt, cats)]
+
+
+def filter_stats_text(fragments, flt=None, cats=None):
+    """Легенда текущего просмотра: «Текущий просмотр: …» + категории с
+    количеством. Пустой результат — понятное сообщение."""
+    flt = flt or {}
+    mode = str(flt.get("mode") or VIEW_FILTER_ALL).strip().lower()
+    chosen = filter_fragments(fragments, flt, cats)
+    if not chosen:
+        return ("Для выбранного фильтра фрагменты не найдены.\n"
+                "Разметка текста не изменена.")
+    names = {}
+    for fr in chosen:
+        for nm in (fr.get("category_names") or []):
+            names[nm] = names.get(nm, 0) + 1
+    if mode in VIEW_FILTER_LABELS:
+        title = VIEW_FILTER_LABELS[mode]
+    elif flt.get("category_ids"):
+        title = ", ".join(flt["category_ids"])
+    else:
+        title = "Все маркеры"
+    lines = ["Текущий просмотр: %s" % title, ""]
+    for nm, cnt in sorted(names.items(), key=lambda kv: (-kv[1], kv[0])):
+        lines.append("%s — %d" % (nm, cnt))
+    return "\n".join(lines)
+
+
+def matches_list_text(fragments, flt=None, cats=None):
+    """Список совпадений для окна «Показать список совпадений»."""
+    chosen = filter_fragments(fragments, flt, cats)
+    if not chosen:
+        return ["Для выбранного фильтра фрагменты не найдены.",
+                "Разметка текста не изменена."]
+    out = []
+    for n, fr in enumerate(chosen, start=1):
+        out.append("%d. «%s»" % (n, fr.get("text") or ""))
+        out.append("   Категории: %s" % ", ".join(
+            fr.get("category_names") or ["?"]))
+        pols = fr.get("polarities") or []
+        if pols:
+            out.append("   Типы: %s" % ", ".join(
+                POLARITY_LABELS.get(normalize_polarity(p), p) for p in pols))
+        out.append("   Источник: %s" % (
+            "Автоанализ" if str(fr.get("source") or "") == "auto"
+            else "Ручная разметка"))
+        out.append("   Позиция: %s–%s" % (fr.get("start", 0), fr.get("end", 0)))
+    return out
+
+
+# --- формула оценки с положительными маркерами --------------------------
+
+def score_components(facts):
+    """Составные части оценки (задача 14).
+
+    Возвращает словарь:
+      base_score         — 10 (исходная база шкалы 1..10);
+      negative_score     — штраф за негативные маркеры (min 5);
+      positive_score     — надбавка за положительные (min MAX_POSITIVE_BOOST);
+      neutral_adjustment — 0 (нейтральные маркеры на оценку не влияют);
+      repeat_penalty     — штраф за повторы словоформ (как в старой формуле);
+      density_*          — взвешенная плотность на 100 слов;
+      raw                — итог до округления.
+
+    ОБРАТНАЯ СОВМЕСТИМОСТЬ: если положительных маркеров нет и все веса
+    равны 1.0, результат совпадает со старой формулой
+        10 − min(5, 0.5×метки_на_100_слов) − min(3, 10×доля_повторов)."""
+    words = float((facts or {}).get("words") or 0)
+    comp = {
+        "base_score": 10.0,
+        "negative_score": 0.0,
+        "positive_score": 0.0,
+        "neutral_adjustment": 0.0,
+        "repeat_penalty": 0.0,
+        "density_negative": 0.0,
+        "density_positive": 0.0,
+        "raw": None,
+        "weights": {},
+    }
+    if words <= 0:
+        return comp
+    neg = pos = 0.0
+    all_unit_weights = True
+    for c in ((facts or {}).get("cats") or []):
+        pol = normalize_polarity(c.get("polarity"))
+        if not c.get("enabled_for_score", True):
+            continue
+        w = float(c.get("weight", DEFAULT_WEIGHT_BY_POLARITY.get(pol, 1.0)))
+        if abs(w - 1.0) > 1e-9:
+            all_unit_weights = False
+        # количество: слова категории (как в старой формуле), иначе фрагменты
+        n = c.get("word_count")
+        if n is None:
+            n = c.get("count", 0)
+        if pol == POLARITY_POSITIVE:
+            pos += abs(w) * float(n)
+            comp["weights"][c.get("id") or c.get("name") or "?"] = {
+                "polarity": pol, "weight": w,
+                "count": int(c.get("count", 0)),
+                "contribution": abs(w) * float(n),
+            }
+        elif pol == POLARITY_NEGATIVE:
+            neg += abs(w) * float(n)
+            comp["weights"][c.get("id") or c.get("name") or "?"] = {
+                "polarity": pol, "weight": w,
+                "count": int(c.get("count", 0)),
+                "contribution": -abs(w) * float(n),
+            }
+    # ОБРАТНАЯ СОВМЕСТИМОСТЬ: при весах 1.0 и только негативных метках
+    # штраф считается ровно как в старой формуле — по marks_total (число
+    # отмеченных слов, а не пар слово-категория).
+    marks_total = float((facts or {}).get("marks_total") or 0)
+    if all_unit_weights and pos == 0.0 and marks_total and neg > marks_total:
+        neg = marks_total
+    comp["density_negative"] = neg / words * 100.0
+    comp["density_positive"] = pos / words * 100.0
+    comp["negative_score"] = min(5.0, 0.5 * comp["density_negative"])
+    comp["positive_score"] = min(MAX_POSITIVE_BOOST,
+                                 0.5 * comp["density_positive"])
+    uniq = float((facts or {}).get("uniq") or 0)
+    repeat_share = (words - uniq) / words
+    comp["repeat_penalty"] = min(3.0, 10.0 * repeat_share)
+    comp["raw"] = (comp["base_score"] + comp["positive_score"]
+                   - comp["negative_score"] - comp["repeat_penalty"]
+                   + comp["neutral_adjustment"])
+    return comp
+
+
+def review_score(facts, min_words=20):
+    """Оценка 1..10 по формуле с положительными маркерами (задача 14).
+
+    score = 10 + positive_score − negative_score − repeat_penalty;
+    positive_score = min(5, 0.5 × взвешенная плотность положительных);
+    negative_score = min(5, 0.5 × взвешенная плотность негативных);
+    repeat_penalty = min(3, 10 × доля повторов) — как в старой формуле.
+
+    Без положительных маркеров и с весом 1.0 результат совпадает со старой
+    формулой. Объём меньше min_words слов — оценка не выводится (None)."""
+    if not facts or facts.get("words", 0) < min_words:
+        return None
+    comp = score_components(facts)
+    if comp["raw"] is None:
+        return None
+    return max(1, min(10, int(round(comp["raw"]))))
