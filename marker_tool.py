@@ -1584,6 +1584,10 @@ class App:
         self.var_dataset_dir = tk.StringVar(
             value=str(st.get("dataset_dir") or DEFAULT_DATASET_DIR))
         self.var_tray = tk.BooleanVar(value=bool(st.get("tray", False)))
+        # Автоматически добавлять размеченные фрагменты в активную базу
+        # маркеров (без дубликатов, в категорию разметки). По умолчанию ВКЛ.
+        self.var_auto_add_fragments = tk.BooleanVar(
+            value=bool(st.get("auto_add_fragments", True)))
         self.custom_verdicts = [str(x) for x in (st.get("custom_verdicts") or [])
                                 if str(x).strip()]
         self.last_title = str(st.get("last_title") or "")
@@ -1694,6 +1698,12 @@ class App:
         self._mb_nav_label = None
         self._mb_index_dirty = False
         self._mb_last_export_report = None
+        self._mb_tooltip = None
+        self.mb_src_list = None
+        self.mb_src_entries = []
+        self.mb_src_info = None
+        self.current_dataset_id = None
+        self._mb_stats_filter = "Все"
 
         self._build()
         self._apply_alpha()
@@ -1726,7 +1736,36 @@ class App:
             base.sync_from_disk()  # переименования папок и drop-файлы на диске
         except Exception:
             pass
+        self._mb_sync_cat_ids(base)
         return base
+
+    def _mb_sync_cat_ids(self, base):
+        """У каждой категории станка (self.cats) появляется стабильный
+        category_id базы маркеров (по id, иначе по имени). Разметка ссылается
+        на category_id, а не только на отображаемое имя (ТЗ раздел 14):
+        переименование категории не рвёт связи со фрагментами и отчётами."""
+        if base is None:
+            return
+        changed = False
+        for c in self.cats:
+            cat = base.get_category(c.get("id")) if c.get("id") else None
+            if cat is None:
+                cat = base.find_category_by_name(c.get("name", ""))
+            if cat is None:
+                try:
+                    cat = base.add_category(c.get("name", "Без имени"),
+                                            c.get("color", "#CCCCCC"),
+                                            cat_id=c.get("id"))
+                except Exception:
+                    continue
+            if cat is not None and c.get("id") != cat.get("id"):
+                c["id"] = cat.get("id")
+                changed = True
+        if changed:
+            try:
+                self._save_settings()
+            except Exception:
+                pass
 
     def _ensure_dataset(self, st):
         """Активный датасет: «default» связывается с data/labeled (данные НЕ
@@ -1766,6 +1805,7 @@ class App:
             "crafted_by": self.var_crafted_by.get(),
             "dataset_dir": self.var_dataset_dir.get(),
             "tray": bool(self.var_tray.get()),
+            "auto_add_fragments": bool(self.var_auto_add_fragments.get()),
             "custom_verdicts": self.custom_verdicts,
             "last_title": self.last_title,
             "last_author": self.last_author,
@@ -2412,6 +2452,79 @@ class App:
         self._save_settings()
         self._refresh_categories()
 
+    def _mb_after_markup_saved(self):
+        """После сохранения разметки/отчёта: если включена настройка
+        «Добавлять новые фрагменты в активную базу автоматически» —
+        добавить размеченные фрагменты в базу маркеров и обновить индекс."""
+        try:
+            if self.var_auto_add_fragments.get():
+                self._mb_save_marked_fragments()
+        except Exception:
+            pass
+
+    def _mb_save_marked_fragments(self, silent=False):
+        """Сохранить размеченные фрагменты текущего текста в активную базу
+        маркеров. Категория берётся по стабильному category_id (при его
+        отсутствии — по имени; категория создаётся), фрагмент — исходный
+        текст размеченного диапазона. Дубликаты не создаются (дедуп базы:
+        category_id + normalized). Возвращает {"added": N, "skipped": M}."""
+        if self.mb_base is None or not self.marks or not self.words:
+            return {"added": 0, "skipped": 0}
+        text = self.text.get("1.0", "end-1c")
+        try:
+            groups = marked_groups(text, self.words, self.spans,
+                                   self.marks, self.cats)
+        except Exception:
+            groups = []
+        added = skipped = 0
+        for g in groups:
+            frag_text = (g.get("text") or "").strip()
+            if not frag_text:
+                continue
+            for ci in (g.get("cats") or [g.get("cat")]):
+                if not isinstance(ci, int) or not (0 <= ci < len(self.cats)):
+                    continue
+                cat = self.cats[ci]
+                base_cat = (self.mb_base.get_category(cat.get("id"))
+                            if cat.get("id") else None)
+                if base_cat is None:
+                    base_cat = self.mb_base.find_category_by_name(
+                        cat.get("name", ""))
+                if base_cat is None:
+                    try:
+                        base_cat = self.mb_base.add_category(
+                            cat.get("name", "Без имени"),
+                            cat.get("color", "#CCCCCC"), cat_id=cat.get("id"))
+                    except Exception:
+                        continue
+                if base_cat is None:
+                    continue
+                if not cat.get("id"):
+                    cat["id"] = base_cat["id"]  # стабильный ID и в станке
+                res = self.mb_base.add_fragment(base_cat["id"], frag_text,
+                                                source="markup")
+                if res:
+                    added += 1
+                else:
+                    skipped += 1
+        if added:
+            self._mb_mark_index_dirty()
+            try:
+                self._mb_index_ensure_fresh()
+            except Exception:
+                pass
+            try:
+                self._mb_refresh_all()
+            except Exception:
+                pass
+        if not silent and (added or skipped):
+            try:
+                self._flash_status("В базу маркеров: +%d фрагм., дублей %d"
+                                   % (added, skipped))
+            except Exception:
+                pass
+        return {"added": added, "skipped": skipped}
+
     def _mb_mirror_new_category(self, cat):
         """Создать категорию в активной базе маркеров с тем же ID."""
         if self.mb_base is None:
@@ -2926,6 +3039,7 @@ class App:
             self.current_verdict = verdict
             upsert_label(name, verdict)
             self._collect_phrases()
+            self._mb_after_markup_saved()
             save_marks(name, self.marks, self.pairs)
             self._flash_status("Сохранено: %s → %s" % (name, verdict))
             self._update_counters()
@@ -2942,6 +3056,7 @@ class App:
             self.current_verdict = verdict
             upsert_label(name, verdict)
         self._collect_phrases()
+        self._mb_after_markup_saved()
         save_marks(name, self.marks, self.pairs)
         self._flash_status("Разметка сохранена: %s" % name)
         self._update_queue_label()
@@ -3679,6 +3794,39 @@ class App:
         self.mb_ds_view = tk.Text(mid, wrap="word", font=self._text_font())
         self.mb_ds_view.pack(side="left", fill="both", expand=True, padx=6)
 
+        # --- раздел «Источники текстов» (несколько источников в датасете)
+        src_box = tk.LabelFrame(parent, text="Источники текстов")
+        src_box.pack(fill="x", padx=6, pady=4)
+        self.mb_src_info = tk.Label(src_box, text="", anchor="w", justify="left")
+        self.mb_src_info.pack(fill="x", padx=4, pady=(2, 0))
+        srow = tk.Frame(src_box)
+        srow.pack(fill="x", padx=4, pady=2)
+        self.mb_src_list = tk.Listbox(srow, height=5, exportselection=False,
+                                      font=self._list_font())
+        self.mb_src_list.pack(side="left", fill="both", expand=True)
+        self.mb_src_list.bind("<<ListboxSelect>>", lambda e: self._mb_src_on_select())
+        sbtn = tk.Frame(srow)
+        sbtn.pack(side="left", fill="y", padx=(6, 0))
+        for txt, cmd in (
+                ("Добавить источник…", self._mb_src_add_folder),
+                ("Добавить папку…", self._mb_src_add_folder),
+                ("Добавить файлы…", self._mb_src_add_files),
+                ("Подключить JSONL…", lambda: self._mb_src_add_file_kind("jsonl")),
+                ("Подключить CSV…", lambda: self._mb_src_add_file_kind("csv")),
+                ("Подключить SQLite…", lambda: self._mb_src_add_file_kind("sqlite"))):
+            tk.Button(sbtn, text=txt, command=cmd).pack(fill="x", pady=1)
+        sbtn2 = tk.Frame(srow)
+        sbtn2.pack(side="left", fill="y", padx=(6, 0))
+        for txt, cmd in (
+                ("Изменить источник…", self._mb_src_edit),
+                ("Включить/выключить", self._mb_src_toggle),
+                ("Удалить подключение", self._mb_src_remove),
+                ("Открыть папку", self._mb_src_open_folder),
+                ("Сканировать источник", self._mb_src_scan),
+                ("Переиндексировать выбранный", self._mb_src_reindex),
+                ("Переиндексировать все", self._mb_src_reindex_all)):
+            tk.Button(sbtn2, text=txt, command=cmd).pack(fill="x", pady=1)
+
         # --- раздел «Обучение/Экспорт»
         exp = tk.LabelFrame(parent, text="Обучение / Экспорт")
         exp.pack(fill="x", padx=6, pady=4)
@@ -3765,6 +3913,272 @@ class App:
                         self.mb_tr_cat.set("все")
             except Exception:
                 pass
+        try:
+            self._mb_src_fill()
+        except Exception:
+            pass
+
+    # --- источники текстов (DatasetSource) --------------------------------
+
+    def _mb_plural_works(self, n):
+        """«1 произведение / 2 произведения / 5 произведений»."""
+        if n % 10 == 1 and n % 100 != 11:
+            w = "произведение"
+        elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+            w = "произведения"
+        else:
+            w = "произведений"
+        return "%d %s" % (n, w)
+
+    def _mb_src_fill(self):
+        """Список источников активного датасета: ☑/☐, имя, произведений."""
+        lb = self.mb_src_list
+        if lb is None:
+            return
+        try:
+            if not lb.winfo_exists():
+                return
+        except Exception:
+            return
+        lb.delete(0, "end")
+        self.mb_src_entries = []
+        if self.mb_dataset is None:
+            if self.mb_src_info is not None:
+                self.mb_src_info.config(text="Активный датасет не выбран.")
+            return
+        srcs = self.mb_dataset.sources()
+        self.mb_src_entries = srcs
+        enabled = 0
+        total = 0
+        for s in srcs:
+            on = bool(s.get("enabled", True))
+            if on:
+                enabled += 1
+            try:
+                n = len(self.mb_dataset.texts(source_ids=[s.get("id")]))
+            except Exception:
+                n = 0
+            total += n
+            lb.insert("end", "%s %s — %s [%s]" % (
+                "☑" if on else "☐", s.get("name", "?"),
+                self._mb_plural_works(n), s.get("kind", "folder")))
+        stale = "нет"
+        if self.mb_base is not None:
+            try:
+                stale = ("устарел" if self.mb_dataset.index_is_stale(self.mb_base)
+                         else "актуален")
+            except Exception:
+                stale = "?"
+        if self.mb_src_info is not None:
+            self.mb_src_info.config(text=(
+                "Текущий датасет: %s · Источники: %d из %d · "
+                "Произведений: %d · Индекс: %s" % (
+                    self.mb_dataset.meta.get("name", "?"), enabled, len(srcs),
+                    total, stale)))
+
+    def _mb_src_on_select(self):
+        """Выделение источника — фильтр счётчиков (ТЗ раздел 11): счётчики
+        категорий и фрагментов пересчитываются по выбранным источникам."""
+        try:
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
+        except Exception:
+            pass
+
+    def _mb_src_by_sel(self):
+        lb = self.mb_src_list
+        if lb is None:
+            return None
+        try:
+            pos = lb.curselection()
+        except Exception:
+            return None
+        if not pos or pos[0] >= len(self.mb_src_entries):
+            return None
+        return self.mb_src_entries[pos[0]]
+
+    def _mb_src_add_folder(self):
+        if self.mb_dataset is None:
+            messagebox.showinfo("Источники", "Сначала выберите датасет.",
+                                parent=self.root)
+            return
+        path = filedialog.askdirectory(title="Папка с текстами (.txt)",
+                                       parent=self.root)
+        if not path:
+            return
+        try:
+            src = self.mb_dataset.add_source(Path(path).name or "Папка",
+                                             path, kind="folder")
+            self._mb_mark_index_dirty()
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._flash_status("Источник добавлен: %s" % src.get("name"))
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+
+    def _mb_src_add_files(self):
+        if self.mb_dataset is None:
+            messagebox.showinfo("Источники", "Сначала выберите датасет.",
+                                parent=self.root)
+            return
+        paths = filedialog.askopenfilenames(
+            title="Файлы текстов",
+            filetypes=[("Тексты", "*.txt"), ("Все файлы", "*.*")],
+            parent=self.root)
+        if not paths:
+            return
+        added = 0
+        try:
+            for p in paths:
+                self.mb_dataset.add_source(Path(p).stem, p, kind="txt")
+                added += 1
+            self._mb_mark_index_dirty()
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._flash_status("Источников добавлено: %d" % added)
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+
+    def _mb_src_add_file_kind(self, kind):
+        """Подключить файл-источник (jsonl/csv/sqlite): тексты извлекаются
+        в texts/imported/<source_id>/ (исходный файл не изменяется)."""
+        if self.mb_dataset is None:
+            messagebox.showinfo("Источники", "Сначала выберите датасет.",
+                                parent=self.root)
+            return
+        flt = {"jsonl": ("JSONL", "*.jsonl"), "csv": ("CSV", "*.csv"),
+               "sqlite": ("SQLite", "*.sqlite *.db")}.get(kind,
+                                                          ("Все файлы", "*.*"))
+        path = filedialog.askopenfilename(title="Файл %s" % kind.upper(),
+                                          filetypes=[flt, ("Все файлы", "*.*")],
+                                          parent=self.root)
+        if not path:
+            return
+        try:
+            src = self.mb_dataset.add_source(Path(path).stem, path, kind=kind)
+            self._mb_mark_index_dirty()
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._flash_status("Источник %s: текстов %s" % (
+                kind.upper(), src.get("imported_count", 0)))
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+
+    def _mb_src_edit(self):
+        src = self._mb_src_by_sel()
+        if src is None or self.mb_dataset is None:
+            return
+        name = simpledialog.askstring("Источник", "Название:",
+                                      initialvalue=src.get("name", ""),
+                                      parent=self.root)
+        if not name or not name.strip():
+            return
+        label = simpledialog.askstring(
+            "Источник", "Метка (необязательно):",
+            initialvalue=src.get("label", ""), parent=self.root)
+        vd = simpledialog.askstring(
+            "Источник", "Вердикт по умолчанию (%s):" % ", ".join(VERDICTS),
+            initialvalue=src.get("default_verdict", "на разбор"),
+            parent=self.root)
+        if vd not in VERDICTS:
+            vd = src.get("default_verdict", "на разбор")
+        try:
+            self.mb_dataset.update_source(src["id"], name=name.strip(),
+                                          label=(label or "").strip(),
+                                          default_verdict=vd)
+            self._mb_mark_index_dirty()
+            self._mb_fill_datasets()
+            self._flash_status("Источник изменён: %s" % name.strip())
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+
+    def _mb_src_toggle(self):
+        """Включить/выключить источник: выключенный не участвует в
+        статистике, данные и индекс сохраняются."""
+        src = self._mb_src_by_sel()
+        if src is None or self.mb_dataset is None:
+            return
+        new_state = not bool(src.get("enabled", True))
+        try:
+            self.mb_dataset.set_source_enabled(src["id"], new_state)
+            self._mb_mark_index_dirty()
+            self._mb_index_dirty = True
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
+            self._flash_status("Источник «%s»: %s" % (
+                src.get("name"), "включён" if new_state else "выключен"))
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+
+    def _mb_src_remove(self):
+        """Удалить ПОДКЛЮЧЕНИЕ источника — файлы на диске не удаляются."""
+        src = self._mb_src_by_sel()
+        if src is None or self.mb_dataset is None:
+            return
+        if not messagebox.askyesno(
+                "Удалить подключение",
+                "Удалить подключение источника «%s»?\n"
+                "Файлы на диске НЕ удаляются." % src.get("name"),
+                parent=self.root):
+            return
+        try:
+            self.mb_dataset.remove_source(src["id"])
+            self._mb_mark_index_dirty()
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._flash_status("Подключение удалено: %s" % src.get("name"))
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+
+    def _mb_src_scan(self):
+        """Прочитать источник заново (для файловых — переимпорт при
+        изменении исходного файла)."""
+        src = self._mb_src_by_sel()
+        if src is None or self.mb_dataset is None:
+            return
+        try:
+            rep = self.mb_dataset.scan_source(src["id"])
+            self._mb_mark_index_dirty()
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._flash_status("Источник «%s»: %d произведений" % (
+                src.get("name"), rep.get("texts", 0)))
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+
+    def _mb_src_reindex(self):
+        """Переиндексировать только выбранный источник (записи остальных
+        источников в индексе сохраняются)."""
+        src = self._mb_src_by_sel()
+        if src is None or self.mb_dataset is None or self.mb_base is None:
+            return
+        try:
+            rep = self.mb_dataset.build_index(self.mb_base,
+                                              source_ids=[src["id"]])
+            self._mb_index_dirty = False
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
+            self._flash_status("Источник «%s» переиндексирован: записей %d"
+                               % (src.get("name"), rep["records"]))
+        except Exception as exc:
+            messagebox.showerror("Индекс", str(exc), parent=self.root)
+
+    def _mb_src_reindex_all(self):
+        self._mb_rebuild_index()
+
+    def _mb_src_open_folder(self):
+        src = self._mb_src_by_sel()
+        if src is None:
+            return
+        path = Path(str(src.get("imported_dir") or src.get("path") or ""))
+        if path.is_file():
+            path = path.parent
+        try:
+            os.startfile(str(path))
+        except Exception as exc:
+            messagebox.showerror("Открыть папку", str(exc), parent=self.root)
 
     def _mb_select_dataset(self):
         if self.mb_ds_list is None:
@@ -3776,8 +4190,11 @@ class App:
         root = Path(meta.get("_dir") or (DATASETS_DIR / meta.get("id", "")))
         try:
             self.mb_dataset = mb.DatasetStore(root)
+            self._mb_index_dirty = True
             self._save_settings()
             self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
             self._flash_status("Активный датасет: %s" % meta.get("name"))
         except Exception as exc:
             self._flash_status("Ошибка выбора датасета: %s" % exc)
@@ -3880,6 +4297,7 @@ class App:
             self._flash_status("Индекс: записей %d, произведений %d"
                                % (rep["records"], rep["texts"]))
             self._mb_fill_datasets()
+            self._mb_fill_categories()
             self._mb_fill_fragments()
         except Exception as exc:
             messagebox.showerror("Индекс", "Ошибка пересборки: %s" % exc,
@@ -4064,10 +4482,14 @@ class App:
         tk.Entry(srow, textvariable=self.mb_cat_search_var, width=20).pack(side="left")
         tk.Button(srow, text="Найти", command=self._mb_fill_categories).pack(side="left", padx=2)
 
-        self.mb_cat_list = tk.Listbox(left, width=30, exportselection=False,
-                                      font=self._list_font())
-        self.mb_cat_list.pack(fill="y", expand=True, pady=2)
-        self.mb_cat_list.bind("<<ListboxSelect>>", lambda e: self._mb_select_cat())
+        # дерево: категории (с раздельными счётчиками) → фрагменты
+        self.mb_cat_list = ttk.Treeview(left, show="tree", height=16,
+                                        selectmode="browse")
+        self.mb_cat_list.column("#0", width=280)
+        self.mb_cat_list.pack(fill="both", expand=True, pady=2)
+        self.mb_cat_list.bind("<ButtonRelease-1>", self._mb_cat_tree_click)
+        self.mb_cat_list.bind("<Motion>", self._mb_cat_tree_motion)
+        self.mb_cat_list.bind("<Leave>", lambda e: self._mb_tooltip_hide())
         crow = tk.Frame(left)
         crow.pack(fill="x")
         tk.Button(crow, text="Новая…", command=self._mb_new_category_base).pack(side="left")
@@ -4093,6 +4515,16 @@ class App:
         mid = tk.Frame(parent)
         mid.pack(side="left", fill="both", expand=True, padx=4, pady=4)
         tk.Label(mid, text="Фрагменты категории:").pack(anchor="w")
+        uprow = tk.Frame(mid)
+        uprow.pack(fill="x", pady=(2, 0))
+        tk.Button(uprow, text="Сохранить фрагменты в базу",
+                  command=self._mb_save_marked_fragments).pack(side="left")
+        tk.Button(uprow, text="Обновить индекс",
+                  command=self._mb_rebuild_index).pack(side="left", padx=2)
+        tk.Button(uprow, text="Обновить статистику",
+                  command=self._mb_refresh_all).pack(side="left", padx=2)
+        tk.Button(uprow, text="Обновить всё",
+                  command=self._mb_refresh_everything).pack(side="left", padx=2)
         srow2 = tk.Frame(mid)
         srow2.pack(fill="x")
         self.mb_frag_search_var = tk.StringVar(value="")
@@ -4121,6 +4553,8 @@ class App:
         self.mb_frag_list.pack(fill="both", expand=True, pady=2)
         self.mb_frag_list.bind("<<ListboxSelect>>", lambda e: self._mb_select_frag())
         self.mb_frag_list.bind("<Double-Button-1>", lambda e: self._mb_open_frag_stats())
+        self.mb_frag_list.bind("<Motion>", self._mb_frag_list_motion)
+        self.mb_frag_list.bind("<Leave>", lambda e: self._mb_tooltip_hide())
         frow2 = tk.Frame(mid)
         frow2.pack(fill="x")
         tk.Button(frow2, text="Добавить…", command=self._mb_add_fragment).pack(side="left")
@@ -4266,11 +4700,78 @@ class App:
     def _mb_cat_by_sel(self):
         if self.mb_base is None or self.mb_cat_list is None:
             return None
-        pos = self.mb_cat_list.curselection()
-        if not pos or pos[0] >= len(getattr(self, "mb_cat_entries", [])):
+        try:
+            sel = self.mb_cat_list.selection()
+        except Exception:
+            sel = ()
+        if sel:
+            iid = sel[0]
+            if iid.startswith("cat:"):
+                return self.mb_base.get_category(iid[4:])
+            if iid.startswith("frag:"):
+                f = self._mb_find_fragment_any(iid[5:])
+                if f is not None:
+                    return self.mb_base.get_category(f.get("category_id"))
+        if self.mb_cat_sel:
+            return self.mb_base.get_category(self.mb_cat_sel)
+        return None
+
+    def _mb_index_ready(self):
+        """Индекс вхождений построен (файл есть и непустой/не устарел)."""
+        if self.mb_dataset is None:
+            return False
+        try:
+            return self.mb_dataset.index_file.exists()
+        except Exception:
+            return False
+
+    def _mb_active_source_ids(self):
+        """Фильтр источников: если в списке «Источники текстов» что-то
+        выделено — считаем только по этим источникам; иначе None (все
+        включённые источники активного датасета)."""
+        lb = getattr(self, "mb_src_list", None)
+        if lb is None or self.mb_dataset is None:
             return None
-        cat_id = self.mb_cat_entries[pos[0]]["id"]
-        return self.mb_base.get_category(cat_id)
+        try:
+            if not lb.winfo_exists():
+                return None
+            pos = lb.curselection()
+        except Exception:
+            return None
+        if not pos:
+            return None
+        entries = getattr(self, "mb_src_entries", [])
+        ids = [entries[i].get("id") for i in pos
+               if 0 <= i < len(entries)]
+        return [i for i in ids if i] or None
+
+    def _mb_category_usage(self):
+        """{cat_id: {fragment_count, fragment_usage_count, occurrence_count,
+        works_count}} — раздельные величины (ТЗ раздел 2). fragment_count
+        всегда из БАЗЫ маркеров, usage — из индекса активного датасета."""
+        out = {}
+        if self.mb_base is None:
+            return out
+        if self.mb_dataset is None:
+            for cat in self.mb_base.categories():
+                act = [f for f in self.mb_base.fragments(cat["id"])
+                       if f.get("active", True)]
+                out[cat["id"]] = {"fragment_count": len(act),
+                                  "fragment_usage_count": 0,
+                                  "occurrence_count": 0, "works_count": 0}
+            return out
+        try:
+            self._mb_index_ensure_fresh()
+            return self.mb_dataset.category_usage(
+                self.mb_base, source_ids=self._mb_active_source_ids())
+        except Exception:
+            for cat in self.mb_base.categories():
+                act = [f for f in self.mb_base.fragments(cat["id"])
+                       if f.get("active", True)]
+                out[cat["id"]] = {"fragment_count": len(act),
+                                  "fragment_usage_count": 0,
+                                  "occurrence_count": 0, "works_count": 0}
+            return out
 
     def _mb_fill_categories(self):
         if self.mb_cat_list is None or self.mb_base is None:
@@ -4280,13 +4781,18 @@ class App:
                 return
         except Exception:
             return
-        self.mb_cat_list.delete(0, "end")
+        try:
+            self.mb_cat_list.delete(*self.mb_cat_list.get_children())
+        except Exception:
+            pass
         filt = self.mb_cat_filter_var.get() if self.mb_cat_filter_var \
             else self.mb_cat_filter
         query = mb.normalize_fragment(
             self.mb_cat_search_var.get() if self.mb_cat_search_var else "")
         self.mb_cat_entries = []
-        counts = self._mb_index_counts()
+        usage_map = self._mb_usage_map()
+        cu = self._mb_category_usage()
+        index_ready = self._mb_index_ready()
         for cat in self.mb_base.categories():
             archived = bool(cat.get("archived")) or not cat.get("active", True)
             if filt == "активные" and archived:
@@ -4295,30 +4801,48 @@ class App:
                 continue
             if query and query not in mb.normalize_fragment(cat.get("name", "")):
                 continue
-            frags = self.mb_base.fragments(cat["id"])
-            act = [f for f in frags if f.get("active", True)]
-            used = sum(counts.get(f.get("id"), (0, 0))[0] for f in act)
-            self.mb_cat_list.insert("end", "%s [%d фрагм.%s]" % (
-                cat.get("name", "?"), len(act),
-                ", %d совп." % used if used else ""))
+            info = cu.get(cat["id"]) or {}
+            frag_count = int(info.get("fragment_count", 0))
+            if index_ready:
+                label = "%s — %d фрагм. · %d исп. · %d произв." % (
+                    cat.get("name", "?"), frag_count,
+                    int(info.get("occurrence_count", 0)),
+                    int(info.get("works_count", 0)))
+            else:
+                label = "%s — %d фрагм. · индекс не обновлён" % (
+                    cat.get("name", "?"), frag_count)
+            if archived:
+                label = "[архив] " + label
+            iid = "cat:" + cat["id"]
+            self.mb_cat_list.insert("", "end", iid=iid, text=label,
+                                    open=(cat["id"] == self.mb_cat_sel))
             self.mb_cat_entries.append(cat)
-            try:
-                self.mb_cat_list.itemconfig("end", fg=cat.get("color") or "#000000")
-            except Exception:
-                pass
-        # выбранная категория — первая видимая (или прежняя, если видна)
+            # дети: ВСЕ активные фрагменты категории (нулевые не скрываются)
+            frags = [f for f in self.mb_base.fragments(cat["id"])
+                     if f.get("active", True)]
+            for f in frags[:500]:
+                self.mb_cat_list.insert(iid, "end", iid="frag:" + str(f.get("id")),
+                                        text=self._mb_frag_line(f, index_ready,
+                                                                usage_map))
+            if len(frags) > 500:
+                self.mb_cat_list.insert(iid, "end",
+                                        text="… ещё %d фрагментов" % (len(frags) - 500))
+        # выбранная категория — прежняя, если видна, иначе первая
         cur = None
         if self.mb_cat_sel:
-            for i, c in enumerate(self.mb_cat_entries):
+            for c in self.mb_cat_entries:
                 if c["id"] == self.mb_cat_sel:
-                    cur = i
+                    cur = c["id"]
                     break
         if cur is None and self.mb_cat_entries:
-            cur = 0
+            cur = self.mb_cat_entries[0]["id"]
         if cur is not None:
-            self.mb_cat_list.selection_set(cur)
-            self.mb_cat_list.activate(cur)
-            self.mb_cat_sel = self.mb_cat_entries[cur]["id"]
+            self.mb_cat_sel = cur
+            try:
+                self.mb_cat_list.selection_set("cat:" + cur)
+                self.mb_cat_list.item("cat:" + cur, open=True)
+            except Exception:
+                pass
         else:
             self.mb_cat_sel = None
         self._mb_fill_fragments()
@@ -4328,6 +4852,181 @@ class App:
         self.mb_cat_sel = cat["id"] if cat else None
         self.mb_frag_sel = None
         self._mb_fill_fragments()
+
+    def _mb_usage_map(self):
+        """fragment_id -> usage (ТЗ раздел 5) по активным источникам.
+        Вычисляется один раз на отрисовку списка (не на каждый фрагмент)."""
+        if self.mb_dataset is None:
+            return {}
+        try:
+            self._mb_index_ensure_fresh()
+            return self.mb_dataset.fragment_usage_map(
+                source_ids=self._mb_active_source_ids())
+        except Exception:
+            return {}
+
+    def _mb_frag_line(self, f, index_ready=True, usage_map=None):
+        """Строка фрагмента для дерева/списка (ТЗ разделы 4, 15)."""
+        if usage_map is None:
+            usage_map = self._mb_usage_map()
+        usage = (usage_map or {}).get(f.get("id")) or {}
+        total = int(usage.get("total_occurrences", 0))
+        works = int(usage.get("works_count", 0))
+        kind = "ф" if f.get("kind") == "phrase" else "с"
+        if index_ready:
+            tail = (" · %d исп. · %d произв." % (total, works)
+                    if total else " · не найден")
+        else:
+            tail = ""
+        return "[%s] %s%s" % (kind, f.get("text"), tail)
+
+    def _mb_find_fragment_any(self, frag_id):
+        """Найти фрагмент по id в любой категории активной базы."""
+        if self.mb_base is None or not frag_id:
+            return None
+        for cat in self.mb_base.categories():
+            for f in self.mb_base.fragments(cat["id"]):
+                if f.get("id") == frag_id:
+                    return f
+        return None
+
+    def _mb_cat_tree_click(self, event=None):
+        """Клик по дереву: категория — выбрать/раскрыть (повторный клик —
+        свернуть); фрагмент — открыть окно «Использование фрагмента».
+        Поле поиска не очищается (ТЗ раздел 4)."""
+        if self.mb_cat_list is None or self.mb_base is None:
+            return
+        iid = None
+        if event is not None:
+            try:
+                iid = self.mb_cat_list.identify_row(event.y)
+            except Exception:
+                iid = None
+        if not iid:
+            try:
+                sel = self.mb_cat_list.selection()
+            except Exception:
+                sel = ()
+            iid = sel[0] if sel else None
+        if not iid:
+            return
+        if iid.startswith("cat:"):
+            cat_id = iid[4:]
+            if self.mb_cat_sel == cat_id:
+                # повторный клик — свернуть/раскрыть
+                try:
+                    is_open = bool(self.mb_cat_list.item(iid, "open"))
+                    self.mb_cat_list.item(iid, open=not is_open)
+                except Exception:
+                    pass
+                return
+            self.mb_cat_sel = cat_id
+            self.mb_frag_sel = None
+            try:
+                self.mb_cat_list.item(iid, open=True)
+                self.mb_cat_list.selection_set(iid)
+            except Exception:
+                pass
+            self._mb_fill_fragments()
+        elif iid.startswith("frag:"):
+            f = self._mb_find_fragment_any(iid[5:])
+            if f is None:
+                return
+            self.mb_cat_sel = f.get("category_id") or self.mb_cat_sel
+            self.mb_frag_sel = f.get("id")
+            self._mb_tooltip_hide()
+            self._mb_stats_window(f)
+
+    def _mb_cat_tree_motion(self, event=None):
+        """Наведение на фрагмент в дереве → tooltip со статистикой (ТЗ
+        раздел 6). Наведение не меняет выбранную категорию и текст."""
+        if self.mb_cat_list is None or event is None:
+            return
+        try:
+            iid = self.mb_cat_list.identify_row(event.y)
+        except Exception:
+            iid = None
+        if not iid or not iid.startswith("frag:"):
+            self._mb_tooltip_hide()
+            return
+        f = self._mb_find_fragment_any(iid[5:])
+        if f is None:
+            self._mb_tooltip_hide()
+            return
+        self._mb_tooltip_show(self._mb_frag_tooltip_text(f),
+                              event.x_root, event.y_root)
+
+    def _mb_frag_list_motion(self, event=None):
+        """Tooltip для списка фрагментов центральной панели."""
+        if self.mb_frag_list is None or event is None:
+            return
+        try:
+            idx = self.mb_frag_list.nearest(event.y)
+        except Exception:
+            idx = -1
+        entries = getattr(self, "mb_frag_entries", [])
+        if idx is None or idx < 0 or idx >= len(entries):
+            self._mb_tooltip_hide()
+            return
+        self._mb_tooltip_show(self._mb_frag_tooltip_text(entries[idx]),
+                              event.x_root, event.y_root)
+
+    def _mb_frag_tooltip_text(self, f):
+        """Текст tooltip фрагмента (ТЗ раздел 6)."""
+        cat = (self.mb_base.get_category(f.get("category_id"))
+               if self.mb_base else None) or {}
+        lines = ["Фрагмент: %s" % f.get("text", ""),
+                 "Категория: %s" % cat.get("name", "?")]
+        if not self._mb_index_ready():
+            lines += ["Фрагмент есть в базе.",
+                      "Индекс использования ещё не построен.",
+                      "Нажмите «Обновить индекс»."]
+            return "\n".join(lines)
+        u = (self._mb_usage_map().get(f.get("id")) or {})
+        lines += ["В текущих источниках:",
+                  "Использований: %d" % int(u.get("total_occurrences", 0)),
+                  "Произведений: %d" % int(u.get("works_count", 0)),
+                  "ИИ: %d" % int(u.get("ai_occurrences", 0)),
+                  "Человек: %d" % int(u.get("human_occurrences", 0)),
+                  "На разбор: %d" % int(u.get("review_occurrences", 0))]
+        return "\n".join(lines)
+
+    def _mb_tooltip_show(self, text, x_root, y_root):
+        """Всплывающая подсказка (Toplevel без рамки, не окно)."""
+        self._mb_tooltip_hide()
+        if not text:
+            return
+        try:
+            tip = tk.Toplevel(self.root)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry("+%d+%d" % (int(x_root) + 14, int(y_root) + 14))
+            tk.Label(tip, text=text, justify="left", background="#FFFFE0",
+                     foreground="#000000", relief="solid", borderwidth=1,
+                     padx=6, pady=4).pack()
+            self._mb_tooltip = tip
+        except Exception:
+            self._mb_tooltip = None
+
+    def _mb_tooltip_hide(self):
+        tip = getattr(self, "_mb_tooltip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+            self._mb_tooltip = None
+
+    def _mb_refresh_everything(self):
+        """«Обновить всё»: пересобрать индекс и обновить все панели."""
+        if self.mb_dataset is not None and self.mb_base is not None:
+            try:
+                self.mb_dataset.build_index(self.mb_base)
+                self._mb_index_dirty = False
+            except Exception as exc:
+                messagebox.showerror("Индекс", str(exc), parent=self.root)
+                return
+        self._mb_refresh_all()
+        self._flash_status("Индекс и статистика обновлены")
 
     def _mb_new_category_base(self):
         if self.mb_base is None:
@@ -4496,7 +5195,8 @@ class App:
                 self.mb_frag_count_label.config(text="")
             return
         self._mb_index_ensure_fresh()
-        counts = self._mb_index_counts()
+        usage_map = self._mb_usage_map()
+        index_ready = self._mb_index_ready()
         query = mb.normalize_fragment(
             self.mb_frag_search_var.get() if self.mb_frag_search_var else "")
         exact = bool(self.mb_exact_var.get()) if self.mb_exact_var else False
@@ -4518,23 +5218,27 @@ class App:
         # сортировка
         sort_mode = self.mb_sort_combo.get() if self.mb_sort_combo else "алфавит"
         if sort_mode == "использования":
-            frags.sort(key=lambda f: -counts.get(f.get("id"), (0, 0))[0])
+            frags.sort(key=lambda f: -int(
+                (usage_map.get(f.get("id")) or {}).get("total_occurrences", 0)))
         elif sort_mode == "произведения":
-            frags.sort(key=lambda f: -counts.get(f.get("id"), (0, 0))[1])
+            frags.sort(key=lambda f: -int(
+                (usage_map.get(f.get("id")) or {}).get("works_count", 0)))
         elif sort_mode == "дата правки":
             frags.sort(key=lambda f: f.get("updated_at") or "", reverse=True)
         else:
             frags.sort(key=lambda f: mb.normalize_fragment(f.get("text", "")))
         for f in frags:
-            total, works = counts.get(f.get("id"), (0, 0))
-            suffix = " — %s" % self._mb_plural_uses(total, works) if total else ""
-            kind = "ф" if f.get("kind") == "phrase" else "с"
-            self.mb_frag_list.insert("end", "[%s] %s%s" % (kind, f.get("text"), suffix))
+            # фрагмент НЕ скрывается при нулевом использовании (ТЗ раздел 5)
+            self.mb_frag_list.insert(
+                "end", self._mb_frag_line(f, index_ready, usage_map))
             self.mb_frag_entries.append(f)
         if self.mb_frag_count_label is not None:
+            info = self._mb_category_usage().get(cat["id"]) or {}
             self.mb_frag_count_label.config(
-                text="Категория: %s · фрагментов: %d%s" % (
-                    cat.get("name", "?"), len(frags),
+                text="Категория: %s · фрагментов: %d · использований: %d · произведений: %d%s" % (
+                    cat.get("name", "?"), int(info.get("fragment_count", len(frags))),
+                    int(info.get("occurrence_count", 0)),
+                    int(info.get("works_count", 0)),
                     " · найдено по фильтру" if query else ""))
         cur = None
         if self.mb_frag_sel:
@@ -4736,20 +5440,25 @@ class App:
     # --- окно статистики фрагмента ------------------------------------
 
     def _mb_stats_window(self, f):
+        """Окно «Использование фрагмента» (ТЗ раздел 7): счётчики, разбивка
+        по вердиктам, фильтры Все/ИИ/Человек/На разбор/Пропуск/Другие и
+        кликабельный список произведений (клик по строке открывает текст)."""
         cat = self.mb_base.get_category(f.get("category_id")) if self.mb_base else None
         stats = None
         if self.mb_dataset is not None:
             try:
                 self._mb_index_ensure_fresh()
-                stats = self.mb_dataset.fragment_stats(self.mb_base, f["id"])
+                stats = self.mb_dataset.fragment_stats(
+                    self.mb_base, f["id"],
+                    source_ids=self._mb_active_source_ids())
             except Exception:
                 stats = None
         if stats is None:
             stats = {"total": 0, "works_count": 0,
                      "by_verdict": {v: 0 for v in VERDICTS}, "works": []}
         win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
-        win.title("Статистика: %s" % f.get("text"))
-        win.geometry("560x460")
+        win.title("Использование фрагмента: %s" % f.get("text"))
+        win.geometry("620x500")
         self.mb_stats_win = win
         head = tk.Frame(win)
         head.pack(fill="x", padx=8, pady=4)
@@ -4759,7 +5468,7 @@ class App:
             cat.get("name", "?") if cat else "?",
             "фраза" if f.get("kind") == "phrase" else "слово",
             f.get("source", ""))).pack(anchor="w")
-        tk.Label(head, text="Всего: %d · произведений: %d" % (
+        tk.Label(head, text="Всего совпадений: %d · произведений: %d" % (
             stats["total"], stats["works_count"])).pack(anchor="w")
         bv = stats["by_verdict"]
         tk.Label(head, text="ИИ: %d · человек: %d · на разбор: %d · пропуск: %d" % (
@@ -4768,38 +5477,59 @@ class App:
         if f.get("note"):
             tk.Label(head, text="Заметка: %s" % f.get("note")).pack(anchor="w")
 
-        nb = ttk.Notebook(win)
-        nb.pack(fill="both", expand=True, padx=8, pady=4)
-        self._mb_stats_tabs = {}
-        tabs = [("Все", None)] + [(v, v) for v in VERDICTS]
-        for label, verdict in tabs:
-            frame = tk.Frame(nb)
-            nb.add(frame, text=label)
-            lb = tk.Listbox(frame, exportselection=False, font=self._list_font())
-            lb.pack(fill="both", expand=True)
-            works = [w for w in stats["works"]
-                     if verdict is None or w.get("verdict") == verdict]
-            for w in works:
-                title = Path(w.get("file") or "?").stem
-                lb.insert("end", "%s — %s — %d совпадений" % (
-                    title, w.get("verdict"), w.get("count", 0)))
-            self._mb_stats_tabs[label] = (lb, works)
+        frow = tk.Frame(win)
+        frow.pack(fill="x", padx=8, pady=(2, 0))
+        tk.Label(frow, text="Фильтр:").pack(side="left")
+        v_filter = tk.StringVar(value=self._mb_stats_filter or "Все")
+        opts = ["Все"] + list(VERDICTS) + ["Другие"]
+        cb = ttk.Combobox(frow, textvariable=v_filter, values=opts,
+                          state="readonly", width=12)
+        cb.pack(side="left", padx=4)
+        lb = tk.Listbox(win, exportselection=False, font=self._list_font())
+        lb.pack(fill="both", expand=True, padx=8, pady=4)
+        state = {"works": []}
+
+        def works_for(label):
+            if label == "Все":
+                return list(stats["works"])
+            if label == "Другие":
+                return [w for w in stats["works"]
+                        if w.get("verdict") not in VERDICTS]
+            return [w for w in stats["works"] if w.get("verdict") == label]
+
+        def refill(*_a):
+            self._mb_stats_filter = v_filter.get()
+            lb.delete(0, "end")
+            works = works_for(v_filter.get())
+            state["works"] = works
+            for i, w in enumerate(works, 1):
+                title = w.get("title") or Path(w.get("file") or "?").stem
+                lb.insert("end", "%d. %s — %s — %d совпадений" % (
+                    i, title, w.get("verdict") or "?",
+                    int(w.get("count") or 0)))
+        try:
+            v_filter.trace_add("write", lambda *a: refill())
+        except Exception:
+            pass
+        cb.bind("<<ComboboxSelected>>", lambda e: refill())
+        refill()
 
         def open_work(event=None):
-            sel = nb.select()
-            lb, works = self._mb_stats_tabs.get(sel, (None, []))
-            pos = lb.curselection() if lb else ()
-            if not pos or pos[0] >= len(works):
+            pos = lb.curselection()
+            if not pos or pos[0] >= len(state["works"]):
                 return
-            w = works[pos[0]]
+            w = state["works"][pos[0]]
             self._mb_open_work(w.get("file_path"), w.get("verdict"), f)
-            win.destroy()
-        for label in self._mb_stats_tabs:
-            self._mb_stats_tabs[label][0].bind("<Double-Button-1>", open_work)
-        btn = tk.Button(win, text="Открыть текст", command=open_work)
-        btn.pack(pady=4)
-        win.protocol("WM_DELETE_WINDOW", lambda: setattr(self, "mb_stats_win", None)
-                     or win.destroy())
+        lb.bind("<ButtonRelease-1>", open_work)
+        lb.bind("<Double-Button-1>", open_work)
+        brow = tk.Frame(win)
+        brow.pack(fill="x", padx=8, pady=4)
+        tk.Button(brow, text="Открыть текст", command=open_work).pack(side="left")
+        tk.Button(brow, text="Закрыть", command=win.destroy).pack(side="right")
+        self._mb_stats_state = {"frag": f, "listbox": lb, "state": state,
+                                "filter": v_filter, "refill": refill}
+        win.protocol("WM_DELETE_WINDOW",
+                     lambda: setattr(self, "mb_stats_win", None) or win.destroy())
 
     # --- открытие произведения и подсветка совпадений ------------------
 
@@ -4821,7 +5551,9 @@ class App:
             messagebox.showerror("Открыть текст", str(exc), parent=self.base_win)
             return
         self._load_text(text, path)
-        # вердикт восстанавливаем атрибутом — файл НЕ переносим
+        # текущий dataset_id (ТЗ раздел 8) и вердикт — атрибутом, файл НЕ переносим
+        self.current_dataset_id = (self.mb_dataset.meta.get("id")
+                                   if self.mb_dataset is not None else None)
         self.current_verdict = verdict if verdict in VERDICTS else None
 
         needle = frag.get("normalized") or mb.normalize_fragment(frag.get("text", ""))
@@ -5076,6 +5808,8 @@ class App:
         }
         save_report_record(rec)
         save_report_html(slug, bundle["html"])
+        # отчёт сохранён → фрагменты разметки уходят в активную базу маркеров
+        self._mb_after_markup_saved()
         return rec
 
     def _export_report(self):
@@ -5451,6 +6185,12 @@ class App:
             tk.Label(win, fg="#A05000", anchor="w", text=(
                 "pystray/Pillow не установлены — трей недоступен, галочка игнорируется.\n"
                 "Установить: pip install pystray Pillow")).pack(anchor="w", padx=10)
+
+        tk.Label(win, text="База маркеров:").pack(anchor="w", padx=10, pady=(8, 0))
+        tk.Checkbutton(win, text=(
+            "добавлять новые фрагменты в активную базу автоматически "
+            "(при сохранении разметки/отчёта, без дубликатов)"),
+            variable=self.var_auto_add_fragments).pack(anchor="w", padx=10)
 
         brow = tk.Frame(win)
         brow.pack(fill="x", padx=10, pady=10)

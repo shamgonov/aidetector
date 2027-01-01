@@ -45,6 +45,26 @@ DATASET_TEXT_DIRS = {"human": "человек", "ai": "ИИ",
                      "review": "на разбор", "skipped": "пропуск"}
 VERDICT_TO_TEXT_DIR = {v: k for k, v in DATASET_TEXT_DIRS.items()}
 
+# Источники текстов датасета (DatasetSource): допустимые типы.
+# folder — папка с .txt (рекурсивно); own — texts/<вердикт> самого датасета;
+# file/txt — один файл; jsonl/csv/sqlite — файл с записями текстов
+# (извлекаются в texts/imported/<source_id>/ при подключении/сканировании).
+SOURCE_KINDS = ("folder", "own", "file", "txt", "jsonl", "csv", "sqlite")
+FILE_SOURCE_KINDS = ("file", "txt", "jsonl", "csv", "sqlite")
+
+# вердикт -> поле usage (ТЗ раздел 5)
+USAGE_KEYS = {"ИИ": "ai_occurrences", "человек": "human_occurrences",
+              "на разбор": "review_occurrences", "пропуск": "skip_occurrences"}
+
+
+def zero_usage():
+    """Нулевая статистика использования фрагмента (left join: фрагмент есть
+    в базе, но в текстах ещё не найден)."""
+    return {"total_occurrences": 0, "works_count": 0,
+            "ai_occurrences": 0, "human_occurrences": 0,
+            "review_occurrences": 0, "skip_occurrences": 0,
+            "other_occurrences": 0}
+
 WORD_CHAR_RE = re.compile(r"[0-9A-Za-z\u0400-\u04FF]")
 DASHES = "—–−‒‐"
 
@@ -682,6 +702,50 @@ class MarkerBase:
                         out.append((cat, f))
         return out
 
+    def get_category_fragments(self, category_id, usage=None,
+                               include_inactive=False, query=None,
+                               exact=False):
+        """Фрагменты категории (ВСЕ, включая нулевое использование) с
+        присоединённой статистикой usage (left join по fragment_id).
+        usage — словарь fragment_id -> usage (из DatasetStore.fragment_usage_map);
+        если не передан — нулевой usage. Формат элемента (ТЗ раздел 5):
+        {id, text, category_id, category_name, kind, active, source,
+         updated_at, usage:{total_occurrences, works_count, ai_occurrences,
+         human_occurrences, review_occurrences, skip_occurrences,
+         other_occurrences}}.
+        """
+        cat = self.get_category(category_id)
+        if not cat:
+            return []
+        q = normalize_fragment(query) if query else ""
+        out = []
+        for f in self.fragments(category_id):
+            if not include_inactive and not f.get("active", True):
+                continue
+            if q:
+                hay = [f.get("text", ""), f.get("normalized", ""),
+                       f.get("note", ""), f.get("source", "")]
+                hay += [a for a in (f.get("aliases") or [])]
+                if exact:
+                    if not any(normalize_fragment(h) == q for h in hay):
+                        continue
+                else:
+                    if not any(q in normalize_fragment(h) for h in hay):
+                        continue
+            norm = f.get("normalized") or normalize_fragment(f.get("text", ""))
+            u = (usage or {}).get(f.get("id"))
+            out.append({"id": f.get("id"),
+                        "text": f.get("text"),
+                        "category_id": category_id,
+                        "category_name": cat.get("name", ""),
+                        "kind": f.get("kind") or
+                        ("word" if " " not in norm else "phrase"),
+                        "active": f.get("active", True),
+                        "source": f.get("source", ""),
+                        "updated_at": f.get("updated_at", ""),
+                        "usage": dict(u) if u else zero_usage()})
+        return out
+
     def export_jsonl(self, path, category_ids=None, include_archived=False):
         n = 0
         with open(path, "w", encoding="utf-8") as fh:
@@ -819,46 +883,309 @@ class DatasetStore:
                 pass
         return out
 
-    def texts(self):
-        """Список произведений: [{"path": Path, "verdict": str, "rel": str}]."""
-        out = []
-        labels = self._labels_map()
+    # --- источники текстов (DatasetSource) --------------------------------
+
+    def sources(self):
+        """Источники текстов датасета (DatasetSource). Если в dataset.json
+        ещё нет списка sources (старый формат) — возвращается один
+        виртуальный источник по текущему режиму (own/linked/external):
+        поведение texts() не меняется (обратная совместимость)."""
+        srcs = self.meta.get("sources")
+        if isinstance(srcs, list):
+            return [dict(s) for s in srcs if isinstance(s, dict) and s.get("id")]
+        return [self._legacy_source()]
+
+    def _enabled_source_ids(self):
+        """ID включённых источников (None — источников нет: обратная
+        совместимость со старыми индексами без source_id)."""
+        srcs = self.sources()
+        if not srcs:
+            return None
+        return {s.get("id") for s in srcs if s.get("enabled", True)}
+
+    def _legacy_source(self):
+        base = {"id": "src-main",
+                "dataset_id": self.meta.get("id", self.root_dir.name),
+                "enabled": True, "label": "", "default_verdict": "на разбор",
+                "created_at": self.meta.get("created_at") or now_iso(),
+                "updated_at": now_iso()}
         link = self.meta.get("link_path")
         ext = self.meta.get("external_path")
         if link:
-            root = Path(link)
-            if root.exists():
-                seen = set()
-                for folder, verdict in FOLDER_VERDICT.items():
-                    d = root / folder
-                    if not d.is_dir():
-                        continue
-                    for p in sorted(d.glob("*.txt")):
-                        key = str(p.resolve())
-                        if key in seen:  # легаси- и текущая папки — без двойного счёта
-                            continue
-                        seen.add(key)
-                        out.append({"path": p, "verdict": verdict,
-                                    "rel": str(p)})
+            base.update({"name": "Связанная папка", "path": str(link),
+                         "kind": "folder"})
         elif ext:
-            root = Path(ext)
-            if root.exists():
-                for p in sorted(root.rglob("*.txt")):
-                    vd = labels.get(p.name)
-                    if not vd:
-                        vd = FOLDER_VERDICT.get(p.parent.name, "на разбор")
-                    out.append({"path": p, "verdict": vd,
-                                "rel": str(p.relative_to(root))})
+            base.update({"name": "Внешняя папка", "path": str(ext),
+                         "kind": "folder"})
         else:
-            tdir = self.root_dir / "texts"
-            if tdir.exists():
-                for sub, verdict in DATASET_TEXT_DIRS.items():
-                    d = tdir / sub
-                    if d.is_dir():
-                        for p in sorted(d.glob("*.txt")):
-                            vd = labels.get(p.name, verdict)
-                            out.append({"path": p, "verdict": vd,
-                                        "rel": "texts/%s/%s" % (sub, p.name)})
+            base.update({"name": "Собственные тексты",
+                         "path": str(self.root_dir / "texts"), "kind": "own"})
+        return base
+
+    def _save_sources(self, srcs):
+        self.meta["sources"] = srcs
+        self._write_meta()
+
+    def get_source(self, source_id):
+        for s in self.sources():
+            if s.get("id") == source_id:
+                return s
+        return None
+
+    def add_source(self, name, path, kind="folder", label="",
+                   default_verdict="на разбор", source_id=None, enabled=True):
+        """Добавить источник текстов в датасет. Легаси-режим при первом
+        добавлении материализуется в список, чтобы существующие тексты не
+        потерялись. Для файловых источников (jsonl/csv/sqlite/txt/file)
+        тексты извлекаются в texts/imported/<source_id>/."""
+        srcs = self.sources()
+        kind = kind if kind in SOURCE_KINDS else "folder"
+        if default_verdict not in VERDICTS:
+            default_verdict = "на разбор"
+        src = {"id": source_id or new_id("src"),
+               "dataset_id": self.meta.get("id", self.root_dir.name),
+               "name": str(name or Path(str(path)).name or "Источник"),
+               "path": str(path), "kind": kind, "enabled": bool(enabled),
+               "label": str(label or ""),
+               "default_verdict": default_verdict,
+               "created_at": now_iso(), "updated_at": now_iso()}
+        if kind in FILE_SOURCE_KINDS:
+            src["imported_dir"] = str(self.root_dir / "texts" / "imported"
+                                      / src["id"])
+            src["imported_count"] = self._import_source_file(src)
+        srcs.append(src)
+        self._save_sources(srcs)
+        return src
+
+    def update_source(self, source_id, **fields):
+        srcs = self.sources()
+        out = None
+        allowed = ("name", "label", "path", "kind", "enabled",
+                   "default_verdict", "imported_dir", "imported_count")
+        for s in srcs:
+            if s.get("id") == source_id:
+                for k, v in fields.items():
+                    if k in allowed:
+                        s[k] = v
+                s["updated_at"] = now_iso()
+                out = s
+        self._save_sources(srcs)
+        return out
+
+    def set_source_enabled(self, source_id, enabled):
+        """Выключенный источник не участвует в текстах/статистике, его
+        данные и индекс сохраняются — можно включить обратно."""
+        return self.update_source(source_id, enabled=bool(enabled))
+
+    def remove_source(self, source_id):
+        """Удалить ПОДКЛЮЧЕНИЕ источника. Файлы на диске НЕ удаляются."""
+        srcs = [s for s in self.sources() if s.get("id") != source_id]
+        self._save_sources(srcs)
+        return len(srcs)
+
+    def _read_source_file_items(self, path, src=None):
+        """Прочитать файл-источник (txt/jsonl/csv/sqlite) -> [(verdict, text)]."""
+        default_vd = (src or {}).get("default_verdict") or "на разбор"
+        p = Path(str(path or ""))
+        if not p.exists() or not p.is_file():
+            return []
+        ext = p.suffix.lower()
+        out = []
+        try:
+            if ext == ".jsonl":
+                for line in p.read_text(encoding="utf-8-sig",
+                                        errors="replace").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(rec, str):
+                        txt, vd = rec, default_vd
+                    elif isinstance(rec, dict):
+                        txt = (rec.get("text") or rec.get("lyrics")
+                               or rec.get("content") or "")
+                        vd = rec.get("verdict") or default_vd
+                    else:
+                        continue
+                    if str(txt).strip():
+                        out.append((vd if vd in VERDICTS else default_vd,
+                                    str(txt)))
+            elif ext == ".csv":
+                with p.open(encoding="utf-8-sig", newline="") as fh:
+                    reader = csv.DictReader(fh)
+                    fields = reader.fieldnames or []
+                    tcol = next((c for c in ("text", "lyrics", "content",
+                                             "Текст") if c in fields), None)
+                    vcol = next((c for c in ("verdict", "Вердикт")
+                                 if c in fields), None)
+                    if tcol:
+                        for row in reader:
+                            txt = str(row.get(tcol) or "").strip()
+                            vd = (row.get(vcol) or default_vd) if vcol \
+                                else default_vd
+                            if txt:
+                                out.append((vd if vd in VERDICTS
+                                            else default_vd, txt))
+                    else:
+                        fh.seek(0)
+                        for row in csv.reader(fh):
+                            if row and row[0].strip():
+                                out.append((default_vd, row[0].strip()))
+            elif ext in (".sqlite", ".db"):
+                con = sqlite3.connect(str(p))
+                try:
+                    tables = [r[0] for r in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")]
+                    for tbl in tables:
+                        cols = [c[1] for c in con.execute(
+                            "PRAGMA table_info(%s)" % tbl)]
+                        tcol = next((c for c in cols if c.lower() in
+                                     ("text", "lyrics", "content", "текст")),
+                                    None)
+                        vcol = next((c for c in cols if c.lower() in
+                                     ("verdict", "вердикт")), None)
+                        if not tcol:
+                            continue
+                        q = "SELECT %s%s FROM %s" % (
+                            tcol, (", " + vcol) if vcol else "", tbl)
+                        for row in con.execute(q):
+                            txt = str(row[0] or "").strip()
+                            vd = str(row[1] or default_vd) if vcol \
+                                else default_vd
+                            if txt:
+                                out.append((vd if vd in VERDICTS
+                                            else default_vd, txt))
+                finally:
+                    con.close()
+            else:  # txt / file / любой текстовый файл
+                txt = p.read_text(encoding="utf-8-sig", errors="replace")
+                if txt.strip():
+                    out.append((default_vd, txt))
+        except Exception:
+            return out
+        return out
+
+    def _import_source_file(self, src):
+        """Извлечь тексты из файла-источника в texts/imported/<source_id>/
+        <вердикт>/NNNNN.txt. Возвращает число записанных произведений."""
+        dest_root = Path(src.get("imported_dir") or (
+            self.root_dir / "texts" / "imported" / str(src.get("id"))))
+        if dest_root.exists():
+            shutil.rmtree(dest_root, ignore_errors=True)
+        items = self._read_source_file_items(src.get("path"), src)
+        n = 0
+        for verdict, text in items:
+            sub = VERDICT_TO_TEXT_DIR.get(verdict, "review")
+            d = dest_root / sub
+            d.mkdir(parents=True, exist_ok=True)
+            n += 1
+            (d / ("%05d.txt" % n)).write_text(text, encoding="utf-8")
+        return n
+
+    def scan_source(self, source_id):
+        """Прочитать источник: число произведений и разбивка по вердиктам.
+        Для файловых источников — переимпорт, если исходный файл новее."""
+        src = self.get_source(source_id)
+        if src is None:
+            return {"texts": 0, "by_verdict": {}}
+        if src.get("kind") in FILE_SOURCE_KINDS:
+            p = Path(str(src.get("path") or ""))
+            marker = Path(str(src.get("imported_dir") or "")) / ".imported_ts"
+            need = True
+            if marker.exists() and p.exists():
+                try:
+                    need = p.stat().st_mtime > marker.stat().st_mtime
+                except Exception:
+                    need = True
+            if need:
+                srcs = self.sources()
+                for s in srcs:
+                    if s.get("id") == source_id:
+                        s["imported_count"] = self._import_source_file(s)
+                        s["updated_at"] = now_iso()
+                self._save_sources(srcs)
+                try:
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(now_iso(), encoding="utf-8")
+                except Exception:
+                    pass
+                src = self.get_source(source_id) or src
+        texts = self._source_texts(src, self._labels_map())
+        per = {}
+        for t in texts:
+            per[t["verdict"]] = per.get(t["verdict"], 0) + 1
+        return {"texts": len(texts), "by_verdict": per}
+
+    def _source_texts(self, src, labels):
+        kind = src.get("kind") or "folder"
+        if kind == "own":
+            return self._own_texts(Path(src.get("path")
+                                        or (self.root_dir / "texts")),
+                                   src, labels)
+        if kind in FILE_SOURCE_KINDS:
+            imp = src.get("imported_dir")
+            if imp and Path(imp).exists():
+                return self._own_texts(Path(imp), src, labels)
+            return []
+        root = Path(str(src.get("path") or ""))
+        if not root.exists() or not root.is_dir():
+            return []
+        out = []
+        seen = set()
+        default_vd = src.get("default_verdict") or "на разбор"
+        for p in sorted(root.rglob("*.txt")):
+            key = str(p.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            vd = labels.get(p.name)
+            if not vd:
+                vd = FOLDER_VERDICT.get(p.parent.name) \
+                    or DATASET_TEXT_DIRS.get(p.parent.name)
+            if not vd:
+                vd = default_vd
+            out.append({"path": p,
+                        "verdict": vd if vd in VERDICTS else "на разбор",
+                        "rel": str(p), "source_id": src.get("id"),
+                        "source_name": src.get("name"), "file": p.name})
+        return out
+
+    def _own_texts(self, tdir, src, labels):
+        out = []
+        if not tdir.exists():
+            return out
+        for sub, verdict in DATASET_TEXT_DIRS.items():
+            d = tdir / sub
+            if not d.is_dir():
+                continue
+            for p in sorted(d.glob("*.txt")):
+                vd = labels.get(p.name, verdict)
+                out.append({"path": p,
+                            "verdict": vd if vd in VERDICTS else verdict,
+                            "rel": "texts/%s/%s" % (sub, p.name),
+                            "source_id": src.get("id"),
+                            "source_name": src.get("name"), "file": p.name})
+        return out
+
+    def texts(self, source_ids=None, include_disabled=False):
+        """Список произведений текущей базы:
+        [{"path": Path, "verdict": str, "rel": str, "source_id": str,
+          "source_name": str, "file": str}].
+        По умолчанию — только включённые источники датасета; source_ids
+        явно ограничивает набор (фильтр источников)."""
+        out = []
+        labels = self._labels_map()
+        want = set(source_ids) if source_ids else None
+        for src in self.sources():
+            if want is not None and src.get("id") not in want:
+                continue
+            if want is None and not include_disabled \
+                    and not src.get("enabled", True):
+                continue
+            out.extend(self._source_texts(src, labels))
         return out
 
     def import_files(self, src_dir, verdict="на разбор"):
@@ -942,8 +1269,8 @@ class DatasetStore:
         return out
 
     def index_is_stale(self, base):
-        """Индекс устарел, если есть текст новее индекса или состав базы
-        изменился после последней сборки."""
+        """Индекс устарел, если есть текст новее индекса, состав базы или
+        состав/включённость источников изменились после последней сборки."""
         if not self.index_file.exists():
             return True
         try:
@@ -962,6 +1289,8 @@ class DatasetStore:
             old = _read_json(meta_t, {})
             if old.get("base_signature") != base_sig:
                 return True
+            if old.get("sources_signature") != self._sources_signature():
+                return True
         return False
 
     @staticmethod
@@ -974,16 +1303,35 @@ class DatasetStore:
         items.sort()
         return hashlib.sha1("\n".join(items).encode("utf-8")).hexdigest()
 
-    def build_index(self, base, build_sqlite=True):
-        """Полная пересборка индекса вхождений фрагментов в тексты датасета.
+    def _sources_signature(self):
+        """Подпись источников: id + включённость + тип + путь."""
+        items = []
+        for s in self.sources():
+            items.append("%s:%s:%s:%s" % (s.get("id"), s.get("enabled", True),
+                                          s.get("kind"), s.get("path")))
+        items.sort()
+        return hashlib.sha1("\n".join(items).encode("utf-8")).hexdigest()
+
+    def build_index(self, base, build_sqlite=True, source_ids=None):
+        """Пересборка индекса вхождений фрагментов в тексты датасета.
         Формат записи (ТЗ):
-        {"fragment_id", "dataset_id", "file", "verdict", "count",
-         "matches": [{"start", "end", "text"}]}
+        {"fragment_id", "category_id", "dataset_id", "source_id", "file",
+         "file_path", "title", "author", "verdict", "count",
+         "occurrence_count", "matches": [{"start", "end", "text"}]}
+        source_ids — переиндексировать только эти источники (записи
+        остальных сохраняются); None — все включённые источники.
         """
         self.index_file.parent.mkdir(parents=True, exist_ok=True)
         frags = base.active_fragments()
+        want = set(source_ids) if source_ids else None
         records = []
-        for t in self.texts():
+        if want is not None:
+            records = [r for r in self.index_records()
+                       if r.get("source_id") not in want]
+        texts = self.texts(source_ids=source_ids)
+        author = self.meta.get("author", "")
+        ds_id = self.meta.get("id", self.root_dir.name)
+        for t in texts:
             try:
                 text = t["path"].read_text(encoding="utf-8-sig",
                                            errors="replace")
@@ -1000,11 +1348,16 @@ class DatasetStore:
                     continue
                 records.append({
                     "fragment_id": f.get("id"),
-                    "dataset_id": self.meta.get("id", self.root_dir.name),
+                    "category_id": cat.get("id"),
+                    "dataset_id": ds_id,
+                    "source_id": t.get("source_id"),
                     "file": t["path"].name,
                     "file_path": str(t["path"]),
+                    "title": t["path"].stem,
+                    "author": author,
                     "verdict": t["verdict"],
                     "count": len(hits),
+                    "occurrence_count": len(hits),
                     "matches": [{"start": s, "end": e,
                                  "text": text[s:e]} for s, e in hits],
                 })
@@ -1014,6 +1367,7 @@ class DatasetStore:
         (self.root_dir / "index" / "index_meta.json").write_text(
             json.dumps({"built_at": now_iso(),
                         "base_signature": self._base_signature(base),
+                        "sources_signature": self._sources_signature(),
                         "records": len(records)}, ensure_ascii=False),
             encoding="utf-8")
         if build_sqlite:
@@ -1021,17 +1375,98 @@ class DatasetStore:
                 build_sqlite_index(self.index_file, self.sqlite_file)
             except Exception:
                 pass  # sqlite — производный кэш, его отсутствие не критично
-        return {"records": len(records), "texts": len(self.texts())}
+        return {"records": len(records), "texts": len(texts)}
 
-    def fragment_stats(self, base, frag_id):
+    def _usage_index(self, source_ids=None):
+        """(usage_map, works_map) по индексу: usage — словарь fragment_id ->
+        статистика (ТЗ раздел 5); works — fragment_id -> множество
+        произведений (source_id, file_path)."""
+        usage = {}
+        works = {}
+        want = set(source_ids) if source_ids else None
+        enabled = self._enabled_source_ids()
+        for r in self.index_records():
+            sid = r.get("source_id")
+            # выключенный источник не участвует в счётчиках (ТЗ раздел 10),
+            # даже если его записи ещё лежат в индексе
+            if sid and enabled is not None and sid not in enabled:
+                continue
+            if want is not None and sid not in want:
+                continue
+            fid = r.get("fragment_id")
+            if not fid:
+                continue
+            u = usage.get(fid)
+            if u is None:
+                u = zero_usage()
+                usage[fid] = u
+                works[fid] = set()
+            cnt = int(r.get("count") or r.get("occurrence_count") or 0)
+            u["total_occurrences"] += cnt
+            key = USAGE_KEYS.get(r.get("verdict"))
+            if key:
+                u[key] += cnt
+            else:
+                u["other_occurrences"] += cnt
+            works[fid].add((r.get("source_id") or "",
+                            r.get("file_path") or r.get("file") or ""))
+        for fid, ws in works.items():
+            usage[fid]["works_count"] = len(ws)
+        return usage, works
+
+    def fragment_usage_map(self, source_ids=None):
+        """fragment_id -> usage (ТЗ раздел 5). Фрагменты без совпадений
+        в карту не попадают — left join делает вызывающая сторона."""
+        return self._usage_index(source_ids)[0]
+
+    def category_usage(self, base, source_ids=None):
+        """Счётчики категорий (ТЗ раздел 2) — раздельные величины:
+          fragment_count        — уникальные активные фрагменты категории
+                                  (из БАЗЫ маркеров, НЕ из индекса);
+          fragment_usage_count  — сколько из них встретились в текстах;
+          occurrence_count      — все вхождения фрагментов категории;
+          works_count           — уникальные произведения с любым фрагментом.
+        """
+        usage, works = self._usage_index(source_ids)
+        out = {}
+        for cat in base.categories():
+            act = [f for f in base.fragments(cat["id"])
+                   if f.get("active", True)]
+            occ = 0
+            used = 0
+            cat_works = set()
+            for f in act:
+                u = usage.get(f.get("id"))
+                if not u:
+                    continue
+                occ += u["total_occurrences"]
+                if u["total_occurrences"] > 0:
+                    used += 1
+                cat_works |= works.get(f.get("id"), set())
+            out[cat["id"]] = {
+                "fragment_count": len(act),
+                "fragment_usage_count": used,
+                "occurrence_count": occ,
+                "works_count": len(cat_works),
+            }
+        return out
+
+    def fragment_stats(self, base, frag_id, source_ids=None):
         """Статистика использования фрагмента: total, works_count,
-        by_verdict, список произведений."""
+        by_verdict, список произведений (с source_id)."""
         stats = {"fragment_id": frag_id, "total": 0, "works_count": 0,
                  "by_verdict": {v: 0 for v in VERDICTS}, "works": []}
+        want = set(source_ids) if source_ids else None
+        enabled = self._enabled_source_ids()
         for r in self.index_records():
             if r.get("fragment_id") != frag_id:
                 continue
-            cnt = int(r.get("count") or 0)
+            sid = r.get("source_id")
+            if sid and enabled is not None and sid not in enabled:
+                continue  # выключенный источник не участвует в статистике
+            if want is not None and sid not in want:
+                continue
+            cnt = int(r.get("count") or r.get("occurrence_count") or 0)
             stats["total"] += cnt
             stats["works_count"] += 1
             vd = r.get("verdict")
@@ -1039,6 +1474,9 @@ class DatasetStore:
                 stats["by_verdict"][vd] += cnt
             stats["works"].append({"file": r.get("file"),
                                    "file_path": r.get("file_path"),
+                                   "title": r.get("title")
+                                   or Path(r.get("file") or "").stem,
+                                   "source_id": r.get("source_id"),
                                    "verdict": vd,
                                    "count": cnt,
                                    "matches": r.get("matches") or []})

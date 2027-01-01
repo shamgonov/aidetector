@@ -2353,6 +2353,442 @@ def gui_marker_base(tmp):
     root.destroy()
 
 
+def test_sources_and_counts(tmp):
+    """Тесты A–N задачи «Счётчики базы, источники текстов»: fragment_count
+    из БАЗЫ (не из индекса), left join usage, несколько источников,
+    включение/выключение, частичная переиндексация, jsonl/csv, устаревание."""
+    print("\n[16] Источники текстов и раздельные счётчики (A–N)")
+    import marker_base as mb
+
+    s8 = tmp / "task8"
+    base = mb.MarkerBase.create(s8 / "base", name="База8")
+    cat = base.add_category("Клише", "#FFAA00")
+    f_beton = base.add_fragment(cat["id"], "бетон")
+    f_neon = base.add_fragment(cat["id"], "неон")
+    f_mov = base.add_fragment(cat["id"], "моветон")
+    ds = mb.DatasetStore.create(s8 / "ds", name="Датасет8")
+
+    # --- A: fragment_count — из БАЗЫ маркеров, НЕ из индекса
+    cu0 = ds.category_usage(base)
+    info0 = cu0.get(cat["id"]) or {}
+    check("A: fragment_count=3 при пустом индексе",
+          info0.get("fragment_count") == 3, str(info0))
+    check("A: occurrence_count=0 без индекса (не путается с fragment_count)",
+          info0.get("occurrence_count") == 0)
+
+    # --- B: get_category_fragments — ВСЕ активные фрагменты (left join)
+    frags = base.get_category_fragments(cat["id"])
+    check("B: все 3 фрагмента возвращены", len(frags) == 3)
+    check("B: у каждого есть usage с нулями (нулевые не скрываются)",
+          all(f["usage"]["total_occurrences"] == 0
+              and f["usage"]["works_count"] == 0 for f in frags))
+    check("B: поля элемента по ТЗ раздела 5",
+          all(k in frags[0] for k in ("id", "text", "category_id",
+                                      "category_name", "kind", "active",
+                                      "usage")))
+
+    # --- F: несколько источников (две папки)
+    corpus1 = s8 / "corpus1"
+    (corpus1 / "ИИ").mkdir(parents=True, exist_ok=True)
+    (corpus1 / "человек").mkdir(parents=True, exist_ok=True)
+    (corpus1 / "ИИ" / "poem_001.txt").write_text(
+        "бетон вокруг\nбетон снова\n", encoding="utf-8")
+    (corpus1 / "человек" / "poem_002.txt").write_text(
+        "бетон и неон\n", encoding="utf-8")
+    src1 = ds.add_source("Корпус 1", corpus1, kind="folder")
+    check("F: источник получил стабильный id",
+          str(src1.get("id", "")).startswith("src-"))
+
+    corpus2 = s8 / "corpus2"
+    (corpus2 / "review").mkdir(parents=True, exist_ok=True)
+    (corpus2 / "review" / "poem_003.txt").write_text(
+        "неон и моветон\n", encoding="utf-8")
+    src2 = ds.add_source("Корпус 2", corpus2, kind="folder")
+
+    texts_all = ds.texts()
+    check("F: texts() видит оба источника (3 произведения)",
+          len(texts_all) == 3, str(len(texts_all)))
+    check("F: у произведений разные source_id",
+          len({t["source_id"] for t in texts_all}) == 2)
+    check("F: вердикт по папке (ИИ/человек/на разбор)",
+          sorted(t["verdict"] for t in texts_all)
+          == sorted(["ИИ", "человек", "на разбор"]),
+          str([t["verdict"] for t in texts_all]))
+
+    # --- E: индекс: формат записи
+    ds.build_index(base)
+    recs = ds.index_records()
+    r0 = recs[0] if recs else {}
+    check("E: запись индекса с полями ТЗ раздела 12",
+          all(k in r0 for k in ("fragment_id", "category_id", "dataset_id",
+                                "source_id", "file_path", "title", "author",
+                                "verdict", "occurrence_count", "matches")),
+          str(sorted(r0.keys())))
+    check("E: source_id в записи — один из источников",
+          r0.get("source_id") in (src1["id"], src2["id"]))
+
+    # --- C: left join usage после индексации
+    usage_map = ds.fragment_usage_map()
+    gf = {f["id"]: f for f in base.get_category_fragments(
+        cat["id"], usage=usage_map)}
+    check("C: «бетон» — 3 использования, 2 произведения",
+          gf[f_beton["id"]]["usage"]["total_occurrences"] == 3
+          and gf[f_beton["id"]]["usage"]["works_count"] == 2,
+          str(gf[f_beton["id"]]["usage"]))
+    check("C: «неон» — 2 использования, 2 произведения",
+          gf[f_neon["id"]]["usage"]["total_occurrences"] == 2
+          and gf[f_neon["id"]]["usage"]["works_count"] == 2)
+    check("C: «моветон» — 1 использование, 1 произведение",
+          gf[f_mov["id"]]["usage"]["total_occurrences"] == 1
+          and gf[f_mov["id"]]["usage"]["works_count"] == 1)
+
+    # --- D: раздельные счётчики категории
+    cu = ds.category_usage(base)[cat["id"]]
+    check("D: fragment_count=3 (все фрагменты из базы)",
+          cu["fragment_count"] == 3, str(cu))
+    check("D: fragment_usage_count=3 (все встретились)",
+          cu["fragment_usage_count"] == 3)
+    check("D: occurrence_count=6", cu["occurrence_count"] == 6, str(cu))
+    check("D: works_count=3", cu["works_count"] == 3)
+
+    # --- N: fragment_stats по вердиктам + title/source_id
+    st = ds.fragment_stats(base, f_beton["id"])
+    check("N: total=3, works_count=2",
+          st["total"] == 3 and st["works_count"] == 2)
+    check("N: by_verdict ИИ=2, человек=1",
+          st["by_verdict"].get("ИИ") == 2
+          and st["by_verdict"].get("человек") == 1, str(st["by_verdict"]))
+    check("N: works содержат title и source_id",
+          all(w.get("title") and w.get("source_id") for w in st["works"]))
+
+    # --- G: выключенный источник не участвует в счётчиках
+    ds.set_source_enabled(src2["id"], False)
+    texts_off = ds.texts()
+    check("G: выключенный источник скрыт из texts()", len(texts_off) == 2)
+    cu_g = ds.category_usage(base)[cat["id"]]
+    # без src2: бетон 3 (poem_001 ×2 + poem_002) + неон 1 = 4, 2 произведения
+    check("G: счётчики по выключенному источнику не идут",
+          cu_g["occurrence_count"] == 4 and cu_g["works_count"] == 2
+          and cu_g["fragment_usage_count"] == 2, str(cu_g))
+    check("G: fragment_count по-прежнему 3 (база не тронута)",
+          cu_g["fragment_count"] == 3)
+    check("G: файлы выключенного источника на диске целы",
+          (corpus2 / "review" / "poem_003.txt").exists())
+
+    # --- H: включение обратно
+    ds.set_source_enabled(src2["id"], True)
+    cu_h = ds.category_usage(base)[cat["id"]]
+    check("H: после включения счётчики восстановлены",
+          cu_h["occurrence_count"] == 6 and cu_h["works_count"] == 3,
+          str(cu_h))
+
+    # --- M: устаревание индекса по подписи источников
+    ds.build_index(base)
+    check("M: сразу после пересборки индекс актуален",
+          not ds.index_is_stale(base))
+    ds.set_source_enabled(src2["id"], False)
+    check("M: после выключения источника индекс устарел",
+          ds.index_is_stale(base))
+    ds.set_source_enabled(src2["id"], True)
+    ds.build_index(base)
+
+    # --- J: частичная переиндексация сохраняет другой источник
+    ds.build_index(base, source_ids=[src1["id"]])
+    by_src = {}
+    for r in ds.index_records():
+        by_src[r.get("source_id")] = by_src.get(r.get("source_id"), 0) + 1
+    check("J: записи src2 сохранены при переиндексации только src1",
+          by_src.get(src2["id"], 0) > 0, str(by_src))
+    check("J: записи src1 пересчитаны", by_src.get(src1["id"], 0) > 0)
+    ds.build_index(base)
+
+    # --- I: удаление подключения НЕ удаляет файлы
+    ds.remove_source(src2["id"])
+    check("I: подключение удалено",
+          all(s.get("id") != src2["id"] for s in ds.sources()))
+    check("I: файлы на диске целы",
+          (corpus2 / "review" / "poem_003.txt").exists())
+    check("I: texts() без удалённого источника = 2", len(ds.texts()) == 2)
+
+    # --- K: JSONL-источник
+    jl = s8 / "more.jsonl"
+    jl.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+        {"text": "бетон из jsonl один", "verdict": "ИИ"},
+        {"text": "неон из jsonl два", "verdict": "человек"},
+    ]), encoding="utf-8")
+    src_jl = ds.add_source("JSONL", jl, kind="jsonl")
+    check("K: jsonl импортировал 2 текста", src_jl.get("imported_count") == 2,
+          str(src_jl.get("imported_count")))
+    check("K: тексты jsonl видны в texts()",
+          any(t["source_id"] == src_jl["id"] for t in ds.texts()))
+    check("K: вердикт из jsonl учтён",
+          any(t["verdict"] == "ИИ" and t["source_id"] == src_jl["id"]
+              for t in ds.texts()))
+
+    # --- L: CSV-источник
+    cv = s8 / "more.csv"
+    cv.write_text("text,verdict\nмоветон из csv,на разбор\n", encoding="utf-8")
+    src_csv = ds.add_source("CSV", cv, kind="csv")
+    check("L: csv импортировал 1 текст", src_csv.get("imported_count") == 1,
+          str(src_csv.get("imported_count")))
+    check("L: текст csv виден в texts()",
+          any(t["source_id"] == src_csv["id"] for t in ds.texts()))
+
+
+def gui_counts_sources(tmp):
+    """Тесты O–Z задачи «Счётчики базы, источники текстов»: автодобавление
+    фрагментов разметки в базу, дерево категорий с раздельными счётчиками,
+    раскрытие, tooltip, окно использования с фильтрами, раздел «Источники
+    текстов», фильтр источников."""
+    print("\n[17] GUI: счётчики, дерево, tooltip, источники (O–Z)")
+    import tkinter as tk
+
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    root.update()
+    app._open_base()
+    root.update()
+
+    # изолированный датасет (в linked-датасете лежат файлы ранних GUI-тестов)
+    import marker_base as mb
+    app.mb_dataset = mb.DatasetStore.create(tmp / "datasets" / "ds_gui",
+                                            name="GUI-датасет")
+    app._mb_fill_datasets()
+    app._mb_fill_categories()
+    root.update()
+
+    # --- Q: кнопки управления базой/индексом в «Базе маркеров»
+    check("Q: кнопка «Сохранить фрагменты в базу»",
+          find_button(app.base_win, "Сохранить фрагменты в базу") is not None)
+    check("Q: кнопка «Обновить индекс»",
+          find_button(app.base_win, "Обновить индекс") is not None)
+    check("Q: кнопка «Обновить статистику»",
+          find_button(app.base_win, "Обновить статистику") is not None)
+    check("Q: кнопка «Обновить всё»",
+          find_button(app.base_win, "Обновить всё") is not None)
+
+    # категория станка получила стабильный ID базы
+    ci = next((i for i, c in enumerate(app.cats)
+               if c.get("name") == "Клише"), 0)
+    cat_name = app.cats[ci].get("name")
+    cat_id = app.cats[ci].get("id")
+    check("Q: категория станка связана со stable ID базы",
+          str(cat_id or "").startswith("cat-"), str(cat_id))
+
+    # --- O: сохранение размеченных фрагментов в базу (без дублей)
+    app._load_text("бетон вокруг нас\n", None)
+    root.update()
+    app._select_cat(ci)
+    app._toggle_mark(0)  # слово «бетон»
+    res = app._mb_save_marked_fragments()
+    check("O: размеченный фрагмент добавлен в базу",
+          res.get("added") == 1, str(res))
+    frag_texts = [f["text"] for f in app.mb_base.fragments(cat_id)]
+    check("O: «бетон» лежит в категории «Клише» базы",
+          "бетон" in frag_texts, str(frag_texts))
+    res2 = app._mb_save_marked_fragments()
+    check("O: повтор не создаёт дубль",
+          res2.get("added") == 0 and res2.get("skipped") == 1, str(res2))
+
+    # --- P: настройка автодобавления (по умолчанию ВКЛ)
+    check("P: auto_add_fragments по умолчанию включена",
+          bool(app.var_auto_add_fragments.get()) is True)
+    app.var_auto_add_fragments.set(False)
+    app._toggle_mark(2)  # слово «нас»
+    app._mb_after_markup_saved()
+    check("P: при выключенной настройке в базу не добавляется",
+          "нас" not in [f["text"] for f in app.mb_base.fragments(cat_id)])
+    app.var_auto_add_fragments.set(True)
+    app._mb_after_markup_saved()
+    check("P: при включённой — добавляется",
+          "нас" in [f["text"] for f in app.mb_base.fragments(cat_id)])
+
+    # --- R: дерево категорий: счётчики и раскрытие
+    tree = app.mb_cat_list
+    check("R: список категорий — дерево (Treeview)", tree is not None)
+    app.mb_cat_sel = cat_id
+    app._mb_fill_categories()
+    root.update()
+    iid = "cat:" + cat_id
+    check("R: категория есть в дереве", bool(tree.exists(iid)))
+    label = tree.item(iid, "text")
+    check("R: в метке категории — число фрагментов (не 0)",
+          "2 фрагм." in label, label)
+    children = tree.get_children(iid)
+    check("S: у категории есть дети-фрагменты", len(children) == 2, str(children))
+    check("S: строка фрагмента «[с] бетон …»",
+          any("бетон" in tree.item(ch, "text") for ch in children))
+    check("S: категория раскрыта (open=True)",
+          bool(tree.item(iid, "open")) is True)
+    tree.selection_set(iid)
+    app._mb_cat_tree_click(None)  # повторный клик по выбранной — свернуть
+    check("S: повторный клик сворачивает категорию",
+          bool(tree.item(iid, "open")) is False)
+    app._mb_cat_tree_click(None)
+    check("S: ещё клик — раскрывает обратно",
+          bool(tree.item(iid, "open")) is True)
+
+    # «индекс не обновлён», если индекс недоступен (mb_dataset=None)
+    saved_ds = app.mb_dataset
+    app.mb_dataset = None
+    app._mb_fill_categories()
+    root.update()
+    label_no_idx = tree.item(iid, "text")
+    check("R: без индекса — «N фрагм. · индекс не обновлён»",
+          "2 фрагм." in label_no_idx and "индекс не обновлён" in label_no_idx,
+          label_no_idx)
+    app.mb_dataset = saved_ds
+    app._mb_fill_categories()
+    root.update()
+
+    # --- источник текстов с вхождениями «бетон»
+    gui_src = tmp / "gui_src"
+    (gui_src / "ИИ").mkdir(parents=True, exist_ok=True)
+    poem = gui_src / "ИИ" / "poem_gui.txt"
+    poem.write_text("бетон вокруг\nбетон снова\n", encoding="utf-8")
+    src = app.mb_dataset.add_source("GUI-источник", gui_src, kind="folder")
+    app._mb_refresh_everything()
+    root.update()
+
+    # --- W: раздел «Источники текстов»
+    app._mb_src_fill()
+    root.update()
+    entries = app.mb_src_entries
+    src_idx = next((i for i, s in enumerate(entries) if s.get("id") == src["id"]),
+                   -1)
+    check("W: источник виден в списке", src_idx >= 0, str(entries))
+    row = app.mb_src_list.get(src_idx) if src_idx >= 0 else ""
+    check("W: строка «☑ Название — N произведение»",
+          row.startswith("☑") and "GUI-источник" in row
+          and "1 произведение" in row, row)
+    info = str(app.mb_src_info.cget("text")) if app.mb_src_info else ""
+    check("W: «Текущий датасет: … · Источники: N из M»",
+          "Текущий датасет:" in info and "Источники:" in info
+          and " из " in info, info)
+    check("W: «Произведений: … · Индекс: актуален»",
+          "Произведений:" in info and "Индекс: актуален" in info, info)
+
+    # --- R (после индексации): метка категории с исп./произв.
+    app.mb_cat_sel = cat_id
+    app._mb_fill_categories()
+    root.update()
+    label2 = tree.item(iid, "text")
+    check("R: после индексации — «N фрагм. · исп. · произв.»",
+          "2 фрагм." in label2 and "исп." in label2 and "произв." in label2,
+          label2)
+
+    frag_beton = next(f for f in app.mb_base.fragments(cat_id)
+                      if f["text"] == "бетон")
+    frag_nas = next(f for f in app.mb_base.fragments(cat_id)
+                    if f["text"] == "нас")
+
+    # --- T: tooltip фрагмента
+    tip = app._mb_frag_tooltip_text(frag_beton)
+    check("T: tooltip содержит «Фрагмент: бетон» и категорию",
+          "Фрагмент: бетон" in tip
+          and ("Категория: %s" % cat_name) in tip, tip)
+    check("T: tooltip содержит использования/произведения/вердикты",
+          "Использований: 2" in tip and "Произведений: 1" in tip
+          and "ИИ: 2" in tip and "Человек: 0" in tip, tip)
+    app.mb_dataset.index_file.unlink()
+    tip2 = app._mb_frag_tooltip_text(frag_beton)
+    check("T: без индекса — «Индекс использования ещё не построен»",
+          "Индекс использования ещё не построен" in tip2
+          and "Обновить индекс" in tip2, tip2)
+    app._mb_refresh_everything()
+    root.update()
+
+    # --- Y: строка фрагмента
+    line_b = app._mb_frag_line(frag_beton)
+    check("Y: «[с] бетон · 2 исп. · 1 произв.»",
+          line_b == "[с] бетон · 2 исп. · 1 произв.", line_b)
+    line_n = app._mb_frag_line(frag_nas)
+    check("Y: нулевое использование не скрывается («не найден»)",
+          "нас" in line_n and "не найден" in line_n, line_n)
+    line_no = app._mb_frag_line(frag_beton, index_ready=False)
+    check("Y: без индекса — строка без хвоста", line_no == "[с] бетон", line_no)
+
+    # --- U: окно «Использование фрагмента»
+    app._mb_stats_window(frag_beton)
+    root.update()
+    win = app.mb_stats_win
+    check("U: окно открыто", win is not None)
+    check("U: заголовок «Использование фрагмента: бетон»",
+          win is not None and win.title() == "Использование фрагмента: бетон",
+          win.title() if win is not None else "")
+    st = app._mb_stats_state
+    lb = st["listbox"]
+    first = lb.get(0) if lb.size() else ""
+    check("U: строка «1. poem_gui — ИИ — 2 совпадений»",
+          first == "1. poem_gui — ИИ — 2 совпадений", first)
+    st["filter"].set("Другие")
+    st["refill"]()
+    check("U: фильтр «Другие» — пусто", lb.size() == 0)
+    st["filter"].set("ИИ")
+    st["refill"]()
+    check("U: фильтр «ИИ» — 1 произведение", lb.size() == 1)
+    st["filter"].set("человек")
+    st["refill"]()
+    check("U: фильтр «человек» — пусто", lb.size() == 0)
+    win.destroy()
+    app.mb_stats_win = None
+
+    # --- V: переход к произведению ставит current_dataset_id
+    app._mb_open_work(str(poem), "ИИ", frag_beton)
+    root.update()
+    check("V: current_dataset_id установлен",
+          app.current_dataset_id == app.mb_dataset.meta.get("id"))
+    check("V: подсвечены все вхождения (2)",
+          len(app.search_hits) == 2, str(app.search_hits))
+    check("V: тег search_hit применён",
+          len(app.text.tag_ranges("search_hit")) == 4)
+    app._mb_clear_search_nav()
+
+    # --- Z: фильтр по выделенному источнику
+    app.mb_src_list.selection_clear(0, "end")
+    app.mb_src_list.selection_set(src_idx)
+    check("Z: _mb_active_source_ids = [выделенный источник]",
+          app._mb_active_source_ids() == [src["id"]],
+          str(app._mb_active_source_ids()))
+    usage_z = app._mb_usage_map()
+    check("Z: usage по выделенному источнику (бетон: 2)",
+          int((usage_z.get(frag_beton["id"]) or {}).get(
+              "total_occurrences", 0)) == 2,
+          str(usage_z.get(frag_beton["id"])))
+
+    # --- X: выключение/включение источника из UI
+    app._mb_src_toggle()
+    root.update()
+    check("X: источник выключен",
+          app.mb_dataset.get_source(src["id"]).get("enabled") is False)
+    check("X: файлы источника на диске целы", poem.exists())
+    app._mb_src_fill()
+    row_off = app.mb_src_list.get(
+        next(i for i, s in enumerate(app.mb_src_entries)
+             if s.get("id") == src["id"]))
+    check("X: строка выключенного источника «☐ …»", row_off.startswith("☐"),
+          row_off)
+    app.mb_src_list.selection_clear(0, "end")
+    idx_off = next(i for i, s in enumerate(app.mb_src_entries)
+                   if s.get("id") == src["id"])
+    app.mb_src_list.selection_set(idx_off)
+    check("X: выключенный источник не даёт usage",
+          app._mb_usage_map() == {}, str(app._mb_usage_map()))
+    app._mb_src_toggle()
+    root.update()
+    check("X: источник включён обратно",
+          app.mb_dataset.get_source(src["id"]).get("enabled") is True)
+
+    root.update()
+    app._on_close()
+    root.update()
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -2372,11 +2808,13 @@ def main():
         test_textmarks_brand_preview()
         test_grouped_multicat(tmp)
         test_marker_base(tmp)
+        test_sources_and_counts(tmp)
         gui_smoke(tmp)
         gui_comment_and_panel(tmp)
         gui_textmarks_brand_preview(tmp)
         gui_grouped_marks(tmp)
         gui_marker_base(tmp)
+        gui_counts_sources(tmp)
         gui_layout_theme_tray(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
