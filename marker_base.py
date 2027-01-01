@@ -22,10 +22,31 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import perf_profile as perf
+except Exception:  # профилирование необязательно и не должно ломать работу
+    class _PerfStub(object):
+        def note(self, *a, **k):
+            return None
+
+        def note_bytes(self, *a, **k):
+            return None
+
+        def span(self, *a, **k):
+            import contextlib
+
+            @contextlib.contextmanager
+            def _cm():
+                yield {}
+            return _cm()
+
+    perf = _PerfStub()
 
 VERDICTS = ["ИИ", "человек", "на разбор", "пропуск"]
 
@@ -150,7 +171,7 @@ def compact_form(text):
     return t
 
 
-def find_matches(text, needle_norm, word_boundary=True):
+def find_matches(text, needle_norm, word_boundary=True, norm_cache=None):
     """Совпадения нормализованного фрагмента в тексте.
 
     needle_norm — уже нормализованная фраза/слово. Возвращает список
@@ -160,16 +181,26 @@ def find_matches(text, needle_norm, word_boundary=True):
     сохраняется); при word_boundary=True слово совпадает только целиком
     (не внутри другого слова: «бетон» не найдётся в «бетончик»).
     Фраза из нескольких слов ищется в компактном виде (пунктуация между
-    словами не мешает), но подсветка накрывает точные символы оригинала."""
+    словами не мешает), но подсветка накрывает точные символы оригинала.
+
+    norm_cache (задача 15) — словарь для переиспользования норм-карты
+    текста между вызовами (автоанализ 600 фрагментов строил карту 600 раз)."""
     if not needle_norm:
         return []
+    perf.note("searches", 1)
     phrase = " " in needle_norm.strip()
+    if norm_cache is None:
+        norm_cache = {}
+    ck = bool(phrase)
+    cached = norm_cache.get(ck)
+    if cached is None:
+        cached = build_norm_map(text, compact=ck)
+        norm_cache[ck] = cached
+    norm, pos = cached
     if phrase:
-        norm, pos = build_norm_map(text, compact=True)
         needle = compact_form(needle_norm)
         boundary = True  # границы фразы — тоже по буквам/цифрам
     else:
-        norm, pos = build_norm_map(text, compact=False)
         needle = needle_norm
         boundary = word_boundary
     if not norm or not needle:
@@ -249,6 +280,50 @@ class MarkerBase:
             self.meta = {"id": self.root_dir.name,
                          "name": self.root_dir.name,
                          "created_at": now_iso()}
+        # Кэш чтения с диска (задача 15): категории, фрагменты, индекс
+        # normalized -> (категория, фрагмент). Ключи — mtime/size файлов,
+        # поэтому устаревшие данные не возвращаются; мутаторы сбрасывают кэш.
+        self._cache_lock = threading.RLock()
+        self._cats_cache = None       # (signature, [cat, ...])
+        self._frags_cache = {}        # cat_id -> (mtime_ns, size, [frag, ...])
+        self._norm_cache = None       # (signature, {norm: [(cat, frag), ...]})
+        self._id_cache = None         # frag_id -> frag
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+    def invalidate(self, cat_id=None):
+        """Сбросить кэш базы (всю или одну категорию)."""
+        with self._cache_lock:
+            if cat_id is None:
+                self._cats_cache = None
+                self._frags_cache.clear()
+                self._norm_cache = None
+                self._id_cache = None
+            else:
+                self._frags_cache.pop(cat_id, None)
+                self._norm_cache = None
+                self._id_cache = None
+
+    def _cats_signature(self):
+        """Сигнатура каталога категорий: имена + mtime/size category.json."""
+        if not self.cats_dir.exists():
+            return ()
+        items = []
+        try:
+            entries = list(self.cats_dir.iterdir())
+        except Exception:
+            return ()
+        for p in entries:
+            if not p.is_dir():
+                continue
+            cj = p / "category.json"
+            try:
+                st = cj.stat()
+                items.append((p.name, st.st_mtime_ns, st.st_size))
+            except Exception:
+                items.append((p.name, 0, 0))
+        items.sort()
+        return tuple(items)
 
     # --- создание/открытие
     @classmethod
@@ -275,9 +350,7 @@ class MarkerBase:
     def _cat_dir(self, cat):
         return self.cats_dir / (cat.get("slug") or slugify(cat.get("name", "")))
 
-    def categories(self, include_archived=True):
-        """Все категории базы. Источник истины — category.json внутри папки
-        (имя папки может быть изменено вручную — ID из JSON важнее)."""
+    def _read_categories_from_disk(self):
         out = []
         if not self.cats_dir.exists():
             return out
@@ -297,10 +370,30 @@ class MarkerBase:
                 cat = {"id": p.name, "name": p.name, "slug": p.name,
                        "color": "#CCCCCC", "active": True, "archived": False,
                        "unrecognized": True, "_dir": str(p)}
-            if not include_archived and cat.get("archived"):
-                continue
             out.append(cat)
         return out
+
+    def categories(self, include_archived=True):
+        """Все категории базы. Источник истины — category.json внутри папки
+        (имя папки может быть изменено вручную — ID из JSON важнее).
+        Чтение кэшируется по сигнатуре каталога (mtime/size category.json)."""
+        sig = self._cats_signature()
+        with self._cache_lock:
+            cached = self._cats_cache
+        if cached is None or cached[0] != sig:
+            with perf.span("mb.categories"):
+                data = self._read_categories_from_disk()
+                perf.note("files_read", len(data))
+                perf.note("disk_reads", 1)
+            with self._cache_lock:
+                self._cats_cache = (sig, data)
+                self.cache_misses += 1
+        else:
+            self.cache_hits += 1
+        cats = [dict(c) for c in (self._cats_cache[1] if self._cats_cache else [])]
+        if not include_archived:
+            cats = [c for c in cats if not c.get("archived")]
+        return cats
 
     def get_category(self, cat_id):
         for c in self.categories():
@@ -322,6 +415,13 @@ class MarkerBase:
         data["updated_at"] = now_iso()
         (d / "category.json").write_text(
             json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        # сбрасываем только метаданные категорий и данные ЭТОЙ категории —
+        # кэши фрагментов остальных категорий остаются валидными (задача 15)
+        with self._cache_lock:
+            self._cats_cache = None
+            self._id_cache = None
+        self.invalidate(cat.get("id"))
+        perf.note("disk_reads", 1)
         return d
 
     def add_category(self, name, color="#CCCCCC", cat_id=None,
@@ -405,6 +505,7 @@ class MarkerBase:
         if not cat:
             raise KeyError(cat_id)
         shutil.rmtree(self._cat_dir(cat), ignore_errors=True)
+        self.invalidate()
 
     def sync_from_disk(self, import_drops=True):
         """Обновление после внешних изменений: переименование папок на диске,
@@ -435,6 +536,7 @@ class MarkerBase:
                     report["imported"] += self._import_drops(cat, p)
             else:
                 report["unrecognized"].append(p.name)
+        self.invalidate()
         return report
 
     def _import_drops(self, cat, cat_dir):
@@ -470,20 +572,37 @@ class MarkerBase:
         if not cat:
             return []
         pj, _ = self._frag_files(cat)
+        try:
+            st = pj.stat()
+            key = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return []
+        with self._cache_lock:
+            cached = self._frags_cache.get(cat_id)
+            if cached is not None and cached[0] == key:
+                self.cache_hits += 1
+                return [dict(f) for f in cached[1]]
         out = []
-        if not pj.exists():
-            return out
-        for line in pj.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(rec, dict) and rec.get("id"):
-                out.append(rec)
-        return out
+        with perf.span("mb.fragments"):
+            perf.note("files_read", 1)
+            perf.note("disk_reads", 1)
+            perf.note_bytes(pj)
+            for line in pj.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(rec, dict) and rec.get("id"):
+                    out.append(rec)
+        with self._cache_lock:
+            self._frags_cache[cat_id] = (key, out)
+            self._norm_cache = None
+            self._id_cache = None
+            self.cache_misses += 1
+        return [dict(f) for f in out]
 
     def _save_fragments(self, cat, frags):
         pj, pt = self._frag_files(cat)
@@ -493,6 +612,8 @@ class MarkerBase:
         # человекочитаемая копия: один фрагмент в строку
         pt.write_text("\n".join(f.get("text", "") for f in frags) + ("\n" if frags else ""),
                       encoding="utf-8")
+        self.invalidate(cat.get("id"))
+        perf.note("disk_reads", 2)
 
     def add_fragment(self, cat_id, text, kind=None, source="manual",
                      note="", aliases=None, force=False, source_file=None):
@@ -697,6 +818,44 @@ class MarkerBase:
                 return f
         return None
 
+    def _norm_index(self):
+        """Индекс normalized -> [(cat, frag)] по кэшированным фрагментам.
+        Строится один раз на состояние базы (задача 15)."""
+        with self._cache_lock:
+            idx = self._norm_cache
+        if idx is not None:
+            return idx
+        idx = {}
+        with perf.span("mb.norm_index"):
+            for cat in self.categories(include_archived=True):
+                for f in self.fragments(cat["id"]):
+                    keys = [f.get("normalized")]
+                    keys += [normalize_fragment(a)
+                             for a in (f.get("aliases") or [])]
+                    for key in keys:
+                        if key:
+                            idx.setdefault(key, []).append((cat, f))
+        with self._cache_lock:
+            self._norm_cache = idx
+        return idx
+
+    def find_fragment_by_id(self, frag_id):
+        """Найти фрагмент по id (кэш по id — без обхода всех категорий)."""
+        if not frag_id:
+            return None
+        with self._cache_lock:
+            idx = getattr(self, "_id_cache", None)
+        if idx is None:
+            idx = {}
+            for cat in self.categories(include_archived=True):
+                for f in self.fragments(cat["id"]):
+                    if f.get("id"):
+                        idx[f["id"]] = f
+            with self._cache_lock:
+                self._id_cache = idx
+        f = idx.get(frag_id)
+        return dict(f) if f else None
+
     def find_fragment_anywhere(self, text):
         """Ищет фрагмент по нормализованному тексту (и алиасам) во ВСЕХ
         категориях, включая архивные. Возвращает список пар (категория,
@@ -705,12 +864,8 @@ class MarkerBase:
         out = []
         if not norm:
             return out
-        for cat in self.categories(include_archived=True):
-            for f in self.fragments(cat["id"]):
-                if f.get("normalized") == norm or any(
-                        normalize_fragment(a) == norm
-                        for a in (f.get("aliases") or [])):
-                    out.append((cat, f))
+        for cat, f in self._norm_index().get(norm, []):
+            out.append((dict(cat), dict(f)))
         return out
 
     def active_fragments(self):
@@ -765,6 +920,310 @@ class MarkerBase:
                         "source": f.get("source", ""),
                         "updated_at": f.get("updated_at", ""),
                         "usage": dict(u) if u else zero_usage()})
+        return out
+
+    # ============================================================ редактор базы
+    # (задача 15): связь фрагмента с категорией != сам фрагмент;
+    # добавление в другую категорию не считается дубликатом.
+
+    def fragment_links(self, text):
+        """Все связи фрагмента: [{category_id, category_name, fragment_id,
+        active, archived, archived_link}] (включая архивные категории)."""
+        out = []
+        for cat, f in self.find_fragment_anywhere(text):
+            out.append({"category_id": cat.get("id"),
+                        "category_name": cat.get("name", "?"),
+                        "fragment_id": f.get("id"),
+                        "active": bool(f.get("active", True)),
+                        "archived": bool(f.get("archived") or
+                                         cat.get("archived")),
+                        "category_archived": bool(cat.get("archived"))})
+        return out
+
+    def add_fragment_to_category(self, cat_id, text, kind=None,
+                                 source="manual", note=""):
+        """Добавить фрагмент в категорию (связь).
+
+        Возвращает {"status": "empty"|"exists"|"added", "fragment",
+        "other_categories": [...]}:
+          exists — фрагмент УЖЕ есть в этой категории (дубликат не создан);
+          added  — создана связь; текст фрагмента не дублируется логически,
+                   если он уже есть в других категориях (это не дубликат).
+        """
+        text = str(text or "").strip()
+        norm = normalize_fragment(text)
+        if not text or not norm:
+            return {"status": "empty", "fragment": None, "other_categories": []}
+        cat = self.get_category(cat_id)
+        if not cat:
+            raise KeyError(cat_id)
+        exist = self.find_fragment(cat_id, text)
+        others = [{"category_id": c.get("id"), "category_name": c.get("name", "?"),
+                   "fragment_id": f.get("id")}
+                  for c, f in self.find_fragment_anywhere(text)
+                  if c.get("id") != cat_id]
+        if exist is not None:
+            return {"status": "exists", "fragment": exist,
+                    "other_categories": others}
+        rec = self.add_fragment(cat_id, text, kind=kind, source=source,
+                                note=note)
+        return {"status": "added" if rec else "empty", "fragment": rec,
+                "other_categories": others}
+
+    def archive_fragment(self, cat_id, frag_id):
+        """Архивировать связь фрагмента с категорией (не удаляет данные)."""
+        cat = self.get_category(cat_id)
+        if not cat:
+            raise KeyError(cat_id)
+        frags = self.fragments(cat_id)
+        found = False
+        for f in frags:
+            if f.get("id") == frag_id:
+                f["active"] = False
+                f["archived"] = True
+                f["archived_at"] = now_iso()
+                f["updated_at"] = now_iso()
+                found = True
+        if found:
+            self._save_fragments(cat, frags)
+        return found
+
+    def restore_fragment(self, cat_id, frag_id):
+        """Восстановить архивный фрагмент (снова участвует в автоанализе)."""
+        cat = self.get_category(cat_id)
+        if not cat:
+            raise KeyError(cat_id)
+        frags = self.fragments(cat_id)
+        found = False
+        for f in frags:
+            if f.get("id") == frag_id:
+                f["active"] = True
+                f["archived"] = False
+                f.pop("archived_at", None)
+                f["updated_at"] = now_iso()
+                found = True
+        if found:
+            self._save_fragments(cat, frags)
+        return found
+
+    def edit_fragment(self, cat_id, frag_id, text=None, kind=None, note=None,
+                      source=None, active=None):
+        """Изменить фрагмент. Возвращает {"ok", "status", "fragment",
+        "old_text", "duplicate"}.
+
+        Текст: при изменении проверяются дубликаты ВНУТРИ категории; старое
+        значение пишется в историю (`history`), ревизия увеличивается.
+        Старые отчёты не переписываются — изменение влияет на будущий
+        автоанализ.
+        """
+        cat = self.get_category(cat_id)
+        if not cat:
+            raise KeyError(cat_id)
+        frags = self.fragments(cat_id)
+        target = None
+        for f in frags:
+            if f.get("id") == frag_id:
+                target = f
+                break
+        if target is None:
+            raise KeyError(frag_id)
+        old_text = target.get("text", "")
+        new_text = old_text if text is None else str(text).strip()
+        if not new_text or not normalize_fragment(new_text):
+            return {"ok": False, "status": "empty", "fragment": None,
+                    "old_text": old_text, "duplicate": False}
+        new_norm = normalize_fragment(new_text)
+        duplicate = False
+        if new_norm != target.get("normalized"):
+            for f in frags:
+                if f.get("id") == frag_id:
+                    continue
+                if f.get("normalized") == new_norm:
+                    duplicate = True
+                    break
+        if duplicate:
+            return {"ok": False, "status": "duplicate", "fragment": None,
+                    "old_text": old_text, "duplicate": True}
+        changed_text = new_text != old_text
+        if changed_text:
+            hist = list(target.get("history") or [])
+            hist.append({"text": old_text, "at": now_iso(),
+                         "rev": int(target.get("rev") or 0)})
+            target["history"] = hist[-20:]
+            target["text"] = new_text
+            target["normalized"] = new_norm
+            target["rev"] = int(target.get("rev") or 0) + 1
+            if kind is None and target.get("kind"):
+                kind = None  # тип не меняем автоматически, если не указан
+        if kind is not None:
+            target["kind"] = kind
+        if note is not None:
+            target["note"] = note
+        if source is not None:
+            target["source"] = source
+        if active is not None:
+            target["active"] = bool(active)
+            target["archived"] = not bool(active)
+        target["updated_at"] = now_iso()
+        self._save_fragments(cat, frags)
+        return {"ok": True, "status": "updated", "fragment": dict(target),
+                "old_text": old_text, "duplicate": False}
+
+    def delete_fragment_everywhere(self, text, backup_root=None, purge=False):
+        """Удалить фрагмент из ВСЕХ категорий.
+
+        По умолчанию (purge=False) — архивирование всех связей (данные на
+        диске целы). purge=True — физическое удаление записей из phrases.jsonl
+        с обязательной резервной копией (backup_root). Возвращает
+        {"mode", "affected", "backup"}.
+        """
+        norm = normalize_fragment(text)
+        if not norm:
+            return {"mode": "none", "affected": [], "backup": ""}
+        links = self.find_fragment_anywhere(text)
+        affected = []
+        backup_dir = ""
+        if purge:
+            paths = []
+            for cat in {c.get("id"): c for c, _f in links}.values():
+                paths.append(str(self._frag_files(cat)[0]))
+            if backup_root and paths:
+                res = make_backup(backup_root, "delete_fragment_forever",
+                                  paths, note="перед физическим удалением «%s»"
+                                  % text)
+                backup_dir = res.get("dir", "")
+            by_cat = {}
+            for cat, f in links:
+                by_cat.setdefault(cat.get("id"), set()).add(f.get("id"))
+            for cat_id, fids in by_cat.items():
+                cat = self.get_category(cat_id)
+                if not cat:
+                    continue
+                keep = [f for f in self.fragments(cat_id)
+                        if f.get("id") not in fids]
+                self._save_fragments(cat, keep)
+                affected.append({"category_id": cat_id,
+                                 "category_name": cat.get("name", "?"),
+                                 "fragment_id": sorted(fids)})
+            return {"mode": "purge", "affected": affected, "backup": backup_dir}
+        for cat, f in links:
+            if self.archive_fragment(cat.get("id"), f.get("id")):
+                affected.append({"category_id": cat.get("id"),
+                                 "category_name": cat.get("name", "?"),
+                                 "fragment_id": f.get("id")})
+        return {"mode": "archive", "affected": affected, "backup": backup_dir}
+
+    def _ref_pair(self, ref):
+        """Нормализовать ссылку на фрагмент: (cat_id, frag_id) или
+        {"category_id", "fragment_id"} (задача 15)."""
+        if isinstance(ref, dict):
+            return ref.get("category_id"), ref.get("fragment_id") or ref.get("id")
+        try:
+            return ref[0], ref[1]
+        except Exception:
+            return None, None
+
+    def bulk_set_active(self, refs, active):
+        """Массово архивировать/восстановить связи. refs — [(cat_id, frag_id)]
+        или [{"category_id", "fragment_id"}]."""
+        done = 0
+        for ref in refs or []:
+            cat_id, frag_id = self._ref_pair(ref)
+            if not cat_id or not frag_id:
+                continue
+            try:
+                ok = (self.restore_fragment(cat_id, frag_id) if active
+                      else self.archive_fragment(cat_id, frag_id))
+            except Exception:
+                ok = False
+            if ok:
+                done += 1
+        return done
+
+    def bulk_add_to_category(self, texts, target_cat_id):
+        """Массово добавить тексты в категорию. Возвращает
+        {"added", "existing", "empty"} (без дубликатов внутри категории)."""
+        added = existing = empty = 0
+        for text in texts or []:
+            res = self.add_fragment_to_category(target_cat_id, text)
+            if res["status"] == "added":
+                added += 1
+            elif res["status"] == "exists":
+                existing += 1
+            else:
+                empty += 1
+        return {"added": added, "existing": existing, "empty": empty}
+
+    def bulk_preview(self, refs, target_cat_id=None, action="add"):
+        """Предпросмотр массовой операции (без изменений на диске)."""
+        out = {"selected": len(refs or []), "added": 0, "existing": 0,
+               "duplicates": 0, "missing": 0}
+        for ref in refs or []:
+            cat_id, frag_id = self._ref_pair(ref)
+            cat = self.get_category(cat_id) if cat_id else None
+            if not cat:
+                out["missing"] += 1
+                continue
+            frag = None
+            if frag_id:
+                frag = next((f for f in self.fragments(cat_id)
+                             if f.get("id") == frag_id), None)
+            elif isinstance(ref, dict) and ref.get("text"):
+                frag = {"text": ref.get("text")}
+            if frag is None:
+                out["missing"] += 1
+                continue
+            if action == "add" and target_cat_id:
+                if self.find_fragment(target_cat_id, frag.get("text", "")):
+                    out["existing"] += 1
+                else:
+                    out["added"] += 1
+            else:
+                out["added"] += 1
+        return out
+
+    def search_fragments(self, query="", category_id=None, polarity=None,
+                         source=None, kind=None, status="active",
+                         usage=None, used=None):
+        """Поиск фрагментов по полям (задача 15).
+
+        status: "active" | "archived" | "all".
+        used:   None | True (есть использования) | False (нет использований).
+        Возвращает список записей с полями: fragment, category,
+        categories (все связи), usage.
+        """
+        q = normalize_fragment(query) if query else ""
+        usage = usage or {}
+        out = []
+        for cat in self.categories(include_archived=(status == "all")):
+            if category_id and cat.get("id") != category_id:
+                continue
+            if polarity and cat_polarity(cat) != polarity:
+                continue
+            for f in self.fragments(cat["id"]):
+                archived = bool(f.get("archived")) or not f.get("active", True)
+                if status == "active" and archived:
+                    continue
+                if status == "archived" and not archived:
+                    continue
+                if source and str(f.get("source", "")) != source:
+                    continue
+                if kind and (f.get("kind") or "") != kind:
+                    continue
+                if q:
+                    hay = [f.get("text", ""), f.get("normalized", ""),
+                           f.get("note", ""), f.get("source", "")]
+                    hay += list(f.get("aliases") or [])
+                    if not any(q in normalize_fragment(h) for h in hay):
+                        continue
+                u = usage.get(f.get("id")) or {}
+                if used is True and not int(u.get("total_occurrences", 0)):
+                    continue
+                if used is False and int(u.get("total_occurrences", 0)):
+                    continue
+                out.append({"fragment": f, "category": cat,
+                            "categories": self.fragment_links(f.get("text", "")),
+                            "usage": u})
         return out
 
     def export_jsonl(self, path, category_ids=None, include_archived=False):
@@ -823,6 +1282,13 @@ class DatasetStore:
             self.meta = {"id": self.root_dir.name,
                          "name": self.root_dir.name,
                          "created_at": now_iso()}
+        # Кэш чтения индекса и статистики (задача 15)
+        self._ds_lock = threading.RLock()
+        self._records_cache = None   # (key, [records])
+        self._usage_cache = None     # (key, (usage, works))
+        self._texts_cache = None     # (key, [texts])
+        self.ds_cache_hits = 0
+        self.ds_cache_misses = 0
 
     @classmethod
     def create(cls, root_dir, name=None, description="", author="",
@@ -1200,14 +1666,39 @@ class DatasetStore:
         out = []
         labels = self._labels_map()
         want = set(source_ids) if source_ids else None
-        for src in self.sources():
+        # Кэш списка текстов (задача 15): ключ — состав/включённость источников
+        # + mtime корневых папок (добавление/удаление файла меняет mtime).
+        key_parts = []
+        srcs = self.sources()
+        for s in srcs:
+            p = s.get("path") or s.get("imported_dir") or ""
+            try:
+                mt = Path(p).stat().st_mtime_ns if p else 0
+            except Exception:
+                mt = 0
+            key_parts.append((s.get("id"), s.get("enabled", True),
+                              s.get("kind"), p, mt))
+        try:
+            lt = self.meta_file.stat().st_mtime_ns
+        except Exception:
+            lt = 0
+        key = (tuple(key_parts), lt, tuple(sorted(want)) if want else None,
+               bool(include_disabled))
+        with self._ds_lock:
+            cached = self._texts_cache
+            if cached is not None and cached[0] == key:
+                self.ds_cache_hits += 1
+                return [dict(t) for t in cached[1]]
+        for src in srcs:
             if want is not None and src.get("id") not in want:
                 continue
             if want is None and not include_disabled \
                     and not src.get("enabled", True):
                 continue
             out.extend(self._source_texts(src, labels))
-        return out
+        with self._ds_lock:
+            self._texts_cache = (key, out)
+        return [dict(t) for t in out]
 
     def import_files(self, src_dir, verdict="на разбор"):
         """Импортировать .txt из папки в texts/<verdict>/ (дедуп по хэшу)."""
@@ -1273,21 +1764,45 @@ class DatasetStore:
     def sqlite_file(self):
         return self.root_dir / "index" / "occurrences.sqlite"
 
+    def invalidate_cache(self):
+        """Сбросить кэш индекса и статистики использования (задача 15)."""
+        with self._ds_lock:
+            self._records_cache = None
+            self._usage_cache = None
+            self._texts_cache = None
+
     def index_records(self):
+        """Записи индекса (кэш по mtime/size файла индекса)."""
+        try:
+            st = self.index_file.stat()
+            key = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return []
+        with self._ds_lock:
+            cached = self._records_cache
+            if cached is not None and cached[0] == key:
+                self.ds_cache_hits += 1
+                return list(cached[1])
         out = []
-        if not self.index_file.exists():
-            return out
-        for line in self.index_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(rec, dict):
-                out.append(rec)
-        return out
+        with perf.span("ds.index_records"):
+            perf.note("files_read", 1)
+            perf.note("disk_reads", 1)
+            perf.note_bytes(self.index_file)
+            for line in self.index_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+        with self._ds_lock:
+            self._records_cache = (key, out)
+            self._usage_cache = None
+            self.ds_cache_misses += 1
+        return list(out)
 
     def index_is_stale(self, base):
         """Индекс устарел, если есть текст новее индекса, состав базы или
@@ -1343,6 +1858,7 @@ class DatasetStore:
         остальных сохраняются); None — все включённые источники.
         """
         self.index_file.parent.mkdir(parents=True, exist_ok=True)
+        perf.note("index_builds", 1)
         frags = base.active_fragments()
         want = set(source_ids) if source_ids else None
         records = []
@@ -1396,16 +1912,30 @@ class DatasetStore:
                 build_sqlite_index(self.index_file, self.sqlite_file)
             except Exception:
                 pass  # sqlite — производный кэш, его отсутствие не критично
+        self.invalidate_cache()
         return {"records": len(records), "texts": len(texts)}
 
     def _usage_index(self, source_ids=None):
         """(usage_map, works_map) по индексу: usage — словарь fragment_id ->
         статистика (ТЗ раздел 5); works — fragment_id -> множество
-        произведений (source_id, file_path)."""
+        произведений (source_id, file_path). Результат кэшируется по
+        (mtime индекса, выбранные источники, включённые источники)."""
+        try:
+            st = self.index_file.stat()
+            idx_key = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            idx_key = None
+        enabled = self._enabled_source_ids()
+        cache_key = (idx_key, tuple(sorted(source_ids)) if source_ids else None,
+                     tuple(sorted(enabled)) if enabled is not None else None)
+        with self._ds_lock:
+            cached = self._usage_cache
+            if cached is not None and cached[0] == cache_key:
+                self.ds_cache_hits += 1
+                return cached[1][0], cached[1][1]
         usage = {}
         works = {}
         want = set(source_ids) if source_ids else None
-        enabled = self._enabled_source_ids()
         for r in self.index_records():
             sid = r.get("source_id")
             # выключенный источник не участвует в счётчиках (ТЗ раздел 10),
@@ -1433,6 +1963,8 @@ class DatasetStore:
                             r.get("file_path") or r.get("file") or ""))
         for fid, ws in works.items():
             usage[fid]["works_count"] = len(ws)
+        with self._ds_lock:
+            self._usage_cache = (cache_key, (usage, works))
         return usage, works
 
     def fragment_usage_map(self, source_ids=None):
@@ -1779,6 +2311,7 @@ def collect_matches(text, fragments):
     text = text or ""
     out = []
     seen = set()
+    norm_cache = {}
     for item in (fragments or []):
         if isinstance(item, (tuple, list)) and len(item) == 2:
             cat, f = item
@@ -1793,7 +2326,7 @@ def collect_matches(text, fragments):
         fid = frag.get("id") or frag.get("fragment_id") or ""
         cid = frag.get("category_id") or ""
         cname = frag.get("category_name") or ""
-        for (s, e) in find_matches(text, needle):
+        for (s, e) in find_matches(text, needle, norm_cache=norm_cache):
             key = (s, e, cid, fid)
             if key in seen:
                 continue

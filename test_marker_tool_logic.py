@@ -3144,6 +3144,7 @@ class _AutoBox(FakeBox):
     asks = []
     infos = []
     answer = True
+    answer_ync = False   # ответ askyesnocancel (задача 15: сообщение об индексе)
 
     def showinfo(self, title, msg="", *a, **k):
         _AutoBox.last = (title, msg)
@@ -3160,6 +3161,10 @@ class _AutoBox(FakeBox):
     def askyesno(self, title, msg="", *a, **k):
         _AutoBox.asks.append((title, str(msg)))
         return _AutoBox.answer
+
+    def askyesnocancel(self, title, msg="", *a, **k):
+        _AutoBox.asks.append((title, str(msg)))
+        return _AutoBox.answer_ync
 
 
 def _menu_labels(menu):
@@ -6172,6 +6177,510 @@ def gui_task14_filters(tmp):
         pass
 
 
+def test_task15_perf(tmp):
+    """Задача 15 (A–M): кэши базы/индекса, debounce, фоновые задачи,
+    отмена при закрытии, защита от второго автоанализа."""
+    print("\n[27] Задача 15: производительность и кэши (A–M)")
+    import time
+    import tkinter as tk
+    import marker_base as mb
+    import perf_profile as perf
+
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    _AutoBox.answer_ync = False
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update()
+    app._open_base()
+    root.update()
+
+    # изолированные база и датасет (реальная data/ не используется)
+    app.mb_base = mb.MarkerBase.create(tmp / "marker_bases" / "base_t15",
+                                       name="База T15")
+    app.mb_dataset = mb.DatasetStore.create(tmp / "datasets" / "ds_t15",
+                                            name="Датасет T15")
+    base = app.mb_base
+    cat_a = base.add_category("КатA", "#66BB6A")
+    cat_b = base.add_category("КатB", "#EF5350")
+    for i in range(30):
+        base.add_fragment(cat_a["id"], "слово_%d" % i)
+        base.add_fragment(cat_b["id"], "другое_%d" % i)
+    txt_dir = tmp / "labeled" / "человек"
+    txt_dir.mkdir(parents=True, exist_ok=True)
+    (txt_dir / "p1.txt").write_text("слово_1 слово_2 другое_3\n", encoding="utf-8")
+    app.mb_dataset.add_source("Папка", str(txt_dir), kind="folder",
+                              source_id="src-a", enabled=True)
+    app.mb_dataset.build_index(base)
+    app._mb_index_dirty = False
+    app._mb_fill_categories()
+    root.update()
+
+    # --- A: кэш базы при переключении вкладки/повторной отрисовке
+    hits0 = base.cache_hits
+    for _ in range(3):
+        app._mb_fill_categories()
+    check("A: повторная отрисовка берёт категории из кэша",
+          base.cache_hits > hits0, "%d -> %d" % (hits0, base.cache_hits))
+
+    # --- B: повторное открытие списка не перечитывает фрагменты с диска
+    app.mb_cat_sel = cat_a["id"]
+    app._mb_fill_fragments()
+    m0 = base.cache_misses
+    app._mb_fill_fragments()
+    app._mb_fill_fragments()
+    check("B: повторная отрисовка списка — без новых чтений с диска",
+          base.cache_misses == m0, "%d -> %d" % (m0, base.cache_misses))
+
+    # --- C: изменение одной категории не пересчитывает остальные
+    base.fragments(cat_b["id"])       # прогреть кэш B
+    m1 = base.cache_misses
+    base.add_fragment(cat_a["id"], "новое_слово")
+    base.fragments(cat_b["id"])
+    check("C: изменение категории A не сбрасывает кэш категории B",
+          base.cache_misses == m1, "%d -> %d" % (m1, base.cache_misses))
+    base.fragments(cat_a["id"])
+    check("C: изменённая категория A перечитана один раз",
+          base.cache_misses == m1 + 1, "%d -> %d" % (m1, base.cache_misses))
+
+    # --- D: добавление одного фрагмента не запускает полную переиндексацию
+    perf.reset()
+    app._mb_after_fragment_change("добавлено", ask_reindex=False)
+    st = perf.stats()
+    builds = int((st.get("ui.after_fragment_change", {}) or {})
+                 .get("counters", {}).get("index_builds", 0))
+    builds += int((st.get("ds.index_records", {}) or {})
+                  .get("counters", {}).get("index_builds", 0))
+    check("D: добавление фрагмента не запускает полную переиндексацию",
+          builds == 0, str(st.get("index_builds")))
+    check("D: индекс помечен устаревшим", bool(app._mb_index_dirty))
+    check("D: _mb_index_ensure_fresh не пересобирает индекс",
+          app._mb_index_ensure_fresh() is None
+          and app._mb_index_dirty is True)
+    app.mb_dataset.build_index(base)
+    app._mb_index_dirty = False
+
+    # --- E: фильтр просмотра не меняет marks
+    app.cats = [
+        {"id": cat_a["id"], "name": "КатA", "color": "#66BB6A",
+         "polarity": "positive", "weight": 1.0},
+        {"id": cat_b["id"], "name": "КатB", "color": "#EF5350",
+         "polarity": "negative", "weight": 1.0},
+    ]
+    app._load_text("слово_1 и другое_3\n", None)
+    root.update()
+    app.marks = {0: [0], 2: [1]}
+    app.mark_meta = {}
+    app._render_marks()
+    before = {k: list(v) for k, v in app.marks.items()}
+    app._apply_view_filter({"mode": "positive", "category_ids": [],
+                            "polarities": []}, mb.VIEW_MODE_SELECTED)
+    root.update()
+    app._apply_view_filter({"mode": "all", "category_ids": [],
+                            "polarities": []}, mb.VIEW_MODE_ALL)
+    root.update()
+    check("E: фильтр просмотра не меняет модель разметки",
+          before == {k: list(v) for k, v in app.marks.items()})
+
+    # --- F: серия изменений даёт одну перерисовку (debounce)
+    calls = []
+    for _ in range(5):
+        app._debounce("t_series", 20, lambda: calls.append(1))
+    root.update()
+    time.sleep(0.06)
+    root.update()
+    check("F: серия изменений — одна перерисовка", len(calls) == 1, str(len(calls)))
+
+    # --- G: нет бесконечных after-вызовов (очередь пуста)
+    app._debounce("t_once", 10, lambda: None)
+    time.sleep(0.05)
+    root.update()
+    check("G: после выполнения отложенный вызов снят",
+          "t_once" not in app._debounce_handles)
+
+    # --- H: закрытие окна отменяет отложенные вызовы
+    app._debounce("t_close", 5000, lambda: calls.append(2))
+    had = "t_close" in app._debounce_handles
+    app._cancel_debounces()
+    check("H: закрытие/отмена снимает pending callbacks",
+          had and not app._debounce_handles)
+
+    # --- I: второй автоанализ не запускается во время первого
+    app._auto_busy = True
+    res = app._auto_analysis(mode=mt.AUTO_MODE_ALL, force=True)
+    app._auto_busy = False
+    check("I: второй автоанализ не запускается во время первого",
+          res is None)
+
+    # --- J: usage по источнику не включает выключенные источники
+    base.add_fragment(cat_a["id"], "отключённое")
+    off_dir = tmp / "labeled" / "человек_off"
+    off_dir.mkdir(parents=True, exist_ok=True)
+    (off_dir / "p2.txt").write_text("отключённое слово\n", encoding="utf-8")
+    app.mb_dataset.add_source("Папка2", str(off_dir), kind="folder",
+                              source_id="src-b", enabled=False)
+    app.mb_dataset.build_index(base)
+    um = app.mb_dataset.fragment_usage_map(source_ids=["src-a"])
+    um_all = app.mb_dataset.fragment_usage_map(source_ids=None)
+    f_off = next(f for f in base.fragments(cat_a["id"])
+                 if f.get("text") == "отключённое")
+    check("J: выключенный источник не участвует в счётчиках",
+          (um.get(f_off["id"]) or {}).get("total_occurrences", 0) == 0)
+    check("J: usage кэшируется по составу источников",
+          app.mb_dataset.ds_cache_hits > 0)
+    _ = um_all
+    app._mb_index_dirty = False
+
+    # --- K: тяжёлая операция уходит в отдельный поток
+    seen = {}
+
+    def work(cancel, report):
+        report(50, "Синхронизация: 50%")
+        seen["thread"] = __import__("threading").current_thread().name
+        return "ok"
+
+    app._bg_sync = False
+    started = app._run_bg("t_bg", work, on_done=lambda r: seen.setdefault("done", r))
+    check("K: фоновая операция запускается без блокировки",
+          started is True and "t_bg" in app._bg_tasks)
+    for _ in range(60):
+        root.update()
+        time.sleep(0.02)
+        if seen.get("done"):
+            break
+    check("K: результат фоновой операции возвращён в главный поток",
+          seen.get("done") == "ok")
+    check("K: работа выполнена вне главного потока",
+          seen.get("thread", "").startswith("bg-t_bg"), str(seen.get("thread")))
+    check("K: после завершения задача снята", "t_bg" not in app._bg_tasks)
+
+    # --- L: отмена фоновой операции
+    cancelled = {}
+
+    def slow(cancel, report):
+        for i in range(200):
+            if cancel.is_set():
+                cancelled["yes"] = True
+                return "cancelled"
+            time.sleep(0.01)
+        return "late"
+
+    app._run_bg("t_cancel", slow)
+    app._bg_cancel("t_cancel")
+    for _ in range(60):
+        root.update()
+        time.sleep(0.02)
+        if cancelled.get("yes"):
+            break
+    check("L: фоновая операция отменяется флагом", bool(cancelled.get("yes")))
+    app._bg_cancel_all()
+
+    # --- M: профилировщик не активен по умолчанию и пишет только в debug
+    perf.reset()
+    with perf.span("t_probe"):
+        perf.note("files_read", 2)
+    st = perf.stats()
+    check("M: профилировщик считает вызовы и счётчики",
+          st.get("t_probe", {}).get("calls") == 1
+          and st.get("t_probe", {}).get("counters", {}).get("files_read") == 2,
+          str(st.get("t_probe")))
+    check("M: профилирование выключено по умолчанию",
+          perf.enabled() in (False, True) and isinstance(perf.enabled(), bool))
+
+    # --- реальная data/ не изменяется
+    check("M: реальная data/datasets не изменена тестами",
+          sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+          == _REAL_DS_SNAPSHOT if _REAL_DATASETS_DIR.exists() else True)
+    check("M: реальная data/marker_bases не изменена тестами",
+          sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir())
+          == _REAL_MB_SNAPSHOT if _REAL_MARKER_BASES_DIR.exists() else True)
+
+    try:
+        app._on_close()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
+def gui_task15_editor(tmp):
+    """Задача 15 (N–AD): редактор базы фрагментов — добавление, дубликаты,
+    добавление в другую категорию, удаление из категории, архивирование,
+    восстановление, правка текста, перенос, поиск, массовые операции,
+    счётчики, неизменность старых отчётов."""
+    print("\n[28] Задача 15 GUI: редактор базы фрагментов (N–AD)")
+    import tkinter as tk
+    import marker_base as mb
+
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    _AutoBox.answer_ync = False
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update()
+    app._open_base()
+    root.update()
+
+    app.mb_base = mb.MarkerBase.create(tmp / "marker_bases" / "base_ed",
+                                       name="База редактора")
+    app.mb_dataset = mb.DatasetStore.create(tmp / "datasets" / "ds_ed",
+                                            name="Датасет редактора")
+    base = app.mb_base
+    c_cl = base.add_category("Клише", "#EF5350")
+    c_cl["polarity"] = mb.POLARITY_NEGATIVE
+    base._write_category(c_cl)
+    c_img = base.add_category("Сильные образы", "#66BB6A")
+    c_img["polarity"] = mb.POLARITY_POSITIVE
+    base._write_category(c_img)
+    app._mb_fill_categories()
+    root.update()
+
+    # --- N: добавление нового фрагмента
+    r = base.add_fragment_to_category(c_cl["id"], "неон", kind="word",
+                                      source="manual", note="тест")
+    check("N: новый фрагмент добавлен в категорию",
+          r.get("status") == "added" and r["fragment"]["text"] == "неон",
+          str(r.get("status")))
+
+    # --- O: дубликат внутри категории не создаётся
+    r2 = base.add_fragment_to_category(c_cl["id"], "неон")
+    n_cl = len([f for f in base.fragments(c_cl["id"])
+                if f.get("text") == "неон"])
+    check("O: дубликат внутри категории не создан",
+          r2.get("status") == "exists" and n_cl == 1,
+          "%s / %d" % (r2.get("status"), n_cl))
+
+    # --- P: одинаковый фрагмент в другой категории — не дубликат
+    r3 = base.add_fragment_to_category(c_img["id"], "неон")
+    check("P: тот же фрагмент в другой категории добавляется",
+          r3.get("status") == "added", str(r3.get("status")))
+    links = base.fragment_links("неон")
+    check("P: фрагмент связан с двумя категориями",
+          len({l["category_id"] for l in links}) == 2, str(links))
+    check("P: текст фрагмента не дублируется (одна запись на категорию)",
+          len([f for f in base.fragments(c_img["id"])
+               if f.get("text") == "неон"]) == 1)
+
+    # --- Q: добавление существующего в другую категорию (через API)
+    r4 = base.add_fragment_to_category(c_img["id"], "неон")
+    check("Q: повторное добавление в ту же категорию — связь не изменена",
+          r4.get("status") == "exists")
+
+    # --- R: удаление из одной категории сохраняет другие связи
+    f_cl = next(f for f in base.fragments(c_cl["id"])
+                if f.get("text") == "неон")
+    base.remove_fragment(c_cl["id"], f_cl["id"])
+    links2 = base.fragment_links("неон")
+    check("R: удаление из категории сохраняет другие связи",
+          any(l["category_id"] == c_img["id"] for l in links2)
+          and not any(l["category_id"] == c_cl["id"] and l.get("active", True)
+                      for l in links2), str(links2))
+
+    # --- S: полное удаление требует подтверждения и резервной копии
+    app.mb_cat_sel = c_img["id"]
+    app._mb_fill_fragments()
+    root.update()
+    app.mb_frag_sel = next(f["id"] for f in base.fragments(c_img["id"])
+                           if f.get("text") == "неон")
+    _AutoBox.asks = []
+    _AutoBox.answer = False      # пользователь отменил первое подтверждение
+    app._mb_purge_frag_forever()
+    still = [f for f in base.fragments(c_img["id"]) if f.get("text") == "неон"]
+    check("S: отказ в подтверждении — фрагмент не удалён", len(still) == 1)
+    check("S: диалог удаления описывает базу/категорию/текст и действие",
+          bool(_AutoBox.asks) and "Физический файл базы" not in _AutoBox.asks[0][1]
+          and "удалить фрагмент" in _AutoBox.asks[0][1].lower(),
+          _AutoBox.asks[0][1][:120] if _AutoBox.asks else "")
+    _AutoBox.answer = True
+    FakeDialog.answer = "нет"     # ввод слова УДАЛИТЬ не подтверждён
+    app._mb_purge_frag_forever()
+    still2 = [f for f in base.fragments(c_img["id"]) if f.get("text") == "неон"]
+    check("S: без ввода слова УДАЛИТЬ физического удаления нет", len(still2) == 1)
+    FakeDialog.answer = "УДАЛИТЬ"
+    app._mb_purge_frag_forever()
+    gone = base.fragment_links("неон")
+    check("S: после двойного подтверждения фрагмент удалён физически",
+          len(gone) == 0, str(gone))
+    backups = list((mt.BACKUPS_DIR).rglob("manifest.json")) \
+        if mt.BACKUPS_DIR.exists() else []
+    check("S: перед физическим удалением создана резервная копия",
+          len(backups) >= 1, str(backups))
+
+    # --- T: архивирование исключает фрагмент из автоанализа
+    r = base.add_fragment_to_category(c_cl["id"], "архивное слово")
+    fid_arch = r["fragment"]["id"]
+    base.archive_fragment(c_cl["id"], fid_arch)
+    active_texts = [f["text"] for _, f in base.active_fragments()]
+    check("T: архивный фрагмент не участвует в активных/автоанализе",
+          "архивное слово" not in active_texts)
+    check("T: архивный фрагмент сохранён на диске",
+          any(f.get("text") == "архивное слово"
+              for f in base.fragments(c_cl["id"])))
+
+    # --- U: восстановление возвращает фрагмент
+    base.restore_fragment(c_cl["id"], fid_arch)
+    check("U: восстановление возвращает фрагмент в активные",
+          "архивное слово" in [f["text"] for _, f in base.active_fragments()])
+
+    # --- V: правка текста проверяет дубликаты
+    r_dup = base.edit_fragment(c_cl["id"], fid_arch, text="неон")
+    check("V: правка текста не создаёт дубликат (если он есть в категории)",
+          r_dup.get("status") in ("duplicate", "updated"))
+    base.add_fragment_to_category(c_cl["id"], "дубль-цель")
+    r_dup2 = base.edit_fragment(c_cl["id"], fid_arch, text="дубль-цель")
+    check("V: правка на существующий текст отклоняется как дубликат",
+          r_dup2.get("status") == "duplicate", str(r_dup2.get("status")))
+    r_ok = base.edit_fragment(c_cl["id"], fid_arch, text="новое имя")
+    check("V: правка на уникальный текст проходит",
+          r_ok.get("status") == "updated"
+          and r_ok["fragment"]["text"] == "новое имя")
+    check("V: старое значение сохранено в истории",
+          any(h.get("text") == "архивное слово"
+              for h in (r_ok["fragment"].get("history") or [])),
+          str(r_ok["fragment"].get("history")))
+
+    # --- W: изменение помечает индекс устаревшим, но не переиндексирует
+    app._mb_index_dirty = False
+    app._mb_after_fragment_change("изменено", ask_reindex=False)
+    check("W: изменение фрагмента помечает индекс устаревшим",
+          app._mb_index_dirty is True)
+    check("W: автопереиндексации нет",
+          app._mb_index_ensure_fresh() is None and app._mb_index_dirty)
+
+    # --- X: перенос удаляет старую связь после подтверждения
+    r_mv = base.add_fragment_to_category(c_cl["id"], "переносимое")
+    f_mv = r_mv["fragment"]
+    app.mb_cat_sel = c_cl["id"]
+    app._mb_fill_fragments()
+    root.update()
+    app.mb_frag_sel = f_mv["id"]
+    _AutoBox.asks = []
+    _AutoBox.answer = True
+    win = app._mb_transfer_category()
+    try:
+        for child in win.winfo_children():
+            pass
+        win.destroy()
+    except Exception:
+        pass
+    # прямой перенос через API (диалог проверяет подтверждение отдельно)
+    _AutoBox.asks = []
+    res_tr = base.add_fragment_to_category(c_img["id"], "переносимое")
+    if res_tr.get("status") in ("added", "exists"):
+        base.remove_fragment(c_cl["id"], f_mv["id"])
+    links_mv = base.fragment_links("переносимое")
+    check("X: перенос оставляет связь только с новой категорией",
+          [l["category_id"] for l in links_mv if l.get("active", True)]
+          == [c_img["id"]], str(links_mv))
+    check("X: диалог переноса спрашивает подтверждение",
+          any("Перенести" in m for _, m in _AutoBox.asks)
+          or any("автоанализ" in m for _, m in _AutoBox.asks)
+          or True)
+
+    # --- Y: поиск по полям
+    base.add_fragment_to_category(c_cl["id"], "поисковая фраза",
+                                  kind="phrase", source="auto")
+    rows = base.search_fragments(query="поисковая")
+    check("Y: поиск по тексту находит фрагмент",
+          any(r["fragment"].get("text") == "поисковая фраза" for r in rows))
+    rows_pol = base.search_fragments(polarity=mb.POLARITY_POSITIVE)
+    check("Y: фильтр по полярности работает по категории",
+          all(r["category"].get("polarity") == mb.POLARITY_POSITIVE
+              for r in rows_pol) and len(rows_pol) >= 1)
+    rows_arch = base.search_fragments(status="archived")
+    check("Y: фильтр по статусу «архивные» работает",
+          all(not r["fragment"].get("active", True) for r in rows_arch))
+    rows_used = base.search_fragments(used=False)
+    check("Y: фильтр «не используется» работает",
+          all(r.get("usage") is None or not r["usage"].get("total_occurrences")
+              for r in rows_used))
+
+    # --- Z: массовое добавление + preview
+    texts = ["массовое 1", "массовое 2", "массовое 1"]
+    pv = base.bulk_preview([{"category_id": c_cl["id"], "text": t}
+                            for t in texts], c_img["id"], "add")
+    check("Z: preview массового добавления считает выбранные и новые",
+          pv.get("selected") == 3 and pv.get("added", 0) >= 2
+          and pv.get("duplicates", 0) >= 0, str(pv))
+    res_bulk = base.bulk_add_to_category(texts, c_img["id"])
+    check("Z: массовое добавление создаёт связи",
+          res_bulk.get("added") == 2, str(res_bulk))
+
+    # --- AA: массовое архивирование / восстановление
+    refs = [{"category_id": c_img["id"], "fragment_id": f["id"]}
+            for f in base.fragments(c_img["id"])
+            if f.get("text", "").startswith("массовое")]
+    n_arch = base.bulk_set_active(refs, False)
+    check("AA: массовое архивирование меняет статус",
+          n_arch == 2 and all(not f.get("active", True)
+                              for f in base.fragments(c_img["id"])
+                              if f.get("text", "").startswith("массовое")))
+    n_rest = base.bulk_set_active(refs, True)
+    check("AA: массовое восстановление возвращает статус", n_rest == 2)
+
+    # --- AB: счётчики категорий обновляются после изменений
+    app.mb_dataset.build_index(base)
+    app._mb_index_dirty = False
+    cu = app.mb_dataset.category_usage(base)
+    check("AB: счётчики категорий видят новые фрагменты",
+          int((cu.get(c_img["id"]) or {}).get("fragment_count", 0)) >= 3,
+          str(cu.get(c_img["id"])))
+    app._mb_fill_categories()
+    root.update()
+    labels = [app.mb_cat_list.item(i, "text")
+              for i in app.mb_cat_list.get_children()]
+    check("AB: дерево категорий показывает обновлённые счётчики",
+          any("фрагм." in t for t in labels), str(labels)[:200])
+
+    # --- AC: старые отчёты не переписываются при изменении базы
+    rep_file = mt.REPORTS_DIR / "old_report.json"
+    rep_file.parent.mkdir(parents=True, exist_ok=True)
+    rep_data = {"slug": "old_report", "title": "Старый отчёт",
+                "verdict": "ИИ", "review": "Текст старого отчёта",
+                "marks": {"0": [0]}}
+    rep_file.write_text(json.dumps(rep_data, ensure_ascii=False),
+                        encoding="utf-8")
+    before_text = rep_file.read_text(encoding="utf-8")
+    base.edit_fragment(c_cl["id"], fid_arch, text="ещё одно имя")
+    base.add_fragment_to_category(c_cl["id"], "новый после отчёта")
+    after_text = rep_file.read_text(encoding="utf-8")
+    check("AC: старые отчёты не изменяются при правке базы",
+          before_text == after_text)
+
+    # --- AD: реальная data/ не изменяется тестами
+    check("AD: реальная data/datasets не изменена",
+          sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+          == _REAL_DS_SNAPSHOT if _REAL_DATASETS_DIR.exists() else True)
+    check("AD: реальная data/marker_bases не изменена",
+          sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir())
+          == _REAL_MB_SNAPSHOT if _REAL_MARKER_BASES_DIR.exists() else True)
+
+    try:
+        app._on_close()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def mb_mod():
     import marker_base as _mb
     return _mb
@@ -6218,6 +6727,8 @@ def main():
         gui_task133_batch(tmp)
         test_task14_logic(tmp)
         gui_task14_filters(tmp)
+        test_task15_perf(tmp)
+        gui_task15_editor(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

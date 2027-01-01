@@ -7,12 +7,16 @@
 """
 import ast
 import csv
+import functools
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import sys
+import threading
+import time
 import traceback
 import datetime
 from bisect import bisect_right
@@ -37,6 +41,53 @@ except Exception:
     _TRAY_OK = False
 
 import marker_base as mb  # база маркеров, датасеты, индекс вхождений (чистая логика)
+
+try:
+    import perf_profile as perf
+except Exception:  # профилирование необязательно
+    class _PerfStub(object):
+        def note(self, *a, **k):
+            return None
+
+        def note_bytes(self, *a, **k):
+            return None
+
+        def record(self, *a, **k):
+            return None
+
+        def span(self, *a, **k):
+            import contextlib
+
+            @contextlib.contextmanager
+            def _cm():
+                yield {}
+            return _cm()
+
+        def configure(self, *a, **k):
+            return None
+
+    perf = _PerfStub()
+
+
+def perf_timed(label):
+    """Декоратор замера: пишет wall time в диагностический профиль.
+
+    Диагностика не показывается пользователю и включается только
+    AIDETECTOR_PROFILE=1 или настройкой profile_enabled (задача 15).
+    """
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            t0 = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                try:
+                    perf.record(label, time.perf_counter() - t0)
+                except Exception:
+                    pass
+        return wrapper
+    return deco
 try:  # PDF-экспорт отчётов (собственный генератор, без внешних зависимостей)
     import pdf_export as _pdf
 except Exception:  # noqa: BLE001 — без PDF станок работает, кнопка даст сообщение
@@ -2836,6 +2887,26 @@ class App:
         self.mb_src_info = None
         self.current_dataset_id = None
         self._mb_stats_filter = "Все"
+        # --- производительность (задача 15) ---------------------------------
+        # Кэши на уровне приложения (инвалидируются по ключу) и отложенные
+        # обновления (debounce) с отменой при закрытии окна.
+        self._mb_usage_cache = None       # (key, (usage, cats_usage))
+        self._mb_usage_key = None
+        self._debounce_handles = {}       # name -> after id
+        self._debounce_last = {}          # name -> time (throttle)
+        self._bg_tasks = {}               # name -> {"thread", "cancel"}
+        self._bg_sync = False             # тесты/оффлайн: выполнять синхронно
+        self._auto_running = False        # защита от второго автоанализа
+        self._ui_batch_depth = 0          # пакетная перерисовка
+        self.mb_frag_status_var = None    # фильтр статуса фрагментов
+        self.mb_frag_menu = None
+        self._mb_last_save_prompt = False
+        # профилирование: только диагностика, пользователю не показывается
+        try:
+            perf.configure(enabled_flag=bool(st.get("profile_enabled", False))
+                           or perf.enabled())
+        except Exception:
+            pass
 
         self._build()
         self._apply_alpha()
@@ -5005,6 +5076,7 @@ class App:
             pass
         return len(self.cats) - 1
 
+    @perf_timed("ui.auto_analysis")
     def _auto_analysis(self, mode=None, force=False):
         """Автоанализ текущего текста по активной базе маркеров.
 
@@ -5598,6 +5670,7 @@ class App:
 
     _cat_tag_prefix = "cat_"
 
+    @perf_timed("ui.render_marks")
     def _render_marks(self):
         """Закрашивает разметку в редакторе.
 
@@ -5767,6 +5840,7 @@ class App:
                 vm = mb.VIEW_MODE_ALL
         return {"mode": mode, "category_ids": cat_ids, "polarities": []}, vm
 
+    @perf_timed("ui.apply_view_filter")
     def _apply_view_filter(self, flt=None, mode=None):
         """Применить фильтр просмотра (только отображение)."""
         if flt is None or mode is None:
@@ -5890,6 +5964,7 @@ class App:
         except Exception:
             pass
 
+    @perf_timed("ui.refresh_report")
     def _refresh_report(self):
         self.report.delete(0, "end")
         self.report_items = []
@@ -6275,6 +6350,7 @@ class App:
         if self._base_alive():
             self._base_fill_list()
 
+    @perf_timed("ui.open_base")
     def _open_base(self):
         if self._base_alive():
             activate_window(self.base_win, self.root)
@@ -7220,24 +7296,205 @@ class App:
             else "произведениях"
         return "%d %s в %d %s" % (total, u, works, w)
 
-    def _mb_mark_index_dirty(self):
-        """Индекс вхождений устарел — пересобрать при следующем показе."""
-        self._mb_index_dirty = True
+    # --- отложенные обновления и фоновые задачи (задача 15) --------------
 
-    def _mb_index_ensure_fresh(self):
-        if self.mb_dataset is None or self.mb_base is None:
-            return
-        if getattr(self, "_mb_skip_index_refresh", False):
-            # сохранение фрагмента помечает индекс устаревшим, но НЕ тянет
-            # тяжёлую переиндексацию — её запускает кнопка «Обновить индекс»
-            return
+    def _debounce(self, name, delay_ms, fn):
+        """Отложенный вызов: серия изменений даёт один запуск (debounce).
+
+        Использует after/after_cancel; при закрытии окна все отложенные
+        вызовы отменяются (_cancel_debounces).
+        """
         try:
-            if getattr(self, "_mb_index_dirty", False) \
-                    or self.mb_dataset.index_is_stale(self.mb_base):
-                self.mb_dataset.build_index(self.mb_base)
-                self._mb_index_dirty = False
+            old = self._debounce_handles.get(name)
+            if old is not None:
+                try:
+                    self.root.after_cancel(old)
+                except Exception:
+                    pass
+            holder = {}
+
+            def run():
+                self._debounce_handles.pop(name, None)
+                try:
+                    fn()
+                except Exception:
+                    pass
+
+            holder["id"] = self.root.after(int(delay_ms), run)
+            self._debounce_handles[name] = holder["id"]
         except Exception:
             pass
+
+    def _throttle(self, name, interval_ms, fn):
+        """Не чаще одного раза в interval_ms (для движений мыши/tooltip)."""
+        try:
+            now = time.time() * 1000.0
+            last = self._debounce_last.get(name, 0.0)
+            if now - last < interval_ms:
+                return False
+            self._debounce_last[name] = now
+            fn()
+            return True
+        except Exception:
+            return False
+
+    def _cancel_debounces(self, name=None):
+        """Отменить отложенные вызовы (все или по имени)."""
+        try:
+            if name is not None:
+                ids = [self._debounce_handles.pop(name, None)]
+            else:
+                ids = list(self._debounce_handles.values())
+                self._debounce_handles.clear()
+            for after_id in ids:
+                if after_id is not None:
+                    try:
+                        self.root.after_cancel(after_id)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _run_bg(self, name, work, on_done=None, on_error=None, sync=False,
+                progress=None):
+        """Выполнить тяжёлую операцию вне главного потока Tkinter.
+
+        Правила (задача 15, §6): Tkinter меняется ТОЛЬКО из главного потока —
+        поток кладёт результат в очередь, а главный поток забирает его через
+        after(); вторая такая же операция не запускается; операция
+        отменяется через `_bg_cancel(name)`; закрытие окна отменяет задачи.
+        `sync=True` — выполнить сразу в текущем потоке (тесты/мелочь).
+        `work(cancel_event, report)` — работа; `report(percent, text)` —
+        прогресс (из потока попадает в UI через очередь).
+        """
+        task = self._bg_tasks.get(name)
+        if task and task.get("thread") is not None and task["thread"].is_alive():
+            return False
+        cancel = threading.Event()
+        q = getattr(self, "_bg_queue", None)
+        if q is None:
+            q = queue.Queue()
+            self._bg_queue = q
+        self._bg_tasks[name] = {"thread": None, "cancel": cancel,
+                                "on_done": on_done, "on_error": on_error,
+                                "progress": progress}
+
+        def runner():
+            try:
+                res = work(cancel, lambda pct, txt: q.put(
+                    (name, "progress", (pct, txt))))
+            except Exception as exc:  # noqa: BLE001
+                q.put((name, "error", exc))
+                return
+            q.put((name, "done", res))
+
+        if sync or getattr(self, "_bg_sync", False):
+            try:
+                res = work(cancel, lambda pct, txt: self._flash_status(txt))
+            except Exception as exc:  # noqa: BLE001
+                if on_error is not None:
+                    on_error(exc)
+                self._bg_tasks.pop(name, None)
+                return None
+            self._bg_tasks.pop(name, None)
+            if on_done is not None:
+                on_done(res)
+            return res
+        th = threading.Thread(target=runner, name="bg-" + name, daemon=True)
+        self._bg_tasks[name]["thread"] = th
+        th.start()
+        # опрос очереди планируется из ГЛАВНОГО потока
+        try:
+            self._bg_schedule_poll()
+        except Exception:
+            pass
+        return True
+
+    def _bg_schedule_poll(self, delay=30):
+        if getattr(self, "_bg_poll_after", None):
+            return
+        try:
+            self._bg_poll_after = self.root.after(delay, self._bg_poll)
+        except Exception:
+            self._bg_poll_after = None
+
+    def _bg_poll(self):
+        """Главный поток: забрать готовые результаты фоновых задач."""
+        self._bg_poll_after = None
+        q = getattr(self, "_bg_queue", None)
+        if q is None:
+            return
+        while True:
+            try:
+                name, kind, payload = q.get_nowait()
+            except Exception:
+                break
+            task = self._bg_tasks.get(name) or {}
+            if kind == "progress":
+                try:
+                    pct, txt = payload
+                    self._flash_status(txt)
+                    cb = task.get("progress")
+                    if cb is not None:
+                        cb(pct, txt)
+                except Exception:
+                    pass
+                continue
+            self._bg_tasks.pop(name, None)
+            if kind == "done":
+                cb = task.get("on_done")
+                if cb is not None:
+                    try:
+                        cb(payload)
+                    except Exception:
+                        pass
+            else:
+                cb = task.get("on_error")
+                if cb is not None:
+                    try:
+                        cb(payload)
+                    except Exception:
+                        pass
+        if self._bg_tasks:
+            self._bg_schedule_poll(50)
+
+    def _bg_cancel(self, name):
+        """Отменить фоновую задачу (флаг отмены; поток завершится сам)."""
+        task = self._bg_tasks.get(name)
+        if not task:
+            return False
+        try:
+            task["cancel"].set()
+            return True
+        except Exception:
+            return False
+
+    def _bg_cancel_all(self):
+        for name in list(self._bg_tasks.keys()):
+            self._bg_cancel(name)
+
+    # --- индекс и кэш использования ---------------------------------------
+
+    def _mb_mark_index_dirty(self):
+        """Индекс вхождений устарел. Автоматической переиндексации НЕТ:
+        её запускает кнопка «Обновить индекс» (задача 15)."""
+        self._mb_index_dirty = True
+        self._mb_usage_cache = None
+        self._mb_usage_key = None
+        try:
+            if self.mb_dataset is not None:
+                self.mb_dataset.invalidate_cache()
+        except Exception:
+            pass
+
+    def _mb_index_ensure_fresh(self):
+        """Совместимость: НЕ пересобирает индекс автоматически.
+
+        Полная переиндексация после каждого изменения базы — причина
+        тормозов (задача 15). Индекс строится только по кнопке
+        «Обновить индекс» / «Переиндексировать».
+        """
+        return None
 
     def _mb_index_counts(self):
         """fragment_id -> (total, works_count) из индекса (кэш на показ)."""
@@ -7801,6 +8058,7 @@ class App:
         except Exception as exc:
             self._flash_status("Не удалось открыть папку: %s" % exc)
 
+    @perf_timed("ui.rebuild_index")
     def _mb_rebuild_index(self):
         if self.mb_dataset is None or self.mb_base is None:
             self._flash_status("Индекс: датасет или база не выбраны")
@@ -8087,12 +8345,23 @@ class App:
         e_frag_search.pack(side="left")
         set_placeholder(e_frag_search, "Поиск по фрагментам")
         add_tooltip(e_frag_search, "Найдите фрагмент по слову, фразе или заметке.")
+        # debounce (задача 15): серия нажатий даёт одну перерисовку списка
+        e_frag_search.bind("<KeyRelease>", lambda e: self._debounce(
+            "mb_frag_search", 250, self._mb_fill_fragments))
         b_frag_find = tk.Button(srow2, text="Поиск", command=self._mb_fill_fragments)
         b_frag_find.pack(side="left", padx=2)
         add_tooltip(b_frag_find, "Отфильтровать фрагменты категории по строке поиска.")
         self.mb_exact_var = tk.BooleanVar(value=False)
         tk.Checkbutton(srow2, text="точное", variable=self.mb_exact_var,
                        command=self._mb_fill_fragments).pack(side="left")
+        # статус фрагментов: активные / архивные / все (задача 15, §14)
+        self.mb_frag_status_var = tk.StringVar(value="активные")
+        for v in ("активные", "архивные", "все"):
+            rb = tk.Radiobutton(srow2, text=v, value=v,
+                                variable=self.mb_frag_status_var,
+                                command=self._mb_fill_fragments)
+            rb.pack(side="left")
+            add_tooltip(rb, "Показать фрагменты со статусом «%s»." % v)
         tk.Label(srow2, text="вердикт:").pack(side="left", padx=(6, 0))
         self.mb_verdict_var = tk.StringVar(value=self.mb_verdict_filter)
         cb_verdict = ttk.Combobox(srow2, textvariable=self.mb_verdict_var, width=11,
@@ -8144,6 +8413,52 @@ class App:
         b_find.pack(side="left", padx=2)
         add_tooltip(b_find, "Показать произведения, где встречается фрагмент "
                             "(окно «Использование фрагмента»).")
+
+        # --- редактор фрагментов (задача 15, §10–§19) ---------------------
+        erow = tk.Frame(mid)
+        erow.pack(fill="x", pady=(4, 0))
+        b_add_frag = tk.Button(erow, text="Добавить фрагмент…",
+                               command=self._mb_add_fragment_dialog)
+        b_add_frag.pack(side="left")
+        add_tooltip(b_add_frag, "Добавить слово или фразу: категория, тип, "
+                                "полярность, заметка, источник, активность.")
+        b_add_cat = tk.Button(erow, text="Добавить в категорию…",
+                              command=self._mb_add_to_category)
+        b_add_cat.pack(side="left", padx=2)
+        add_tooltip(b_add_cat, "Добавить фрагмент ещё и в другую категорию. "
+                               "Текст не дублируется — создаётся связь.")
+        b_transfer = tk.Button(erow, text="Перенести в категорию…",
+                               command=self._mb_transfer_category)
+        b_transfer.pack(side="left", padx=2)
+        add_tooltip(b_transfer, "Перенести фрагмент: добавить связь с новой "
+                                "категорией и убрать старую (после подтверждения).")
+        b_del_frag = tk.Button(erow, text="Удалить…",
+                               command=self._mb_delete_menu)
+        b_del_frag.pack(side="left", padx=2)
+        add_tooltip(b_del_frag, "Удалить фрагмент из текущей категории, из всех "
+                                "категорий или окончательно (с подтверждением).")
+        erow2 = tk.Frame(mid)
+        erow2.pack(fill="x", pady=2)
+        b_arch_frag = tk.Button(erow2, text="Архивировать",
+                                command=self._mb_archive_frag)
+        b_arch_frag.pack(side="left")
+        add_tooltip(b_arch_frag, "Архивировать фрагмент: он не участвует в "
+                                 "автоанализе и активных счётчиках, но остаётся на диске.")
+        b_restore_frag = tk.Button(erow2, text="Восстановить",
+                                   command=self._mb_restore_frag)
+        b_restore_frag.pack(side="left", padx=2)
+        add_tooltip(b_restore_frag, "Вернуть архивный фрагмент в активные.")
+        b_bulk = tk.Button(erow2, text="Массово…",
+                           command=self._mb_bulk_menu)
+        b_bulk.pack(side="left", padx=2)
+        add_tooltip(b_bulk, "Массовые операции над выбранными фрагментами "
+                            "(Ctrl+клик / Shift+клик): добавить в категорию, "
+                            "архивировать, восстановить, экспортировать, проверить дубликаты.")
+        b_adv_search = tk.Button(erow2, text="Расширенный поиск…",
+                                 command=self._mb_adv_search_dialog)
+        b_adv_search.pack(side="left", padx=2)
+        add_tooltip(b_adv_search, "Поиск по тексту, категории, полярности, "
+                                  "источнику, типу, статусу и использованию.")
 
         # --- правая панель: карточка фрагмента
         right = tk.Frame(parent)
@@ -8309,13 +8624,33 @@ class App:
         return None
 
     def _mb_index_ready(self):
-        """Индекс вхождений построен (файл есть и непустой/не устарел)."""
+        """Индекс вхождений построен и актуален (файл есть и не помечен
+        устаревшим после изменения базы)."""
         if self.mb_dataset is None:
             return False
         try:
-            return self.mb_dataset.index_file.exists()
+            if not self.mb_dataset.index_file.exists():
+                return False
+            return not bool(getattr(self, "_mb_index_dirty", False))
         except Exception:
             return False
+
+    def _mb_usage_cache_key(self):
+        """Ключ кэша использования: mtime индекса + источники + ревизия базы."""
+        try:
+            st = self.mb_dataset.index_file.stat()
+            idx_key = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            idx_key = None
+        try:
+            src_key = tuple(sorted(self._mb_active_source_ids() or []))
+        except Exception:
+            src_key = None
+        try:
+            base_key = id(self.mb_base)
+        except Exception:
+            base_key = None
+        return (idx_key, src_key, base_key, bool(self._mb_index_dirty))
 
     def _mb_active_source_ids(self):
         """Фильтр источников: если в списке «Источники текстов» что-то
@@ -8353,9 +8688,9 @@ class App:
                                   "occurrence_count": 0, "works_count": 0}
             return out
         try:
-            self._mb_index_ensure_fresh()
-            return self.mb_dataset.category_usage(
-                self.mb_base, source_ids=self._mb_active_source_ids())
+            with perf.span("ui.category_usage"):
+                return self.mb_dataset.category_usage(
+                    self.mb_base, source_ids=self._mb_active_source_ids())
         except Exception:
             for cat in self.mb_base.categories():
                 act = [f for f in self.mb_base.fragments(cat["id"])
@@ -8365,6 +8700,7 @@ class App:
                                   "occurrence_count": 0, "works_count": 0}
             return out
 
+    @perf_timed("ui.fill_categories")
     def _mb_fill_categories(self):
         if self.mb_cat_list is None or self.mb_base is None:
             return
@@ -8447,13 +8783,14 @@ class App:
 
     def _mb_usage_map(self):
         """fragment_id -> usage (ТЗ раздел 5) по активным источникам.
-        Вычисляется один раз на отрисовку списка (не на каждый фрагмент)."""
+        Вычисляется один раз на отрисовку списка (не на каждый фрагмент) и
+        кэшируется на уровне приложения (задача 15)."""
         if self.mb_dataset is None:
             return {}
         try:
-            self._mb_index_ensure_fresh()
-            return self.mb_dataset.fragment_usage_map(
-                source_ids=self._mb_active_source_ids())
+            with perf.span("ui.usage_map"):
+                return self.mb_dataset.fragment_usage_map(
+                    source_ids=self._mb_active_source_ids())
         except Exception:
             return {}
 
@@ -8473,14 +8810,13 @@ class App:
         return "[%s] %s%s" % (kind, f.get("text"), tail)
 
     def _mb_find_fragment_any(self, frag_id):
-        """Найти фрагмент по id в любой категории активной базы."""
+        """Найти фрагмент по id (кэш базы, без обхода категорий с диска)."""
         if self.mb_base is None or not frag_id:
             return None
-        for cat in self.mb_base.categories():
-            for f in self.mb_base.fragments(cat["id"]):
-                if f.get("id") == frag_id:
-                    return f
-        return None
+        try:
+            return self.mb_base.find_fragment_by_id(frag_id)
+        except Exception:
+            return None
 
     def _mb_cat_tree_click(self, event=None):
         """Клик по дереву: категория — выбрать/раскрыть (повторный клик —
@@ -8563,6 +8899,7 @@ class App:
         self._mb_tooltip_show(self._mb_frag_tooltip_text(entries[idx]),
                               event.x_root, event.y_root)
 
+    @perf_timed("ui.frag_tooltip")
     def _mb_frag_tooltip_text(self, f):
         """Текст tooltip фрагмента (ТЗ раздел 6)."""
         cat = (self.mb_base.get_category(f.get("category_id"))
@@ -8761,7 +9098,12 @@ class App:
     # --- фрагменты: список и карточка ----------------------------------
 
     def _mb_frag_by_sel(self):
-        if self.mb_base is None or self.mb_cat_sel is None:
+        if self.mb_base is None or self.mb_frag_sel is None:
+            return None
+        for f in getattr(self, "mb_frag_entries", []) or []:
+            if f.get("id") == self.mb_frag_sel:
+                return f
+        if self.mb_cat_sel is None:
             return None
         cat = self.mb_base.get_category(self.mb_cat_sel)
         if cat is None:
@@ -8771,6 +9113,7 @@ class App:
                 return f
         return None
 
+    @perf_timed("ui.fill_fragments")
     def _mb_fill_fragments(self):
         if self.mb_frag_list is None or self.mb_base is None:
             return
@@ -8792,8 +9135,13 @@ class App:
         query = mb.normalize_fragment(
             self.mb_frag_search_var.get() if self.mb_frag_search_var else "")
         exact = bool(self.mb_exact_var.get()) if self.mb_exact_var else False
-        frags = [f for f in self.mb_base.fragments(cat["id"])
-                 if f.get("active", True)]
+        status = (self.mb_frag_status_var.get()
+                  if getattr(self, "mb_frag_status_var", None) else "активные")
+        frags = list(self.mb_base.fragments(cat["id"]))
+        if status == "активные":
+            frags = [f for f in frags if f.get("active", True)]
+        elif status == "архивные":
+            frags = [f for f in frags if not f.get("active", True)]
         if query:
             if exact:
                 frags = [f for f in frags
@@ -8822,7 +9170,7 @@ class App:
         for f in frags:
             # фрагмент НЕ скрывается при нулевом использовании (ТЗ раздел 5)
             self.mb_frag_list.insert(
-                "end", self._mb_frag_line(f, index_ready, usage_map))
+                "end", self._mb_frag_row_text(f, index_ready, usage_map))
             self.mb_frag_entries.append(f)
         if self.mb_frag_count_label is not None:
             info = self._mb_category_usage().get(cat["id"]) or {}
@@ -8947,28 +9295,57 @@ class App:
                            % (res["added"], res["skipped"]))
 
     def _mb_edit_fragment(self):
-        """Загрузить выбранный фрагмент в правую панель для правки."""
+        """§15: «Изменить фрагмент» — диалог правки текста/типа/заметки."""
         self._mb_fill_editor()
-        if self.mb_frag_text is not None:
-            self.mb_frag_text.focus_set()
+        return self._mb_edit_fragment_dialog()
 
     def _mb_remove_fragment(self):
+        """§13: удалить фрагмент ТОЛЬКО из текущей категории.
+
+        Физический файл базы не удаляется; другие связи сохраняются.
+        """
         f = self._mb_frag_by_sel()
-        if f is None:
+        if f is None or self.mb_base is None:
             return
-        if not messagebox.askyesno("Удаление",
-                                   "Удалить фрагмент «%s» из категории?\n"
-                                   "Запись пометится неактивной (данные не стираются)."
-                                   % f.get("text"), parent=self.base_win):
+        text = f.get("text", "")
+        cat = self.mb_base.get_category(f.get("category_id")) or {}
+        links = self.mb_base.fragment_links(text)
+        usage = self._mb_usage_map().get(f.get("id")) or {}
+        parent = self.base_win if self._base_alive() else self.root
+        if not messagebox.askyesno(
+                "Удалить из категории",
+                "База: %s\nКатегория: %s\nФрагмент: «%s»\n"
+                "Категорий: %d · использований: %d · произведений: %d\n\n"
+                "Удалить «%s» только из категории «%s»?\n"
+                "Физический файл базы удалён не будет."
+                % (self.mb_base.meta.get("name", "?"), cat.get("name", "?"),
+                   text, len(links), int(usage.get("total_occurrences", 0)),
+                   int(usage.get("works_count", 0)), text, cat.get("name", "?")),
+                parent=parent):
             return
         try:
             self.mb_base.remove_fragment(f["category_id"], f["id"])
             self.mb_frag_sel = None
-            self._mb_mark_index_dirty()
-            self._mb_fill_fragments()
-            self._mb_fill_categories()
+            left = [l for l in links if l.get("category_id") != f.get("category_id")]
+            if left:
+                msg = ("Фрагмент «%s» удалён из категории «%s». "
+                       "В других категориях он сохранён."
+                       % (text, cat.get("name", "?")))
+            else:
+                msg = ("Фрагмент «%s» удалён из категории «%s». "
+                       "Фрагмент больше не относится ни к одной категории."
+                       % (text, cat.get("name", "?")))
+                if messagebox.askyesno(
+                        "Архивирование",
+                        "Фрагмент больше не относится ни к одной категории. "
+                        "Архивировать его?", parent=parent):
+                    try:
+                        self.mb_base.archive_fragment(f["category_id"], f["id"])
+                    except Exception:
+                        pass
+            self._mb_after_fragment_change(msg, ask_reindex=False)
         except Exception as exc:
-            messagebox.showerror("Фрагмент", str(exc), parent=self.base_win)
+            messagebox.showerror("Фрагмент", str(exc), parent=parent)
 
     def _mb_move_fragment(self):
         f = self._mb_frag_by_sel()
@@ -9023,6 +9400,712 @@ class App:
         с совпадениями и кнопкой «Открыть текст»)."""
         self._mb_open_frag_stats()
 
+    # ============================================ РЕДАКТОР ФРАГМЕНТОВ
+    # (задача 15, §10–§19): строка фрагмента со всеми полями, добавление,
+    # добавление в другую категорию, перенос, удаление/архивирование,
+    # восстановление, правка текста, расширенный поиск, массовые операции.
+
+    def _mb_frag_row_text(self, f, index_ready=True, usage_map=None):
+        """Строка фрагмента для списка (§10): текст, тип, категории,
+        полярность, использования, произведения, источник, даты, статус,
+        наличие в других категориях (дубликат внутри категории)."""
+        if usage_map is None:
+            usage_map = self._mb_usage_map()
+        usage = (usage_map or {}).get(f.get("id")) or {}
+        total = int(usage.get("total_occurrences", 0))
+        works = int(usage.get("works_count", 0))
+        cat = (self.mb_base.get_category(f.get("category_id"))
+               if self.mb_base else None) or {}
+        kind = "фраза" if f.get("kind") == "phrase" else "слово"
+        pol = mb.cat_polarity(cat) if cat else mb.POLARITY_NEUTRAL
+        pol_icon = mb.POLARITY_ICONS.get(pol, "")
+        parts = ["«%s»" % f.get("text", ""), kind,
+                 "кат.: %s" % (cat.get("name") or "?")]
+        if pol_icon:
+            parts.append(pol_icon)
+        if not f.get("active", True):
+            parts.append("архив")
+        if index_ready:
+            parts.append("%d исп." % total)
+            parts.append("%d произв." % works)
+        else:
+            parts.append("индекс не обновлён")
+        parts.append("источник: %s" % (f.get("source") or "manual"))
+        added = (f.get("created_at") or "")[:10]
+        changed = (f.get("updated_at") or "")[:10]
+        if added:
+            parts.append("доб.: %s" % added)
+        if changed:
+            parts.append("изм.: %s" % changed)
+        try:
+            others = [x for x in (self.mb_base.fragment_links(f.get("text", ""))
+                                  or []) if x.get("category_id") != f.get("category_id")]
+        except Exception:
+            others = []
+        if others:
+            parts.append("ещё в: %s" % ", ".join(
+                str(o.get("category_name") or "?") for o in others))
+        return " | ".join(parts)
+
+    def _mb_selected_frags(self):
+        """Все выбранные фрагменты списка (множественный выбор §17)."""
+        out = []
+        if self.mb_frag_list is None:
+            return out
+        try:
+            sel = self.mb_frag_list.curselection()
+        except Exception:
+            sel = ()
+        entries = getattr(self, "mb_frag_entries", [])
+        for i in sel:
+            if 0 <= i < len(entries):
+                out.append(entries[i])
+        if not out:
+            f = self._mb_frag_by_sel()
+            if f is not None:
+                out.append(f)
+        return out
+
+    def _mb_active_cats(self):
+        if self.mb_base is None:
+            return []
+        return [c for c in self.mb_base.categories()
+                if c.get("active", True) and not c.get("archived")]
+
+    def _mb_after_fragment_change(self, message="", ask_reindex=True):
+        """§18: сохранить базу, обновить списки и счётчики, инвалидировать
+        кэш, пометить индекс устаревшим и НЕ переиндексировать автоматически."""
+        try:
+            if self.mb_base is not None:
+                self.mb_base.invalidate()
+        except Exception:
+            pass
+        self._mb_index_dirty = True
+        self._mb_usage_cache = None
+        try:
+            if self.mb_dataset is not None:
+                self.mb_dataset.invalidate_cache()
+        except Exception:
+            pass
+        self._mb_fill_categories()
+        self._mb_fill_fragments()
+        if message:
+            self._flash_status(message)
+        if ask_reindex:
+            self._mb_prompt_reindex()
+
+    def _mb_prompt_reindex(self):
+        """§18: сообщение об устаревшем индексе с выбором действия."""
+        if getattr(self, "_mb_skip_index_prompt", False):
+            return False
+        try:
+            ans = messagebox.askyesnocancel(
+                "Индекс использования",
+                "База фрагментов обновлена. Индекс использования устарел.\n"
+                "Переиндексировать подключённые источники сейчас?\n\n"
+                "«Да» — переиндексировать сейчас\n"
+                "«Нет» — позже (кнопка «Обновить индекс»)\n"
+                "«Отмена» — больше не спрашивать для этой операции",
+                parent=self.base_win if self._base_alive() else self.root)
+        except Exception:
+            return False
+        if ans is None:
+            self._mb_skip_index_prompt = True
+            return False
+        if ans:
+            self._mb_rebuild_index()
+            return True
+        return False
+
+    def _mb_validate_fragment_text(self, text):
+        """Проверки §11: пустой текст, только пробелы/знаки."""
+        t = (text or "").strip()
+        if not t:
+            return None, "Текст фрагмента пуст. Введите слово или фразу."
+        if not mb.normalize_fragment(t):
+            return None, "Фрагмент не содержит букв или цифр."
+        return t, ""
+
+    def _mb_add_fragment_dialog(self):
+        """§11: диалог «Добавить фрагмент» (поля: текст, категория, тип,
+        заметка, источник, активность; полярность наследуется от категории)."""
+        if self.mb_base is None:
+            return
+        cats = self._mb_active_cats()
+        if not cats:
+            messagebox.showinfo("Добавить фрагмент",
+                                "Сначала создайте активную категорию.",
+                                parent=self.root)
+            return
+        win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        win.title("Добавить фрагмент")
+        activate_window(win, self.base_win if self._base_alive() else self.root)
+        form = tk.Frame(win)
+        form.pack(padx=12, pady=8)
+        tk.Label(form, text="Текст:").grid(row=0, column=0, sticky="w")
+        v_text = tk.StringVar(value="")
+        e_text = tk.Entry(form, textvariable=v_text, width=36)
+        e_text.grid(row=0, column=1, sticky="we")
+        tk.Label(form, text="Категория:").grid(row=1, column=0, sticky="w")
+        names = [c.get("name", "?") for c in cats]
+        v_cat = tk.StringVar(value=names[0])
+        if self.mb_cat_sel:
+            for c in cats:
+                if c["id"] == self.mb_cat_sel:
+                    v_cat.set(c.get("name", "?"))
+                    break
+        cb_cat = ttk.Combobox(form, textvariable=v_cat, values=names,
+                              state="readonly", width=34)
+        cb_cat.grid(row=1, column=1, sticky="we")
+        tk.Label(form, text="Тип:").grid(row=2, column=0, sticky="w")
+        v_kind = tk.StringVar(value="слово")
+        ttk.Combobox(form, textvariable=v_kind, values=["слово", "фраза"],
+                     state="readonly", width=12).grid(row=2, column=1, sticky="w")
+        tk.Label(form, text="Источник:").grid(row=3, column=0, sticky="w")
+        v_src = tk.StringVar(value="manual")
+        tk.Entry(form, textvariable=v_src, width=36).grid(row=3, column=1, sticky="we")
+        tk.Label(form, text="Заметка:").grid(row=4, column=0, sticky="nw")
+        t_note = tk.Text(form, width=36, height=4, wrap="word")
+        t_note.grid(row=4, column=1, sticky="we")
+        v_active = tk.BooleanVar(value=True)
+        tk.Checkbutton(form, text="Активен", variable=v_active).grid(
+            row=5, column=1, sticky="w")
+        tk.Label(form, text="Полярность наследуется от категории.",
+                 foreground="#777").grid(row=6, column=0, columnspan=2, sticky="w")
+
+        def go():
+            text, err = self._mb_validate_fragment_text(v_text.get())
+            if err:
+                messagebox.showinfo("Добавить фрагмент", err, parent=win)
+                return
+            cat = None
+            for c in cats:
+                if c.get("name", "?") == v_cat.get():
+                    cat = c
+                    break
+            if cat is None:
+                return
+            kind = "phrase" if v_kind.get() == "фраза" else "word"
+            res = self.mb_base.add_fragment_to_category(
+                cat["id"], text, kind=kind, source=v_src.get().strip() or "manual",
+                note=t_note.get("1.0", "end-1c").strip())
+            others = res.get("other_categories") or []
+            if res.get("status") == "exists":
+                msg = ("Фрагмент «%s» уже существует в категории «%s». "
+                       "Дубликат не создан." % (text, cat.get("name", "?")))
+                win.destroy()
+                self._flash_status(msg)
+                messagebox.showinfo("Добавить фрагмент", msg, parent=self.root)
+                return
+            if others:
+                other = others[0]
+                if not messagebox.askyesno(
+                        "Добавить фрагмент",
+                        "Фрагмент «%s» уже есть в категории «%s». "
+                        "Добавить его также в категорию «%s»?"
+                        % (text, other.get("category_name", "?"),
+                           cat.get("name", "?")), parent=win):
+                    win.destroy()
+                    return
+            msg = "Фрагмент «%s» добавлен в категорию «%s»." % (
+                text, cat.get("name", "?"))
+            win.destroy()
+            self._mb_after_fragment_change(msg)
+        tk.Button(form, text="Добавить", command=go).grid(row=7, column=1, sticky="e", pady=6)
+        tk.Button(form, text="Отмена", command=win.destroy).grid(row=7, column=0, sticky="w")
+        return win
+
+    def _mb_add_to_category(self):
+        """§12: «Добавить в категорию» — список категорий с отметками уже
+        подключённых; создаётся связь, текст не дублируется."""
+        frags = self._mb_selected_frags()
+        if not frags or self.mb_base is None:
+            return
+        f = frags[0]
+        text = f.get("text", "")
+        links = self.mb_base.fragment_links(text)
+        linked = {l.get("category_id") for l in links}
+        cats = self._mb_active_cats()
+        if not cats:
+            return
+        win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        win.title("Добавить в категорию")
+        activate_window(win, self.base_win if self._base_alive() else self.root)
+        tk.Label(win, text="Фрагмент: «%s»" % text,
+                 font=("", 10, "bold")).pack(anchor="w", padx=12, pady=(8, 2))
+        vars_ = []
+        for c in cats:
+            v = tk.BooleanVar(value=(c["id"] in linked))
+            cb = tk.Checkbutton(win, text="%s%s" % (
+                c.get("name", "?"), "  (уже подключена)" if c["id"] in linked else ""),
+                variable=v)
+            cb.pack(anchor="w", padx=16)
+            if c["id"] in linked:
+                cb.configure(state="disabled")
+            vars_.append((c, v))
+
+        def go():
+            added = 0
+            already = 0
+            for c, v in vars_:
+                if not v.get():
+                    continue
+                if c["id"] in linked:
+                    already += 1
+                    continue
+                res = self.mb_base.add_fragment_to_category(
+                    c["id"], text, kind=f.get("kind"), source=f.get("source") or "manual",
+                    note=f.get("note") or "")
+                if res.get("status") == "added":
+                    added += 1
+                else:
+                    already += 1
+            win.destroy()
+            if added:
+                msg = "Фрагмент «%s» добавлен в категорию «%s»." % (
+                    text, ", ".join(c.get("name", "?") for c, v in vars_ if v.get()
+                                    and c["id"] not in linked))
+                self._mb_after_fragment_change(msg)
+            elif already:
+                msg = "Фрагмент уже относится к категории «%s». Связь не изменена." % (
+                    ", ".join(c.get("name", "?") for c, v in vars_ if v.get()))
+                self._flash_status(msg)
+        tk.Button(win, text="Добавить", command=go).pack(pady=6)
+        return win
+
+    def _mb_transfer_category(self):
+        """§16: «Перенести в категорию» — добавить новую связь и удалить
+        старую после подтверждения; старые отчёты не меняются."""
+        f = self._mb_frag_by_sel()
+        if f is None or self.mb_base is None:
+            return
+        text = f.get("text", "")
+        cur_cat = self.mb_base.get_category(f.get("category_id")) or {}
+        cats = [c for c in self._mb_active_cats() if c["id"] != f.get("category_id")]
+        if not cats:
+            messagebox.showinfo("Перенести в категорию",
+                                "Других активных категорий нет.", parent=self.root)
+            return
+        win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        win.title("Перенести в категорию")
+        activate_window(win, self.base_win if self._base_alive() else self.root)
+        tk.Label(win, text="Фрагмент «%s» из «%s»" % (text, cur_cat.get("name", "?")),
+                 font=("", 10, "bold")).pack(anchor="w", padx=12, pady=(8, 2))
+        v_cat = tk.StringVar(value=cats[0]["id"])
+        for c in cats:
+            tk.Radiobutton(win, text=c.get("name", "?"), value=c["id"],
+                           variable=v_cat).pack(anchor="w", padx=16)
+
+        def go():
+            target = None
+            for c in cats:
+                if c["id"] == v_cat.get():
+                    target = c
+                    break
+            if target is None:
+                return
+            if not messagebox.askyesno(
+                    "Перенести в категорию",
+                    "Перенести «%s» из «%s» в «%s»?\n\n"
+                    "После переноса автоанализ будет использовать новую категорию. "
+                    "Старые отчёты не изменятся."
+                    % (text, cur_cat.get("name", "?"), target.get("name", "?")),
+                    parent=win):
+                return
+            try:
+                res = self.mb_base.add_fragment_to_category(
+                    target["id"], text, kind=f.get("kind"),
+                    source=f.get("source") or "manual", note=f.get("note") or "")
+                if res.get("status") in ("added", "exists"):
+                    self.mb_base.remove_fragment(f["category_id"], f["id"])
+                win.destroy()
+                self.mb_frag_sel = None
+                self._mb_after_fragment_change(
+                    "Фрагмент «%s» перенесён в категорию «%s»." % (
+                        text, target.get("name", "?")))
+            except Exception as exc:
+                messagebox.showerror("Перенести в категорию", str(exc), parent=win)
+        tk.Button(win, text="Перенести", command=go).pack(pady=6)
+        return win
+
+    def _mb_delete_menu(self, event=None):
+        """§13: меню удаления — удалить из категории / из всех категорий /
+        архивировать связь / архивировать фрагмент / отмена."""
+        f = self._mb_frag_by_sel()
+        if f is None or self.mb_base is None:
+            return
+        win = self.base_win if self._base_alive() else self.root
+        menu = tk.Menu(win, tearoff=0)
+        menu.add_command(label="Удалить из текущей категории",
+                         command=self._mb_remove_fragment)
+        menu.add_command(label="Удалить фрагмент из всех категорий…",
+                         command=self._mb_purge_frag_forever)
+        menu.add_separator()
+        menu.add_command(label="Архивировать связь", command=self._mb_archive_frag)
+        menu.add_command(label="Архивировать фрагмент", command=self._mb_archive_frag)
+        menu.add_separator()
+        menu.add_command(label="Отмена", command=menu.destroy)
+        try:
+            menu.tk_popup(event.x_root, event.y_root) if event is not None \
+                else menu.tk_popup(win.winfo_rootx() + 40, win.winfo_rooty() + 80)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+        return menu
+
+    def _mb_archive_frag(self):
+        """§14: архивировать фрагмент (не участвует в автоанализе и
+        активных счётчиках, но остаётся на диске)."""
+        frags = self._mb_selected_frags()
+        if not frags or self.mb_base is None:
+            return
+        n = 0
+        for f in frags:
+            try:
+                if self.mb_base.archive_fragment(f["category_id"], f["id"]):
+                    n += 1
+            except Exception:
+                pass
+        if n:
+            self._mb_after_fragment_change(
+                "Архивировано фрагментов: %d." % n, ask_reindex=False)
+
+    def _mb_restore_frag(self):
+        """§14: восстановить архивный фрагмент."""
+        frags = self._mb_selected_frags()
+        if not frags or self.mb_base is None:
+            return
+        n = 0
+        for f in frags:
+            try:
+                if self.mb_base.restore_fragment(f["category_id"], f["id"]):
+                    n += 1
+            except Exception:
+                pass
+        if n:
+            self._mb_after_fragment_change(
+                "Восстановлено фрагментов: %d." % n, ask_reindex=False)
+
+    def _mb_purge_frag_forever(self):
+        """§13/§19: физическое удаление фрагмента из всех категорий —
+        отдельное действие, двойное подтверждение, ввод слова УДАЛИТЬ,
+        резервная копия. По умолчанию — архивирование."""
+        f = self._mb_frag_by_sel()
+        if f is None or self.mb_base is None:
+            return
+        text = f.get("text", "")
+        links = self.mb_base.fragment_links(text)
+        cat = self.mb_base.get_category(f.get("category_id")) or {}
+        usage = self._mb_usage_map().get(f.get("id")) or {}
+        detail = (
+            "База: %s\nКатегория: %s\nФрагмент: «%s»\n"
+            "Категорий: %d · использований: %d · произведений: %d\n\n"
+            "Действие: удалить фрагмент «%s» из ВСЕХ категорий (физически, "
+            "из файла базы).\nПеред удалением будет создана резервная копия.\n\n"
+            "Продолжить?"
+            % (self.mb_base.meta.get("name", "?"), cat.get("name", "?"), text,
+               len(links), int(usage.get("total_occurrences", 0)),
+               int(usage.get("works_count", 0)), text))
+        if not messagebox.askyesno("Удалить фрагмент из всех категорий", detail,
+                                   parent=self.base_win if self._base_alive() else self.root):
+            return
+        word = simpledialog.askstring(
+            "Подтверждение удаления",
+            "Для окончательного удаления введите слово УДАЛИТЬ:",
+            parent=self.base_win if self._base_alive() else self.root)
+        if (word or "").strip().upper() != "УДАЛИТЬ":
+            self._flash_status("Удаление отменено.")
+            return
+        try:
+            res = self.mb_base.delete_fragment_everywhere(
+                text, backup_root=BACKUPS_DIR, purge=True)
+            self.mb_frag_sel = None
+            self._mb_after_fragment_change(
+                "Фрагмент «%s» удалён из базы. Резервная копия: %s"
+                % (text, res.get("backup") or "—"), ask_reindex=False)
+        except Exception as exc:
+            messagebox.showerror("Удаление", str(exc),
+                                 parent=self.base_win if self._base_alive() else self.root)
+
+    def _mb_edit_fragment_dialog(self):
+        """§15: «Изменить фрагмент» — текст, тип, заметка, активность;
+        предупреждение о влиянии на будущий автоанализ."""
+        f = self._mb_frag_by_sel()
+        if f is None or self.mb_base is None:
+            return
+        win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        win.title("Изменить фрагмент")
+        activate_window(win, self.base_win if self._base_alive() else self.root)
+        form = tk.Frame(win)
+        form.pack(padx=12, pady=8)
+        tk.Label(form, text="Текст:").grid(row=0, column=0, sticky="w")
+        v_text = tk.StringVar(value=f.get("text", ""))
+        tk.Entry(form, textvariable=v_text, width=36).grid(row=0, column=1, sticky="we")
+        tk.Label(form, text="Тип:").grid(row=1, column=0, sticky="w")
+        v_kind = tk.StringVar(value="фраза" if f.get("kind") == "phrase" else "слово")
+        ttk.Combobox(form, textvariable=v_kind, values=["слово", "фраза"],
+                     state="readonly", width=12).grid(row=1, column=1, sticky="w")
+        tk.Label(form, text="Заметка:").grid(row=2, column=0, sticky="nw")
+        t_note = tk.Text(form, width=36, height=4, wrap="word")
+        t_note.insert("1.0", f.get("note", ""))
+        t_note.grid(row=2, column=1, sticky="we")
+        v_active = tk.BooleanVar(value=bool(f.get("active", True)))
+        tk.Checkbutton(form, text="Активен", variable=v_active).grid(
+            row=3, column=1, sticky="w")
+        tk.Label(form, text="Категория меняется отдельной операцией "
+                            "(«Перенести в категорию»).",
+                 foreground="#777").grid(row=4, column=0, columnspan=2, sticky="w")
+
+        def go():
+            new_text, err = self._mb_validate_fragment_text(v_text.get())
+            if err:
+                messagebox.showinfo("Изменить фрагмент", err, parent=win)
+                return
+            old_text = f.get("text", "")
+            if new_text != old_text:
+                if not messagebox.askyesno(
+                        "Изменить фрагмент",
+                        "Изменение текста фрагмента повлияет на будущий "
+                        "автоанализ. Существующие отчёты и уже сохранённая "
+                        "разметка не будут переписаны автоматически. "
+                        "Продолжить?", parent=win):
+                    return
+            res = self.mb_base.edit_fragment(
+                f["category_id"], f["id"], text=new_text,
+                kind=("phrase" if v_kind.get() == "фраза" else "word"),
+                note=t_note.get("1.0", "end-1c").strip(),
+                active=bool(v_active.get()))
+            if res.get("status") == "duplicate":
+                messagebox.showinfo(
+                    "Изменить фрагмент",
+                    "Фрагмент «%s» уже существует в категории. "
+                    "Дубликат не создан." % new_text, parent=win)
+                return
+            win.destroy()
+            self._mb_after_fragment_change(
+                "Фрагмент изменён: «%s» → «%s»." % (old_text, new_text))
+        tk.Button(form, text="Сохранить", command=go).grid(row=5, column=1,
+                                                           sticky="e", pady=6)
+        tk.Button(form, text="Отмена", command=win.destroy).grid(row=5, column=0,
+                                                                 sticky="w")
+        return win
+
+    def _mb_adv_search_dialog(self):
+        """§17: расширенный поиск по полям (текст, категория, полярность,
+        источник, тип, статус, использование)."""
+        if self.mb_base is None:
+            return
+        win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        win.title("Расширенный поиск фрагментов")
+        activate_window(win, self.base_win if self._base_alive() else self.root)
+        form = tk.Frame(win)
+        form.pack(padx=12, pady=8)
+        v_q = tk.StringVar(value="")
+        tk.Label(form, text="Текст:").grid(row=0, column=0, sticky="w")
+        tk.Entry(form, textvariable=v_q, width=30).grid(row=0, column=1, sticky="we")
+        cats = [""] + [c.get("name", "?") for c in self._mb_active_cats()]
+        tk.Label(form, text="Категория:").grid(row=1, column=0, sticky="w")
+        v_cat = tk.StringVar(value="")
+        ttk.Combobox(form, textvariable=v_cat, values=cats,
+                     state="readonly", width=28).grid(row=1, column=1, sticky="we")
+        tk.Label(form, text="Полярность:").grid(row=2, column=0, sticky="w")
+        v_pol = tk.StringVar(value="")
+        ttk.Combobox(form, textvariable=v_pol,
+                     values=["", mb.POLARITY_POSITIVE, mb.POLARITY_NEGATIVE,
+                             mb.POLARITY_NEUTRAL],
+                     state="readonly", width=16).grid(row=2, column=1, sticky="w")
+        tk.Label(form, text="Тип:").grid(row=3, column=0, sticky="w")
+        v_kind = tk.StringVar(value="")
+        ttk.Combobox(form, textvariable=v_kind, values=["", "word", "phrase"],
+                     state="readonly", width=16).grid(row=3, column=1, sticky="w")
+        tk.Label(form, text="Статус:").grid(row=4, column=0, sticky="w")
+        v_status = tk.StringVar(value="active")
+        ttk.Combobox(form, textvariable=v_status,
+                     values=["active", "archived", "all"],
+                     state="readonly", width=16).grid(row=4, column=1, sticky="w")
+        tk.Label(form, text="Использование:").grid(row=5, column=0, sticky="w")
+        v_used = tk.StringVar(value="")
+        ttk.Combobox(form, textvariable=v_used,
+                     values=["", "используется", "не используется"],
+                     state="readonly", width=18).grid(row=5, column=1, sticky="w")
+        v_src = tk.StringVar(value="")
+        tk.Label(form, text="Источник:").grid(row=6, column=0, sticky="w")
+        tk.Entry(form, textvariable=v_src, width=30).grid(row=6, column=1, sticky="we")
+
+        def go():
+            cat_id = None
+            for c in self._mb_active_cats():
+                if c.get("name", "?") == v_cat.get():
+                    cat_id = c["id"]
+                    break
+            used = None
+            if v_used.get() == "используется":
+                used = True
+            elif v_used.get() == "не используется":
+                used = False
+            rows = self.mb_base.search_fragments(
+                query=v_q.get(), category_id=cat_id,
+                polarity=v_pol.get() or None, source=v_src.get().strip() or None,
+                kind=v_kind.get() or None, status=v_status.get() or "active",
+                used=used)
+            win.destroy()
+            self._mb_show_search_results(rows)
+        tk.Button(form, text="Найти", command=go).grid(row=7, column=1,
+                                                       sticky="e", pady=6)
+        tk.Button(form, text="Отмена", command=win.destroy).grid(row=7, column=0,
+                                                                 sticky="w")
+        return win
+
+    def _mb_show_search_results(self, rows):
+        """Показать результаты расширенного поиска в списке фрагментов."""
+        if self.mb_frag_list is None:
+            return
+        self.mb_frag_list.delete(0, "end")
+        self.mb_frag_entries = []
+        usage_map = self._mb_usage_map()
+        index_ready = self._mb_index_ready()
+        for row in rows:
+            f = dict(row.get("fragment") or {})
+            cat = row.get("category") or {}
+            f.setdefault("category_id", cat.get("id"))
+            f.setdefault("category_name", cat.get("name"))
+            self.mb_frag_list.insert("end", self._mb_frag_row_text(
+                f, index_ready, usage_map))
+            self.mb_frag_entries.append(f)
+        if self.mb_frag_count_label is not None:
+            self.mb_frag_count_label.config(
+                text="Найдено фрагментов: %d" % len(self.mb_frag_entries))
+        self.mb_frag_sel = (self.mb_frag_entries[0].get("id")
+                            if self.mb_frag_entries else None)
+        if self.mb_frag_entries:
+            self.mb_frag_list.selection_set(0)
+            self._mb_fill_editor()
+
+    def _mb_bulk_menu(self, event=None):
+        """§17: массовые операции над выбранными фрагментами с preview."""
+        frags = self._mb_selected_frags()
+        if not frags or self.mb_base is None:
+            return
+        win = self.base_win if self._base_alive() else self.root
+        menu = tk.Menu(win, tearoff=0)
+        menu.add_command(label="Добавить в категорию… (%d)" % len(frags),
+                         command=self._mb_bulk_add)
+        menu.add_command(label="Удалить из категории…", command=self._mb_bulk_remove)
+        menu.add_command(label="Архивировать", command=self._mb_bulk_archive)
+        menu.add_command(label="Восстановить", command=self._mb_bulk_restore)
+        menu.add_separator()
+        menu.add_command(label="Проверить дубликаты", command=self._mb_bulk_dups)
+        try:
+            menu.tk_popup(event.x_root, event.y_root) if event is not None \
+                else menu.tk_popup(win.winfo_rootx() + 60, win.winfo_rooty() + 120)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+        return menu
+
+    def _mb_bulk_refs(self, frags=None):
+        frags = frags if frags is not None else self._mb_selected_frags()
+        return [{"category_id": f.get("category_id"), "fragment_id": f.get("id"),
+                 "text": f.get("text", "")} for f in frags]
+
+    def _mb_bulk_add(self):
+        frags = self._mb_selected_frags()
+        if not frags:
+            return
+        cats = self._mb_active_cats()
+        if not cats:
+            return
+        win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        win.title("Массово: добавить в категорию")
+        activate_window(win, self.base_win if self._base_alive() else self.root)
+        tk.Label(win, text="Выбрано фрагментов: %d" % len(frags)).pack(
+            anchor="w", padx=12, pady=(8, 2))
+        v_cat = tk.StringVar(value=cats[0]["id"])
+        for c in cats:
+            tk.Radiobutton(win, text=c.get("name", "?"), value=c["id"],
+                           variable=v_cat).pack(anchor="w", padx=16)
+
+        def go():
+            target = None
+            for c in cats:
+                if c["id"] == v_cat.get():
+                    target = c
+                    break
+            if target is None:
+                return
+            texts = [f.get("text", "") for f in frags]
+            pv = self.mb_base.bulk_preview(self._mb_bulk_refs(frags), target["id"], "add")
+            if not messagebox.askyesno(
+                    "Массово: добавить в категорию",
+                    "Выбрано фрагментов: %d\nБудет добавлено связей: %d\n"
+                    "Уже существующих связей: %d\nДубликатов: %d\nПродолжить?"
+                    % (pv.get("selected", 0), pv.get("added", 0),
+                       pv.get("existing", 0), pv.get("duplicates", 0)),
+                    parent=win):
+                return
+            res = self.mb_base.bulk_add_to_category(texts, target["id"])
+            win.destroy()
+            self._mb_after_fragment_change(
+                "Добавлено связей: %d, уже было: %d." % (
+                    res.get("added", 0), res.get("existing", 0)),
+                ask_reindex=False)
+        tk.Button(win, text="Продолжить", command=go).pack(pady=6)
+        return win
+
+    def _mb_bulk_remove(self):
+        frags = self._mb_selected_frags()
+        if not frags:
+            return
+        n = 0
+        for f in frags:
+            try:
+                if self.mb_base.remove_fragment(f["category_id"], f["id"]):
+                    n += 1
+            except Exception:
+                pass
+        if n:
+            self._mb_after_fragment_change(
+                "Удалено из категории фрагментов: %d." % n, ask_reindex=False)
+
+    def _mb_bulk_archive(self):
+        frags = self._mb_selected_frags()
+        if not frags:
+            return
+        n = self.mb_base.bulk_set_active(self._mb_bulk_refs(frags), False)
+        if n:
+            self._mb_after_fragment_change("Архивировано фрагментов: %d." % n,
+                                           ask_reindex=False)
+
+    def _mb_bulk_restore(self):
+        frags = self._mb_selected_frags()
+        if not frags:
+            return
+        n = self.mb_base.bulk_set_active(self._mb_bulk_refs(frags), True)
+        if n:
+            self._mb_after_fragment_change("Восстановлено фрагментов: %d." % n,
+                                           ask_reindex=False)
+
+    def _mb_bulk_dups(self):
+        frags = self._mb_selected_frags()
+        if not frags:
+            return
+        dups = 0
+        for f in frags:
+            links = self.mb_base.fragment_links(f.get("text", ""))
+            same = [l for l in links
+                    if l.get("category_id") == f.get("category_id")]
+            if len(same) > 1:
+                dups += 1
+        messagebox.showinfo(
+            "Проверка дубликатов",
+            "Проверено фрагментов: %d\nДубликатов внутри категории: %d\n\n"
+            "Одинаковый фрагмент в разных категориях дубликатом не считается."
+            % (len(frags), dups), parent=self.base_win if self._base_alive() else self.root)
+
     def _mb_open_frag_stats(self):
         f = self._mb_frag_by_sel()
         if f is None:
@@ -9031,6 +10114,7 @@ class App:
 
     # --- окно статистики фрагмента ------------------------------------
 
+    @perf_timed("ui.stats_window")
     def _mb_stats_window(self, f):
         """Окно «Использование фрагмента» (ТЗ раздел 7): счётчики, разбивка
         по вердиктам, фильтры Все/ИИ/Человек/На разбор/Пропуск/Другие и
@@ -10225,6 +11309,15 @@ class App:
         """Реальный выход: остановить трей, отменить таймеры, закрыть окно."""
         try:
             self._save_settings()
+        except Exception:
+            pass
+        # задача 15: отменить отложенные обновления и фоновые операции
+        try:
+            self._cancel_debounces()
+        except Exception:
+            pass
+        try:
+            self._bg_cancel_all()
         except Exception:
             pass
         for attr in ("_clip_after", "_counter_after", "_hint_after"):

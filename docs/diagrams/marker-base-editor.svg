@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420">
+  <title>Редактор базы фрагментов (схематичная иллюстрация)</title>
+  <rect x="0" y="0" width="920" height="420" fill="#ffffff"/>
+  <text x="20" y="30" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="bold" fill="#222222">Редактор базы фрагментов — маршрут операции</text>
+  <text x="20" y="50" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#777777">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <!-- шаг 1 -->
+  <rect x="20" y="80" width="150" height="60" rx="8" fill="#E3F2FD" stroke="#1976D2"/>
+  <text x="95" y="106" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#0D47A1">Выбрать базу</text>
+  <text x="95" y="124" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#555555">вкладка «База маркеров»</text>
+
+  <!-- шаг 2 -->
+  <rect x="200" y="80" width="150" height="60" rx="8" fill="#E8F5E9" stroke="#388E3C"/>
+  <text x="275" y="106" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#1B5E20">Выбрать категорию</text>
+  <text x="275" y="124" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#555555">дерево категорий</text>
+
+  <!-- шаг 3 -->
+  <rect x="380" y="80" width="170" height="60" rx="8" fill="#FFF3E0" stroke="#F57C00"/>
+  <text x="465" y="106" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#E65100">Выбрать фрагмент</text>
+  <text x="465" y="124" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#555555">список + строка полей</text>
+
+  <!-- шаг 4 -->
+  <rect x="580" y="80" width="150" height="60" rx="8" fill="#F3E5F5" stroke="#7B1FA2"/>
+  <text x="655" y="106" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#4A148C">Операция</text>
+  <text x="655" y="124" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#555555">добавить / изменить</text>
+
+  <line x1="170" y1="110" x2="200" y2="110" stroke="#555555" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="350" y1="110" x2="380" y2="110" stroke="#555555" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="550" y1="110" x2="580" y2="110" stroke="#555555" stroke-width="1.5" marker-end="url(#arr)"/>
+  <defs>
+    <marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#555555"/>
+    </marker>
+  </defs>
+
+  <!-- операции -->
+  <rect x="20" y="180" width="200" height="52" rx="8" fill="#FAFAFA" stroke="#9E9E9E"/>
+  <text x="120" y="202" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#333333">Добавить в категорию</text>
+  <text x="120" y="220" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#777777">связь, текст не дублируется</text>
+
+  <rect x="240" y="180" width="200" height="52" rx="8" fill="#FAFAFA" stroke="#9E9E9E"/>
+  <text x="340" y="202" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#333333">Перенести в категорию</text>
+  <text x="340" y="220" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#777777">новая связь, старая убрана</text>
+
+  <rect x="460" y="180" width="200" height="52" rx="8" fill="#FAFAFA" stroke="#9E9E9E"/>
+  <text x="560" y="202" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#333333">Архивировать / восстановить</text>
+  <text x="560" y="220" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#777777">статус active / archived</text>
+
+  <rect x="680" y="180" width="220" height="52" rx="8" fill="#FFEBEE" stroke="#C62828"/>
+  <text x="790" y="202" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#B71C1C">Удалить из категории</text>
+  <text x="790" y="220" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#777777">файл базы не удаляется</text>
+
+  <!-- шаг 5 -->
+  <rect x="20" y="270" width="420" height="60" rx="8" fill="#E1F5FE" stroke="#0277BD"/>
+  <text x="230" y="294" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#01579B">Сохранить базу и обновить списки</text>
+  <text x="230" y="313" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#555555">счётчики категорий, локальный кэш, статус фрагмента</text>
+
+  <!-- шаг 6 -->
+  <rect x="470" y="270" width="430" height="60" rx="8" fill="#FFFDE7" stroke="#F9A825"/>
+  <text x="685" y="294" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#F57F17">Индекс помечен устаревшим</text>
+  <text x="685" y="313" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#555555">автопереиндексации нет — кнопка «Обновить индекс»</text>
+
+  <line x1="230" y1="232" x2="230" y2="270" stroke="#555555" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="440" y1="300" x2="470" y2="300" stroke="#555555" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <text x="20" y="370" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#777777">Физическое удаление — отдельное действие: двойное подтверждение, ввод слова УДАЛИТЬ, резервная копия в data/backups/.</text>
+  <text x="20" y="390" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#777777">Одинаковый фрагмент в разных категориях — не дубликат. Старые отчёты не переписываются.</text>
+</svg>

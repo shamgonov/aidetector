@@ -1,0 +1,19 @@
+{
+ "open_app_ms": 2146.2,
+ "open_base_ms": 62637.8,
+ "fill_categories_ms": 1163.1,
+ "fill_fragments_ms": 616.6,
+ "switch_category_ms": 613.02,
+ "tooltip_x100_ms": 16972.34,
+ "find_fragment_x100_ms": 3141.63,
+ "usage_map_ms": 159.25,
+ "category_usage_ms": 255.67,
+ "add_fragment_ui_ms": 5356.33,
+ "remove_fragment_ui_ms": 5202.4,
+ "auto_analysis_ms": 15351.65,
+ "refresh_report_ms": 20.94,
+ "refresh_marks_ms": 29.4,
+ "filter_apply_ms": 29.16,
+ "stats_window_ms": 223.8,
+ "index_rebuild_ms": 3104.19
+}
