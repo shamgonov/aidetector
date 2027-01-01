@@ -144,7 +144,9 @@ def test_marks_library_encodings(tmp):
     print("\n[4] marks / библиотека / кодировки")
     mt.save_marks("песня.txt", {0: 1, 3: 2}, [(0, 3)])
     m, p = mt.load_marks("песня.txt")
-    check("marks round-trip", m == {0: 1, 3: 2} and p == [(0, 3)])
+    # новая модель: значение — список категорий (int из старого формата
+    # нормализуется в список из одного элемента) — обратная совместимость
+    check("marks round-trip", m == {0: [1], 3: [2]} and p == [(0, 3)])
     mt.drop_marks("песня.txt")
     m, p = mt.load_marks("песня.txt")
     check("drop_marks", m == {} and p == [])
@@ -294,14 +296,18 @@ def test_reviews():
     rev_ai, soc_ai, html_ai = b["review"], b["social"], b["html"]
     check("рецензия: структура (факты)", all(h in rev_ai for h in (
         "Общая характеристика", "Разбор по категориям", "Вывод")))
-    check("рецензия: цитаты размеченных фрагментов", "«Я не исправлюсь никогда»" in rev_ai)
+    # цитата = объединённый логический фрагмент (соседние слова одной
+    # категории), а не строка целиком: слова 0,1 («Я»,«не») → «Я не»
+    check("рецензия: цитаты размеченных фрагментов", "«Я не»" in rev_ai)
     check("рецензия: подпись рецензента", "Рецензент Иван" in rev_ai)
     check("рецензия: название/автор в шапке", "Тест" in rev_ai and "Автор" in rev_ai)
     check("рецензия: описание категории из settings", "Шаблонные обороты." in rev_ai)
     check("рецензия: одна неотмеченная категория — «не отмечена»",
           "Категория Моветон не отмечена." in rev_ai)
+    # count теперь = число ЛОГИЧЕСКИХ ФРАГМЕНТОВ категории (не слов):
+    # ИИ-маркер {2},{7,8} = 2 фрагм.; Клише {0,1} = 1 фрагм.
     check("рецензия: основание вердикта с числами",
-          "Основание: ИИ-маркер — 3 фрагм.; Клише — 2 фрагм." in rev_ai)
+          "Основание: ИИ-маркер — 2 фрагм.; Клише — 1 фрагм." in rev_ai)
     banned = ("нет отмеченных клише", "без механических повторов", "ровный ритм",
               "читается гладко", "переписать сценарий", "образы не выглядят шаблонными",
               "Сильные стороны", "Слабые места")
@@ -371,7 +377,7 @@ def test_reviews():
     check("HTML: doctype и utf-8", html_ai.startswith("<!DOCTYPE html>")
           and '<meta charset="utf-8">' in html_ai)
     check("HTML: бейдж вердикта", "Вердикт: ИИ" in html_text and "background:#E53935" in html_ai)
-    check("HTML: цитаты и цвет категории", "«Я не исправлюсь никогда»" in html_text
+    check("HTML: цитаты и цвет категории", "«Я не»" in html_text
           and "#EF5350" in html_ai and "#FFD54F" in html_ai)
     check("HTML: подпись и дата", "Рецензент Иван" in html_text and "2026-12-31" in html_text)
     check("HTML: нет выдуманных утверждений",
@@ -431,16 +437,19 @@ def test_review_factology():
     for c in facts["cats"]:
         check("(в) счётчик категории «%s» = %d" % (c["name"], c["count"]),
               ("%s — %d фрагм." % (c["name"], c["count"])) in review)
-    check("(в) сумма по категориям = всего меток",
-          sum(c["count"] for c in facts["cats"]) == len(marks))
+    # новая модель: count категории = логические фрагменты, а не слова;
+    # сумма СЛОВ по категориям = всего меток (здесь слов без нескольких категорий)
+    check("(в) сумма слов по категориям = всего меток",
+          sum(c["word_count"] for c in facts["cats"]) == facts["marks_total"] == len(marks))
     check("(в) пары = фактам", facts["pairs_total"] == len(pairs)
           and ("пар: %d." % len(pairs)) in review)
     check("(в) повторы = фактам",
           ("Повторяющихся строк: %d, максимум повторов одной строки: %d."
            % (facts["repeat_lines"], facts["repeat_max"])) in review)
+    # фрагменты: Тупая рифма {0,1} = 1; ИИ-маркер {2}+{7,8} = 2; Клише {9} = 1
     check("(в) основание перечисляет категории с числами",
-          "Основание: " in review and "Тупая рифма — 2 фрагм." in review
-          and "ИИ-маркер — 3 фрагм." in review and "Клише — 1 фрагм." in review)
+          "Основание: " in review and "Тупая рифма — 1 фрагм." in review
+          and "ИИ-маркер — 2 фрагм." in review and "Клише — 1 фрагм." in review)
     check("(в) неотмеченные категории перечислены (ед. число)",
           "Категория Моветон не отмечена." in review)
 
@@ -473,10 +482,10 @@ def test_review_factology():
     check("соцсети: те же числа, что в рецензии",
           ("Объём: %d слов" % facts["words"]) in social
           and ("Меток разметки: %d" % len(marks)) in social
-          and ("ИИ-маркер — 3 фрагм." in social))
+          and ("ИИ-маркер — 2 фрагм." in social))
     check("HTML: те же числа, что в рецензии",
           ("Объём: %d слов" % facts["words"]) in html and "ИИ-маркер" in html
-          and "— 3 фрагм." in html)
+          and "— 2 фрагм." in html)
     check("HTML: нет markdown-разметки", "**" not in html and "## " not in html)
 
 
@@ -667,6 +676,112 @@ def test_textmarks_brand_preview():
           "Категории Моветон, Бред не отмечены." in b_two["review"])
 
 
+def test_grouped_multicat(tmp):
+    """Регресс-тесты A–D, G задачи «разметка фрагментов и мультикатегорийность».
+    E (клики) и F (целая строка) — в gui_grouped_marks."""
+    print("\n[8g] Фрагменты и мультикатегорийность (A–D, G)")
+    cats = [{"name": "Клише", "color": "#FFD54F"},
+            {"name": "ИИ-маркер", "color": "#EF5350"},
+            {"name": "Тупая рифма", "color": "#74C0FC"},
+            {"name": "Моветон", "color": "#FFA94D"}]
+
+    def spans_of(t):
+        return [(m.start(), m.end()) for m in re.finditer(r"\S+", t)]
+
+    # --- A: соседние слова одной категории = ОДИН фрагмент
+    text_a = "Проход меж серых зданий и города"
+    words_a = text_a.split()
+    sp_a = spans_of(text_a)
+    marks_a = {1: 0, 2: 0, 3: 0}
+    f_a = mt.review_facts(text_a, words_a, marks_a, [], cats)
+    check("A: одна цитата «меж серых зданий», count=1",
+          len(f_a["cats"]) == 1 and f_a["cats"][0]["count"] == 1
+          and f_a["cats"][0]["quotes"] == ["меж серых зданий"],
+          str([(c["name"], c["count"], c["quotes"]) for c in f_a["cats"]]))
+    check("A: пробелы не метки (marks_total=3 слов, 1 фрагмент, 1 диапазон)",
+          f_a["marks_total"] == 3 and f_a["fragment_total"] == 1
+          and f_a["visual_ranges"] == 1 and sorted(marks_a) == [1, 2, 3])
+    tm_a = mt.text_with_marks(text_a, words_a, sp_a, marks_a, cats)
+    check("A: один блок >>...<< в «Тексте с пометками»",
+          tm_a == "Проход >>меж серых зданий<< (Клише) и города"
+          and tm_a.count(">>") == 1, tm_a)
+    qi = f_a["cats"][0]["quote_items"][0]
+    check("A: quote_items — text/source-офсеты/word_indexes/categories",
+          qi["text"] == "меж серых зданий"
+          and qi["source_start"] == sp_a[1][0] and qi["source_end"] == sp_a[3][1]
+          and qi["word_indexes"] == [1, 2, 3]
+          and qi["categories"] == ["Клише"]
+          and qi["text"][qi["start"]:qi["end"]] == qi["text"], str(qi))
+
+    # --- B: пунктуация не разрывает фрагмент и сохраняется в цитате
+    text_b = "меж, серых — зданий"
+    words_b = text_b.split()  # 0="меж," 1="серых" 2="—" 3="зданий"
+    marks_b = {0: 0, 1: 0, 3: 0}  # «—» не отмечено
+    f_b = mt.review_facts(text_b, words_b, marks_b, [], cats)
+    check("B: цитата сохраняет «, » и « — »",
+          len(f_b["cats"]) == 1 and f_b["cats"][0]["count"] == 1
+          and f_b["cats"][0]["quotes"] == ["меж, серых — зданий"],
+          str(f_b["cats"]))
+    check("B: пунктуация не попадает в счётчики",
+          f_b["marks_total"] == 3 and f_b["fragment_total"] == 1
+          and f_b["visual_ranges"] == 1)
+    check("B: is_punct_token («—» — пунктуация, «меж,» — слово)",
+          mt.is_punct_token("—") and mt.is_punct_token("...")
+          and not mt.is_punct_token("меж,"))
+
+    # --- C: разрыв неотмеченным СЛОВОМ → два фрагмента
+    marks_c = {1: 0, 3: 0}  # между ними «серых» — неотмеченное слово
+    f_c = mt.review_facts(text_a, words_a, marks_c, [], cats)
+    check("C: неотмеченное слово разрывает на два фрагмента",
+          f_c["cats"][0]["count"] == 2
+          and f_c["cats"][0]["quotes"] == ["меж", "зданий"]
+          and f_c["fragment_total"] == 2 and f_c["visual_ranges"] == 2,
+          str(f_c["cats"]))
+
+    # --- D: перекрывающиеся категории (одно слово — три категории)
+    marks_d = {1: [0, 1, 2], 2: [0, 1, 2], 3: [0, 1, 2]}
+    f_d = mt.review_facts(text_a, words_a, marks_d, [], cats)
+    check("D: одна фраза — три категории, по одной цитате в каждой",
+          len(f_d["cats"]) == 3
+          and all(c["count"] == 1 for c in f_d["cats"])
+          and {c["name"] for c in f_d["cats"]} == {"Клише", "ИИ-маркер", "Тупая рифма"}
+          and all(c["quotes"] == ["меж серых зданий"] for c in f_d["cats"])
+          and f_d["fragment_total"] == 1 and f_d["visual_ranges"] == 1
+          and f_d["marks_total"] == 3,
+          str([(c["name"], c["count"], c["quotes"]) for c in f_d["cats"]]))
+    tm_d = mt.text_with_marks(text_a, words_a, sp_a, marks_d, cats)
+    check("D: text_with_marks не дублирует фрагмент трижды",
+          tm_d == "Проход >>меж серых зданий<< (Клише; ИИ-маркер; Тупая рифма) и города"
+          and tm_d.count(">>") == 1, tm_d)
+    b_d = mt.build_review_all(text_a, words_a, marks_d, [], cats, "ИИ", "Т", "А", "Р")
+    check("D: HTML содержит три цвета диапазона и мульти-стиль",
+          all(col in b_d["html"] for col in ("#FFD54F", "#EF5350", "#74C0FC"))
+          and "border-bottom" in b_d["html"] and "box-shadow:inset" in b_d["html"])
+
+    # --- G: сохранение/восстановление; старый формат и старые отчёты
+    mt.save_marks("фрагм.txt", {1: [0, 2], 3: [1]}, [(1, 3)])
+    m_g, p_g = mt.load_marks("фрагм.txt")
+    check("G: round-trip list[int]", m_g == {1: [0, 2], 3: [1]} and p_g == [(1, 3)])
+    old_path = mt.MARKS_DIR / "старый.json"
+    old_path.parent.mkdir(parents=True, exist_ok=True)
+    old_path.write_text('{"marks": {"0": 1, "2": 2}, "pairs": [[0, 2]]}',
+                        encoding="utf-8")
+    m_old, p_old = mt.load_marks("старый.txt")
+    check("G: старый int-формат читается как list[int]",
+          m_old == {0: [1], 2: [2]} and p_old == [(0, 2)])
+    old_rec = {"slug": "old-report", "title": "Старый отчёт", "author": "А",
+               "verdict": "ИИ", "date": "2026-01-01 00:00:00", "reviewer": "Р",
+               "filename": None, "text": text_a,
+               "char_spans": [[s, e] for s, e in sp_a],
+               "marks": {"1": 0, "2": 0},
+               "mark_spans": [{"start": 7, "end": 20, "cat": 0, "name": "Клише"}],
+               "pairs": [], "review": "рецензия", "social": "",
+               "html": "<html></html>", "html_file": "old-report.html"}
+    mt.save_report_record(old_rec)
+    check("G: старый отчёт (int-marks, старые mark_spans) открывается",
+          any(r.get("slug") == "old-report" for r in mt.load_reports()))
+
+
 def test_migration(tmp):
     print("\n[7] Миграция легаси-папок")
     legacy = {
@@ -782,7 +897,8 @@ def gui_smoke(tmp):
     app._select_cat(1)
     check("активная категория", app.active_cat == 1)
     app._toggle_mark(0)
-    check("клик = метка", app.marks.get(0) == 1)
+    # новая модель: значение слова — список категорий
+    check("клик = метка", app.marks.get(0) == [1])
     app._toggle_mark(0)
     check("повторный клик снимает метку", 0 not in app.marks)
     app._toggle_mark(0)
@@ -816,16 +932,26 @@ def gui_smoke(tmp):
     check("Ctrl+Z откатил", app.marks == snap and 6 not in app.marks)
 
     # --- отчёт: прыжок, удаление, экспорт
+    # запись отчёта = фрагмент (i0, категория, слова диапазона); удаление
+    # снимает категорию СО ВСЕХ слов фрагмента (остальные категории целы)
     app._refresh_report()
     check("отчёт заполнен", app.report.size() == len(app.report_items) > 0)
     app.report.selection_set(0)
+    kind0, key0 = app.report_items[0]
     n_marks = len(app.marks)
     app._clear_selected_report()
-    check("Удалить выбранное работает", len(app.marks) == n_marks - 1)
+    check("Удалить выбранное работает",
+          kind0 != "mark"
+          or (all(key0[1] not in mt.mark_cats(app.marks, i) for i in key0[2])
+              and len(app.marks) <= n_marks))
     app._report_jump(FakeEvent(0))  # не должен падать
+    kind1, key1 = app.report_items[0]
     n_before_del = len(app.marks)
     app._report_del(FakeEvent(0))
-    check("2x клик по отчёту удалил метку", len(app.marks) == n_before_del - 1)
+    check("2x клик по отчёту удалил метку",
+          kind1 != "mark"
+          or (all(key1[1] not in mt.mark_cats(app.marks, i) for i in key1[2])
+              and len(app.marks) <= n_before_del))
 
     # --- сохранение разметки + автопополнение библиотеки
     app._toggle_mark(6)  # слово «Третий» — заведомо не размечено
@@ -1661,6 +1787,96 @@ def gui_textmarks_brand_preview(tmp):
     root.update()
 
 
+def gui_grouped_marks(tmp):
+    """E (добавление/снятие категории кликом) и F (целая строка не уничтожает
+    другие категории) — GUI-часть регресса задачи «фрагменты и мультикатегорийность»."""
+    print("\n[12] GUI: клики и «целая строка» в мультикатегорийной модели")
+    import tkinter as tk
+
+    tmp = make_workspace()
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    root.update()
+
+    song = ("Первый куплет строка\n"
+            "Вторая строка куплета\n"
+            "Третий\n"
+            "\n"
+            "Четвёртый куплет\n"
+            "Пятая строка\n")
+    app._load_text(song, None)
+    root.update()
+    check("GUI: текст загружен (11 слов)", len(app.words) == 11)
+
+    # --- E: три клика — добавить категорию, снять ТОЛЬКО её, снять первую
+    app._select_cat(0)
+    app._toggle_mark(4)
+    check("E: клик 1 — категория 0 добавлена", app.marks.get(4) == [0])
+    app._select_cat(1)
+    app._toggle_mark(4)
+    check("E: клик 2 — категория 1 добавлена, первая ЦЕЛА",
+          sorted(app.marks.get(4, [])) == [0, 1])
+    app._toggle_mark(4)  # снова категория 1 — снимается только она
+    check("E: клик 3 — снята только категория 1", app.marks.get(4) == [0])
+    app._select_cat(0)
+    app._toggle_mark(4)  # категория 0 — ключ должен исчезнуть
+    check("E: пустой список удаляет ключ", 4 not in app.marks)
+
+    # _unmark_word снимает ВСЕ категории слова
+    app._select_cat(0)
+    app._toggle_mark(4)
+    app._select_cat(2)
+    app._toggle_mark(4)
+    check("E: слово с двумя категориями", sorted(app.marks.get(4, [])) == [0, 2])
+    app._unmark_word(4)
+    check("E: Ctrl+клик снимает все категории", 4 not in app.marks)
+
+    # --- F: «целая строка» отмечает строку текущей категорией, не трогая чужие
+    app.text.mark_set("insert", "1.0")
+    app._select_cat(1)
+    app._mark_line()
+    line1 = [i for i, w in enumerate(app.words) if w in ("Первый", "куплет", "строка")]
+    check("F: строка 1 отмечена категорией 1",
+          all(app.marks.get(i) == [1] for i in line1[:3]))
+    app._select_cat(0)
+    app._toggle_mark(line1[1])  # одно слово строки — вторая категория
+    check("F: слово получило 2 категории",
+          sorted(app.marks.get(line1[1], [])) == [0, 1])
+    app._mark_line()  # повтор «целая строка» категорией 0
+    check("F: повторная строка НЕ уничтожила категорию 1",
+          all(1 in app.marks.get(i, []) for i in line1[:3])
+          and all(0 in app.marks.get(i, []) for i in line1[:3]))
+
+    # теги редактора: первая категория сегмента — cat_ (background),
+    # вторая — catu_ (подчёркивание); mark_segments отдаёт cats отсортированными
+    check("F: мультикатегорийный стиль (cat_ + catu_ применены к диапазону)",
+          bool(app.text.tag_ranges("cat_0")) and bool(app.text.tag_ranges("catu_1")))
+
+    # undo откатывает мультикатегорийное состояние
+    snap = {i: list(cs) for i, cs in app.marks.items()}
+    app._select_cat(3)
+    app._toggle_mark(line1[0])
+    check("F: клики до undo", 3 in app.marks.get(line1[0], []))
+    app._undo()
+    check("F: Ctrl+Z откатил мультикатегорийную метку",
+          app.marks == snap, str(app.marks))
+
+    # отчёт: слово с 2 категориями даёт записи в обеих своих категориях
+    app._refresh_report()
+    cats_in_report = {key[1] for kind, key in app.report_items if kind == "mark"}
+    check("F: отчёт показывает слово в обеих категориях",
+          0 in cats_in_report and 1 in cats_in_report, str(cats_in_report))
+
+    root.update()
+    app._on_close()
+    root.update()
+
+
 def gui_layout_theme_tray(tmp):
     print("\n[9] Вёрстка 1100/1600, тема, настройки, рестарт, трей")
     import tkinter as tk
@@ -1824,9 +2040,11 @@ def main():
         test_review_factology()
         test_comment_and_quotes()
         test_textmarks_brand_preview()
+        test_grouped_multicat(tmp)
         gui_smoke(tmp)
         gui_comment_and_panel(tmp)
         gui_textmarks_brand_preview(tmp)
+        gui_grouped_marks(tmp)
         gui_layout_theme_tray(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -285,7 +285,8 @@ def load_marks(name):
     if p.exists():
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-            marks = {int(k): int(v) for k, v in (d.get("marks") or {}).items()}
+            # старый формат {i: int} и новый {i: [int, ...]} читаются одинаково
+            marks = norm_marks(d.get("marks") or {})
             pairs = [tuple(map(int, pr)) for pr in (d.get("pairs") or [])]
             return marks, pairs
         except Exception:
@@ -294,8 +295,11 @@ def load_marks(name):
 
 
 def save_marks(name, marks, pairs):
+    """Сохранение разметки. Формат marks — {word_index: [cat_index, ...]};
+    старые файлы с {word_index: cat_index} читаются norm_marks при загрузке,
+    при сохранении всегда пишется новый формат."""
     MARKS_DIR.mkdir(parents=True, exist_ok=True)
-    d = {"marks": {str(k): v for k, v in marks.items()},
+    d = {"marks": {str(k): list(v) for k, v in norm_marks(marks).items()},
          "pairs": [list(pr) for pr in pairs]}
     marks_path(name).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
@@ -640,31 +644,277 @@ def _quote_item(i, words, wspans, line_ranges, text):
             "word": word}
 
 
+WORD_CHAR_RE = re.compile(r"[0-9A-Za-z\u0400-\u04FF]")
+
+
+def is_punct_token(word):
+    """Токен без букв и цифр — чистая пунктуация («—», «...», ««»).
+
+    Такая пунктуация НЕ является отдельным словом-меткой и НЕ разрывает
+    логический диапазон между отмеченными словами: «меж, серых — зданий» —
+    один фрагмент, хотя «—» стоит отдельным токеном."""
+    return not bool(WORD_CHAR_RE.search(word or ""))
+
+
+def norm_marks(raw):
+    """Нормализация разметки к формату {word_index: [cat_index, ...]}.
+
+    Старый формат {word_index: cat_index} (int) поддерживается: значение
+    преобразуется в список из одного элемента. Порядок категорий в списке =
+    порядок добавления (первая — основная для заливки)."""
+    out = {}
+    for k, v in (raw or {}).items():
+        try:
+            i = int(k)
+        except Exception:
+            continue
+        vals = v if isinstance(v, (list, tuple, set)) else [v]
+        cs = []
+        for x in vals:
+            try:
+                ci = int(x)
+            except Exception:
+                continue
+            if ci not in cs:
+                cs.append(ci)
+        if cs:
+            out[i] = cs
+    return out
+
+
+def mark_cats(marks, i):
+    """Список категорий слова i (пустой список, если слово не отмечено).
+    Принимает и старый формат (int), и новый (list[int])."""
+    v = (marks or {}).get(i)
+    if v is None:
+        return []
+    vals = v if isinstance(v, (list, tuple, set)) else [v]
+    cs = []
+    for x in vals:
+        try:
+            ci = int(x)
+        except Exception:
+            continue
+        if ci not in cs:
+            cs.append(ci)
+    return cs
+
+
+def add_mark(marks, i, ci):
+    """Добавить категорию к слову. Категории, уже стоящие на слове,
+    сохраняются (мультикатегорийная разметка)."""
+    cs = mark_cats(marks, i)
+    if ci not in cs:
+        cs.append(ci)
+    marks[i] = cs
+    return cs
+
+
+def remove_mark(marks, i, ci=None):
+    """Снять категорию слова (ci=None — снять все категории слова).
+    Слово удаляется из разметки, если категорий не осталось."""
+    cs = mark_cats(marks, i)
+    if ci is None:
+        cs = []
+    elif ci in cs:
+        cs = [x for x in cs if x != ci]
+    if cs:
+        marks[i] = cs
+    else:
+        marks.pop(i, None)
+    return cs
+
+
+def _punct_only_between(words, a, b):
+    """Между индексами слов a и b (исключая их) нет значимых слов — только
+    пробелы и пунктуация. Соседство определяется по ИНДЕКСАМ слов, а не по
+    символам и не по количеству пробелов."""
+    return all(is_punct_token(words[j]) for j in range(a + 1, b))
+
+
+def _marked_blocks(words, marks):
+    """Максимальные непрерывные диапазоны отмеченных слов (визуальные блоки).
+    Разрыв — значимое слово без меток; пунктуация блок не разрывает."""
+    idxs = sorted(marks)
+    blocks = []
+    for i in idxs:
+        if blocks and _punct_only_between(words, blocks[-1][-1], i):
+            blocks[-1].append(i)
+        else:
+            blocks.append([i])
+    return blocks
+
+
+def marked_groups(text, words, spans, marks, cats):
+    """Объединённые непрерывные диапазоны меток (логические фрагменты).
+
+    Одно слово может относиться к нескольким категориям (marks[i] — список),
+    поэтому диапазон строится ОТДЕЛЬНО для каждой категории: слова одной
+    категории, идущие подряд, — ОДИН логический фрагмент.
+
+    Соседними считаются слова, между которыми нет другого значимого слова
+    (содержащего буквы/цифры). Пробелы и пунктуация между отмеченными словами
+    диапазон НЕ разрывают, но и метками не являются — счёт не увеличивают.
+
+    Границы берутся из ИСХОДНОГО текста: start = spans[i0][0],
+    end = spans[i1][1], текст = text[start:end]. Простой " ".join(words)
+    не используется — пробелы и пунктуация сохраняются как в песне.
+
+    Возвращает список словарей:
+        i0, i1        — индексы первого/последнего слова диапазона
+        cat           — индекс основной (первой) категории
+        cats          — индексы всех категорий диапазона
+        cat_names     — имена категорий
+        start, end    — символьные офсеты в полном тексте
+        text          — исходный фрагмент text[start:end]
+        word_indexes  — индексы слов, вошедших в диапазон
+    """
+    text = text or ""
+    marks = norm_marks(marks)
+    if not text or not words or not spans or not marks:
+        return []
+    by_cat = {}
+    for i, cs in marks.items():
+        if not (0 <= i < len(words)) or i >= len(spans):
+            continue
+        for ci in cs:
+            if 0 <= ci < len(cats):
+                by_cat.setdefault(ci, []).append(i)
+    groups = []
+    for ci in sorted(by_cat):
+        for i in sorted(by_cat[ci]):
+            s, e = spans[i]
+            if not (0 <= s < e <= len(text)):
+                continue
+            last = groups[-1] if groups and groups[-1]["cat"] == ci else None
+            if last is not None and _punct_only_between(words, last["i1"], i):
+                last["i1"] = i
+                last["end"] = e
+                last["text"] = text[last["start"]:last["end"]]
+                last["word_indexes"].append(i)
+            else:
+                groups.append({
+                    "i0": i, "i1": i, "cat": ci, "cats": [ci],
+                    "cat_names": [cats[ci].get("name", "?")],
+                    "start": s, "end": e, "text": text[s:e],
+                    "word_indexes": [i],
+                })
+    return groups
+
+
+def mark_segments(text, words, spans, marks, cats):
+    """Минимальные ВИЗУАЛЬНЫЕ сегменты разметки.
+
+    Сегмент — непрерывный диапазон слов с одинаковым набором категорий;
+    соседние сегменты с одинаковым набором склеиваются. Это тот самый
+    диапазон, который закрашивается в редакторе, в «Тексте с пометками» и в
+    HTML: start/end — офсеты в полном тексте (пробелы и пунктуация внутри
+    входят в заливку, но метками не считаются).
+
+    Возвращает список словарей:
+        i0, i1, word_indexes, start, end, text,
+        cats — индексы категорий, cat_names — их имена,
+        cat — индекс основной (первой) категории.
+    """
+    text = text or ""
+    marks = norm_marks(marks)
+    if not text or not words or not spans or not marks:
+        return []
+    groups = marked_groups(text, words, spans, marks, cats)
+    if not groups:
+        return []
+    # границы категорий: категория ci «открыта» на словах [a..b]
+    spans_by_cat = {}
+    for g in groups:
+        spans_by_cat.setdefault(g["cat"], []).append((g["i0"], g["i1"]))
+    segments = []
+    for block in _marked_blocks(words, marks):
+        lo, hi = block[0], block[-1]
+        pos = lo
+        while pos <= hi:
+            active = sorted(ci for ci, rng in spans_by_cat.items()
+                            if any(a <= pos <= b for a, b in rng))
+            if not active:
+                pos += 1
+                continue
+            stop = pos
+            while stop + 1 <= hi:
+                nxt = sorted(ci for ci, rng in spans_by_cat.items()
+                             if any(a <= stop + 1 <= b for a, b in rng))
+                if nxt != active:
+                    break
+                stop += 1
+            s, e = spans[pos][0], spans[stop][1]
+            if 0 <= s < e <= len(text):
+                segments.append({
+                    "i0": pos, "i1": stop,
+                    "word_indexes": list(range(pos, stop + 1)),
+                    "start": s, "end": e, "text": text[s:e],
+                    "cats": active,
+                    "cat_names": [cats[ci].get("name", "?") for ci in active],
+                    "cat": active[0],
+                })
+            pos = stop + 1
+    return segments
+
+
+def _group_quote_item(group, text, cats=None):
+    """Цитата объединённого диапазона.
+
+    text — исходный фрагмент text[start:end] (пробелы и пунктуация внутри
+    сохранены); start/end — офсеты внутри цитаты (вся цитата = весь
+    визуальный диапазон); source_start/source_end — офсеты в полном тексте;
+    word_indexes — индексы слов диапазона; categories — имена ВСЕХ категорий,
+    относящихся к тому же визуальному диапазону (мультикатегорийность не
+    теряется, даже если quote_item строится для одной категории)."""
+    start = int(group["start"])
+    end = int(group["end"])
+    fragment = text[start:end]
+    cats = cats or []
+    names = []
+    for ci in cats:
+        try:
+            nm = cats[ci].get("name", "?")
+        except Exception:
+            continue
+        if nm not in names:
+            names.append(nm)
+    if not names:
+        names = list(group.get("cat_names") or [])
+    return {
+        "text": fragment,
+        "start": 0,
+        "end": len(fragment),
+        "word": fragment,
+        "source_start": start,
+        "source_end": end,
+        "word_indexes": list(group.get("word_indexes") or []),
+        "categories": names,
+    }
+
+
 def text_with_marks(text, words, spans, marks, cats):
     """Полный текст с пометками: размеченные фрагменты обрамляются
-    >>фрагмент<< и сразу в скобках имя категории — >>рамки<< (Тупая рифма).
-    Подряд идущие слова одной категории склеиваются в один фрагмент.
-    Текст без меток возвращается как есть."""
+    >>фрагмент<< и сразу в скобках имя(мена) категории:
+        >>меж серых зданий<< (ИИ-маркер)
+        >>меж серых зданий<< (ИИ-маркер; Клише; Слабая рифма)
+
+    Подряд идущие слова ОДНОЙ категории склеиваются в один фрагмент;
+    один и тот же текст не дублируется — диапазон с несколькими категориями
+    выводится один раз со всеми категориями через "; ". Пробелы и пунктуация
+    внутри диапазона сохраняются и метками не считаются."""
     text = text or ""
     if not text or not marks or not spans or len(spans) != len(words):
         return text
-    groups = []  # (i0, i1, ci) — подряд идущие слова одной категории
-    for i in sorted(marks):
-        ci = marks[i]
-        if not (0 <= i < len(words) and 0 <= ci < len(cats)):
-            continue
-        if groups and groups[-1][1] == i - 1 and groups[-1][2] == ci:
-            groups[-1] = (groups[-1][0], i, ci)
-        else:
-            groups.append((i, i, ci))
+    segments = mark_segments(text, words, spans, marks, cats)
     out, pos = [], 0
-    for i0, i1, ci in groups:
-        s, e = spans[i0][0], spans[i1][1]
+    for seg in segments:
+        s, e = seg["start"], seg["end"]
         if s < pos or e > len(text) or s >= e:
             continue
-        name = cats[ci].get("name", "?")
+        names = seg.get("cat_names") or ["?"]
         out.append(text[pos:s])
-        out.append(">>%s<< (%s)" % (text[s:e], name))
+        out.append(">>%s<< (%s)" % (text[s:e], "; ".join(names)))
         pos = e
     out.append(text[pos:])
     return "".join(out)
@@ -712,10 +962,19 @@ def review_facts(text, words, marks, pairs, cats):
         line_counts[key] = line_counts.get(key, 0) + 1
     repeats = sorted(((k, v) for k, v in line_counts.items() if v > 1),
                      key=lambda kv: (-kv[1], kv[0]))
+    marks = norm_marks(marks)
+    if len(wspans) != len(words):
+        wspans = []
     by_cat = {}
-    for i, ci in marks.items():
-        if 0 <= i < len(words) and 0 <= ci < len(cats):
-            by_cat.setdefault(ci, []).append(i)
+    for i, cs in marks.items():
+        if not (0 <= i < len(words)):
+            continue
+        for ci in cs:
+            if 0 <= ci < len(cats):
+                by_cat.setdefault(ci, []).append(i)
+    # логические фрагменты и визуальные сегменты считаются ОДИН раз
+    group_map = marked_groups(text, words, wspans, marks, cats)
+    segments = mark_segments(text, words, wspans, marks, cats)
     cat_items = []
     for ci, idxs in sorted(by_cat.items(),
                            key=lambda kv: (-len(kv[1]), cats[kv[0]].get("name", ""))):
@@ -723,17 +982,27 @@ def review_facts(text, words, marks, pairs, cats):
         cat = cats[ci]
         quotes = []
         quote_items = []
-        for i in idxs:
-            item = _quote_item(i, words, wspans, line_ranges, text)
+        cat_groups = [g for g in group_map if g["cat"] == ci]
+        for group in cat_groups:
+            # категории того же визуального диапазона (мультикатегорийность)
+            same = []
+            for seg in segments:
+                if seg["i0"] <= group["i1"] and group["i0"] <= seg["i1"]:
+                    for c2 in seg["cats"]:
+                        if c2 not in same:
+                            same.append(c2)
+            item = _group_quote_item(group, text, cats)
+            item["categories"] = [cats[c2].get("name", "?") for c2 in same] or \
+                item["categories"]
+            item["cat_indexes"] = same
+            item["cat_colors"] = [cats[c2].get("color") or "#888888" for c2 in same]
             q = item["text"]
             if q and q not in text_norm:
-                # страховка: цитата обязана существовать в тексте
-                w = _norm_ws(words[i]) if i < len(words) else ""
-                if w and w in text_norm:
-                    q = w
-                    item = {"text": w, "start": 0, "end": len(w), "word": w}
-                else:
-                    q = ""
+                q = _norm_ws(q)
+                item["text"] = q
+                item["start"] = 0
+                item["end"] = len(q)
+            # внутри одной категории один и тот же текст не дублируется
             if q and q not in quotes:
                 quotes.append(q)
                 quote_items.append(item)
@@ -746,7 +1015,9 @@ def review_facts(text, words, marks, pairs, cats):
                 break
         cat_items.append({
             "name": cat.get("name", "?"),
-            "count": len(idxs),
+            # count — количество ЛОГИЧЕСКИХ ФРАГМЕНТОВ категории (не слов)
+            "count": len(cat_groups),
+            "word_count": len(idxs),
             "color": cat.get("color") or "#888888",
             "desc": desc,
             "quotes": quotes,
@@ -766,7 +1037,12 @@ def review_facts(text, words, marks, pairs, cats):
         "repeat_max": repeats[0][1] if repeats else 0,
         "cats": cat_items,
         "unmarked": unmarked,
+        # отмеченные слова/токены (пробелы и пунктуация сюда не попадают)
         "marks_total": len(marks),
+        # логические фрагменты: один диапазон с тремя категориями = 1
+        "fragment_total": len(_marked_blocks(words, marks)),
+        # визуальные диапазоны (столько же, сколько закрашивается в редакторе)
+        "visual_ranges": len(segments),
         "pairs_total": len(pairs),
         "chars": len(text),
         "text_norm": text_norm,
@@ -1069,15 +1345,42 @@ def _iter_quote_items(b):
     return [{"text": q, "start": -1, "end": -1} for q in b.get("quotes", [])]
 
 
-def _html_quote(it, color):
-    """HTML-цитата: размеченный фрагмент подсвечен цветом категории
-    (тег на фрагменте, не на всей строке). Текст экранируется."""
+def _html_mark_style(colors):
+    """Inline-стиль визуального диапазона с НЕСКОЛЬКИМИ категориями.
+
+    Tkinter Text и HTML не умеют несколько background у одного диапазона,
+    поэтому style одинаковый в редакторе и в HTML:
+      1-я категория — основной background (заливка, включая пробелы и
+                      пунктуацию внутри диапазона);
+      2-я категория — цветная нижняя граница (border-bottom);
+      3-я категория — inset-полоса снизу (box-shadow);
+      4-я и далее    — ещё одна inset-полоса со смещением.
+    Так ни одна категория не теряется и текст остаётся читаемым."""
+    colors = [c for c in (colors or []) if c]
+    if not colors:
+        return "background:#888888;color:#111111;padding:0 2px"
+    style = ["background:%s" % colors[0], "color:#111111", "padding:0 2px"]
+    if len(colors) > 1:
+        style.append("border-bottom:3px solid %s" % colors[1])
+    n = 2
+    for c in colors[2:]:
+        style.append("box-shadow:inset 0 -%dpx 0 %s" % (3 + n, c))
+        n += 1
+    return ";".join(style)
+
+
+def _html_quote(it, color, extra_colors=None):
+    """HTML-цитата: визуальный диапазон окрашен как в редакторе — один span
+    на весь фрагмент (пробелы и пунктуация внутри крашеные, отдельных span
+    для пробелов нет). Дополнительные категории диапазона показаны границей
+    и inset-полосами. Текст экранируется."""
     e = _html_escape
     q = it.get("text", "")
     a, z = it.get("start", -1), it.get("end", -1)
+    colors = [color] + [c for c in (extra_colors or []) if c and c != color]
     if 0 <= a < z <= len(q):
-        frag = ('<span style="background:%s;color:#111111;padding:0 2px">%s</span>'
-                % (e(color), e(q[a:z])))
+        frag = '<span style="%s">%s</span>' % (
+            _html_mark_style(colors), e(q[a:z]))
         return "«%s%s%s»" % (e(q[:a]), frag, e(q[z:]))
     return "«%s»" % e(q)
 
@@ -1138,7 +1441,7 @@ def render_review_html(sections, title, author, reviewer, verdict, date="", bran
                     parts.append('<blockquote style="margin:8px 0 0;padding:2px 0 2px 12px;'
                                  'border-left:2px solid #d0d0d0;font-style:italic;'
                                  'color:#444">%s</blockquote>'
-                                 % _html_quote(it, ccolor))
+                                 % _html_quote(it, ccolor, it.get("cat_colors")))
                 parts.append("</div>")
             elif kind == "textmarks":
                 parts.append('<div style="margin:14px 0;padding:12px 14px;background:#fafafa;'
@@ -1573,10 +1876,21 @@ class App:
                     tm.tag_configure("tm_cat_%d" % k,
                                      background=c.get("color") or "#888888",
                                      foreground="#111111")
-                for i, ci in self.marks.items():
-                    if 0 <= i < len(self.spans) and 0 <= ci < len(self.cats):
-                        s, e = self.spans[i]
-                        tm.tag_add("tm_cat_%d" % ci, "1.0 + %dc" % s, "1.0 + %dc" % e)
+                    tm.tag_configure("tm_catu_%d" % k, underline=True,
+                                     foreground=c.get("color") or "#888888")
+                    tm.tag_configure("tm_catv_%d" % k, overstrike=True,
+                                     foreground=c.get("color") or "#888888")
+                # тот же стиль, что и в редакторе (_render_marks): сегменты
+                # mark_segments, заливка включает пробелы внутри диапазона
+                for seg in mark_segments(text, self.words, self.spans,
+                                         self.marks, self.cats):
+                    s_idx = "1.0 + %dc" % seg["start"]
+                    e_idx = "1.0 + %dc" % seg["end"]
+                    cats = seg["cats"]
+                    tm.tag_add("tm_cat_%d" % cats[0], s_idx, e_idx)
+                    for j, ci in enumerate(cats[1:], start=1):
+                        t = "tm_catu_%d" % ci if j == 1 else "tm_catv_%d" % ci
+                        tm.tag_add(t, s_idx, e_idx)
             tm.configure(state="disabled")
         except Exception:
             pass
@@ -1597,7 +1911,10 @@ class App:
         s, e = self.spans[w]
         if not (s <= idx < e) or w not in self.marks:
             return
-        ci = self.marks[w]
+        cs = mark_cats(self.marks, w)
+        if not cs:
+            return
+        ci = cs[0]
         if not (0 <= ci < len(self.cats)):
             return
         name = self.cats[ci]["name"]
@@ -1949,9 +2266,10 @@ class App:
             b.destroy()
         self.cat_btns = []
         counts = {}
-        for idx, c in self.marks.items():
-            cname = self.cats[idx]["name"] if idx < len(self.cats) else "?"
-            counts[cname] = counts.get(cname, 0) + 1
+        for idx, cs in norm_marks(self.marks).items():
+            for ci in cs:
+                cname = self.cats[ci]["name"] if ci < len(self.cats) else "?"
+                counts[cname] = counts.get(cname, 0) + 1
         for i, c in enumerate(self.cats):
             hot = str(i + 1) if i < 9 else ""
             label = "%s%s [%d]" % (("%s. " % hot) if hot else "", c["name"], counts.get(c["name"], 0))
@@ -2012,11 +2330,17 @@ class App:
         if not messagebox.askyesno("Удалить категорию", "Удалить «%s»? Все её метки снимутся." % name,
                                    parent=self.root):
             return
-        rem = [i for i, ci in self.marks.items() if ci == k]
+        rem = [i for i, cs in norm_marks(self.marks).items() if k in cs]
         for i in rem:
             del self.marks[i]
         self.pairs = [pr for pr in self.pairs if pr[0] not in rem and pr[1] not in rem]
-        self.marks = {i: (ci if ci < k else ci - 1) for i, ci in self.marks.items()}
+        # у оставшихся слов снимаем удаляемую категорию и сдвигаем индексы
+        new_marks = {}
+        for i, cs in norm_marks(self.marks).items():
+            cs2 = [ci for ci in cs if ci != k]
+            if cs2:
+                new_marks[i] = [ci if ci < k else ci - 1 for ci in cs2]
+        self.marks = new_marks
         del self.cats[k]
         if self.active_cat >= len(self.cats):
             self.active_cat = max(0, len(self.cats) - 1)
@@ -2118,7 +2442,10 @@ class App:
         return None
 
     def _push_undo(self):
-        self.undo_stack.append((dict(self.marks), list(self.pairs)))
+        # marks теперь {индекс: [категории]} — нужна ГЛУБОКАЯ копия списков,
+        # иначе откат затрёт изменения тех же слов.
+        snap = {i: list(cs) for i, cs in norm_marks(self.marks).items()}
+        self.undo_stack.append((snap, list(self.pairs)))
         if len(self.undo_stack) > 200:
             self.undo_stack.pop(0)
 
@@ -2159,19 +2486,25 @@ class App:
         self._pair_first = None
 
     def _toggle_mark(self, w):
+        """Клик по слову: добавить активную категорию / снять ТОЛЬКО её.
+        Остальные категории слова сохраняются (мультикатегорийность);
+        если категорий не осталось — ключ удаляется из разметки."""
         self._push_undo()
-        if w in self.marks:
-            del self.marks[w]
-            self.pairs = [pr for pr in self.pairs if w not in pr]
+        cs = mark_cats(self.marks, w)
+        if self.active_cat in cs:
+            remove_mark(self.marks, w, self.active_cat)
+            if w not in self.marks:
+                self.pairs = [pr for pr in self.pairs if w not in pr]
         else:
-            self.marks[w] = self.active_cat
+            add_mark(self.marks, w, self.active_cat)
         self._render_marks()
         self._refresh_report()
 
     def _unmark_word(self, w):
+        """Ctrl+клик: снять со слова ВСЕ категории."""
         if w in self.marks:
             self._push_undo()
-            del self.marks[w]
+            remove_mark(self.marks, w, None)
             self.pairs = [pr for pr in self.pairs if w not in pr]
             self._render_marks()
             self._refresh_report()
@@ -2227,20 +2560,22 @@ class App:
 
     def _mark_range(self, s, e):
         """s, e — виджет-индексы ('строка.столбец' / 'строка.end').
-        Метит все слова, пересекающие диапазон: сравнение идёт по символьным
-        офсетам, а не по строковым индексам Text."""
+        «Целая строка/строфа»: отметить ВСЕ слова диапазона активной
+        категорией, НЕ уничтожая другие категории на этих словах
+        (слово может получить несколько категорий). Сравнение идёт по
+        символьным офсетам, а не по строковым индексам Text."""
         try:
             sc = self._char_index(self.text.index(s))
             ec = self._char_index(self.text.index(e))
         except Exception:
             return
         new = [i for i, (ws, we) in enumerate(self.spans)
-               if ws < ec and we > sc and i not in self.marks]
+               if ws < ec and we > sc and self.active_cat not in mark_cats(self.marks, i)]
         if not new:
             return
         self._push_undo()
         for i in new:
-            self.marks[i] = self.active_cat
+            add_mark(self.marks, i, self.active_cat)
         self._render_marks()
         self._refresh_report()
 
@@ -2262,16 +2597,39 @@ class App:
     _cat_tag_prefix = "cat_"
 
     def _render_marks(self):
+        """Закрашивает разметку в редакторе.
+
+        СПОСОБ ВИЗУАЛИЗАЦИИ (единый для редактора и панели «Текст с пометками»):
+        диапазон строится функцией mark_segments — это непрерывные слова с
+        одинаковым набором категорий; заливка идёт от spans[i0][0] до
+        spans[i1][1], т.е. ВКЛЮЧАЕТ пробелы и пунктуацию между словами
+        (отдельными метками они не являются, но красятся как часть фрагмента).
+        1 категория  — тег cat_<N> (background цвета категории);
+        2+ категорий — основной background первой категории + теги
+                       catu_<N> (подчёркивание цветом 2-й категории) и
+                       catv_<N> (зачёркивание цветом 3-й и далее).
+        Границы разных категорий не сливаются: сегменты с разными наборами
+        категорий получают разные наборы тегов. Fallback допустим (Tk не
+        умеет несколько background), но в отчёте показаны ВСЕ категории."""
         for tag in list(self.text.tag_names()):
-            if tag.startswith("cat_") or tag == "pair":
+            if (tag.startswith("cat_") or tag.startswith("catu_")
+                    or tag.startswith("catv_") or tag == "pair"):
                 self.text.tag_delete(tag)
         for k, c in enumerate(self.cats):
-            t = "cat_%d" % k
-            self.text.tag_configure(t, background=c["color"])
-        for i, k in self.marks.items():
-            if i < len(self.spans):
-                s, e = self.spans[i]
-                self.text.tag_add("cat_%d" % k, self._to_linecol(s), self._to_linecol(e))
+            self.text.tag_configure("cat_%d" % k, background=c["color"])
+            self.text.tag_configure("catu_%d" % k, underline=True,
+                                    foreground=c["color"])
+            self.text.tag_configure("catv_%d" % k, overstrike=True,
+                                    foreground=c["color"])
+        text = self.text.get("1.0", "end-1c")
+        for seg in mark_segments(text, self.words, self.spans, self.marks, self.cats):
+            s_idx = self._to_linecol(seg["start"])
+            e_idx = self._to_linecol(seg["end"])
+            cats = seg["cats"]
+            self.text.tag_add("cat_%d" % cats[0], s_idx, e_idx)
+            for j, ci in enumerate(cats[1:], start=1):
+                t = "catu_%d" % ci if j == 1 else "catv_%d" % ci
+                self.text.tag_add(t, s_idx, e_idx)
         self.text.tag_configure("pair", underline=True)
         for a, b in self.pairs:
             for i in (a, b):
@@ -2285,13 +2643,23 @@ class App:
         self.report_items = []
         self.report_labels = []
         items = []
-        for i in sorted(self.marks):
-            ci = self.marks[i]
+        groups = marked_groups(
+            self.text.get("1.0", "end-1c"),
+            self.words,
+            self.spans,
+            self.marks,
+            self.cats,
+        )
+        for group in groups:
+            ci = group["cat"]
             cname = self.cats[ci]["name"] if ci < len(self.cats) else "?"
-            # индекс мог устареть (текст отредактировали, marks из json) —
-            # выход за границы слов не должен ронять отчёт
-            wtext = self.words[i] if i < len(self.words) else "?"
-            items.append(("mark", i, "%s: %s" % (cname, wtext)))
+            # ключ записи: (первое слово, категория, все слова диапазона) —
+            # удаление из отчёта снимает ЭТУ категорию со ВСЕГО фрагмента
+            items.append((
+                "mark",
+                (group["i0"], ci, list(group["word_indexes"])),
+                "%s: %s" % (cname, group["text"]),
+            ))
         for a, b in self.pairs:
             wa = self.words[a] if a < len(self.words) else "?"
             wb = self.words[b] if b < len(self.words) else "?"
@@ -2317,11 +2685,32 @@ class App:
         if pos is None:
             return
         kind, key = self.report_items[pos]
-        i = key if kind == "mark" else key[0]
+        i = key[0] if kind == "mark" else key[0]
         if i < len(self.spans):
             s, e = self.spans[i]
             self.text.mark_set("insert", self._to_linecol(s))
             self.text.see(self._to_linecol(s))
+
+    def _report_del_word(self, key):
+        """Удаление записи отчёта: для метки — снять ЕЁ категорию со всех
+        слов фрагмента (остальные категории слов сохраняются), для пары —
+        убрать пару. Возвращает затронутые слова."""
+        touched = []
+        if isinstance(key, tuple) and len(key) == 3:
+            i0, ci, widxs = key
+            for i in widxs:
+                if i in self.marks:
+                    remove_mark(self.marks, i, ci)
+                    touched.append(i)
+        elif isinstance(key, int):
+            # старый формат ключа (индекс слова) — совместимость
+            if key in self.marks:
+                remove_mark(self.marks, key, None)
+                touched.append(key)
+        if touched:
+            self.pairs = [pr for pr in self.pairs
+                          if not (pr[0] in touched or pr[1] in touched)]
+        return touched
 
     def _report_del(self, event):
         pos = self._report_index(event)
@@ -2330,8 +2719,7 @@ class App:
         kind, key = self.report_items[pos]
         self._push_undo()
         if kind == "mark":
-            del self.marks[key]
-            self.pairs = [pr for pr in self.pairs if key not in pr]
+            self._report_del_word(key)
         else:
             if key in self.pairs:
                 self.pairs.remove(key)
@@ -2346,8 +2734,7 @@ class App:
         kind, key = self.report_items[pos[0]]
         self._push_undo()
         if kind == "mark":
-            del self.marks[key]
-            self.pairs = [pr for pr in self.pairs if key not in pr]
+            self._report_del_word(key)
         else:
             if key in self.pairs:
                 self.pairs.remove(key)
@@ -3142,12 +3529,28 @@ class App:
             attach_text=attach_text, brand=brand)
         fallback = self.current_path.stem if self.current_path else "report"
         slug = report_slug(title, fallback=fallback)
+        # mark_spans — объединённые ВИЗУАЛЬНЫЕ диапазоны (те же границы, что
+        # в редакторе и HTML): start/end — офсеты в полном тексте, cat/name —
+        # основная категория, categories/category_names — все категории
+        # диапазона, word_indexes — индексы слов. Старые поля сохранены.
         mark_spans = []
-        for i, ci in sorted(self.marks.items()):
-            if 0 <= i < len(self.spans) and 0 <= ci < len(self.cats):
-                s, e = self.spans[i]
-                mark_spans.append({"start": int(s), "end": int(e), "cat": int(ci),
-                                   "name": self.cats[ci]["name"]})
+        for seg in mark_segments(
+            text,
+            self.words,
+            self.spans,
+            self.marks,
+            self.cats,
+        ):
+            ci = seg["cat"]
+            mark_spans.append({
+                "start": int(seg["start"]),
+                "end": int(seg["end"]),
+                "cat": int(ci),
+                "name": self.cats[ci]["name"],
+                "categories": [int(c2) for c2 in seg["cats"]],
+                "category_names": list(seg["cat_names"]),
+                "word_indexes": [int(i) for i in seg["word_indexes"]],
+            })
         rec = {
             "slug": slug,
             "title": title,
@@ -3158,7 +3561,7 @@ class App:
             "filename": self.current_path.name if self.current_path else None,
             "text": text,
             "char_spans": [[int(s), int(e)] for s, e in self.spans],
-            "marks": {str(k): v for k, v in self.marks.items()},
+            "marks": {str(k): list(v) for k, v in norm_marks(self.marks).items()},
             "mark_spans": mark_spans,
             "pairs": [list(pr) for pr in self.pairs],
             "review": bundle["review"],
