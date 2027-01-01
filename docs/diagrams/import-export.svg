@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="440" viewBox="0 0 920 440"
+     font-family="Segoe UI, Arial, sans-serif">
+  <rect width="920" height="440" fill="#f7f7f9"/>
+  <text x="16" y="26" font-size="16" font-weight="bold" fill="#222">Импорт и экспорт</text>
+  <text x="16" y="46" font-size="12" fill="#777">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <!-- импорт -->
+  <rect x="20" y="70" width="430" height="170" rx="6" fill="#fff" stroke="#999"/>
+  <text x="34" y="92" font-size="13" font-weight="bold" fill="#333">Импорт</text>
+  <text x="34" y="116" font-size="11" fill="#555">Импорт папки… — .txt → data/labeled/&lt;вердикт&gt;</text>
+  <text x="34" y="136" font-size="11" fill="#555">Подключить датасет… — папка → очередь или база</text>
+  <text x="34" y="156" font-size="11" fill="#555">Дедупликация SHA-256 по нормализованному тексту</text>
+  <text x="34" y="176" font-size="11" fill="#555">Повторный импорт дублей не создаёт</text>
+  <text x="34" y="196" font-size="11" fill="#555">Импорт в категорию… — слова/фразы в базу маркеров</text>
+  <text x="34" y="216" font-size="11" fill="#555">Объединение баз — merge / rename / separate / skip</text>
+
+  <!-- экспорт -->
+  <rect x="470" y="70" width="430" height="170" rx="6" fill="#fff" stroke="#999"/>
+  <text x="484" y="92" font-size="13" font-weight="bold" fill="#333">Экспорт</text>
+  <text x="484" y="116" font-size="11" fill="#555">Экспорт отчёта: рецензия / соцсети / список меток</text>
+  <text x="484" y="136" font-size="11" fill="#555">HTML — самодостаточный файл</text>
+  <text x="484" y="156" font-size="11" fill="#555">Текст с пометками: &gt;&gt;фрагмент&lt;&lt; (Категория)</text>
+  <text x="484" y="176" font-size="11" fill="#555">Экспорт обучения: JSONL / CSV, балансировка классов</text>
+  <text x="484" y="196" font-size="11" fill="#555">Экспорт категории: phrases.jsonl / CSV</text>
+  <text x="484" y="216" font-size="11" fill="#555">Каждый экспорт пишет data/reports/&lt;slug&gt;.json</text>
+
+  <!-- куда пишется -->
+  <rect x="20" y="256" width="880" height="160" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="34" y="280" font-size="12" font-weight="bold" fill="#333">Куда попадают файлы</text>
+  <text x="34" y="304" font-size="11" fill="#333" font-family="Consolas, monospace">data/reports/&lt;slug&gt;.json</text>
+  <text x="34" y="322" font-size="11" fill="#555">рецензия, разметка, вердикт, автор, дата, comment</text>
+  <text x="34" y="344" font-size="11" fill="#333" font-family="Consolas, monospace">data/reports/&lt;slug&gt;.html</text>
+  <text x="34" y="362" font-size="11" fill="#555">HTML-версия рецензии</text>
+  <text x="34" y="384" font-size="11" fill="#333" font-family="Consolas, monospace">data/labeled/&lt;вердикт&gt;/*.txt</text>
+  <text x="480" y="384" font-size="11" fill="#555">тексты с вердиктом</text>
+  <text x="34" y="404" font-size="11" fill="#777">Обучение модели запускается только вручную: «train.py» / «train.cmd». Автообучения нет.</text>
+</svg>

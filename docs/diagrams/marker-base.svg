@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="440" viewBox="0 0 920 440"
+     font-family="Segoe UI, Arial, sans-serif">
+  <rect width="920" height="440" fill="#f7f7f9"/>
+  <text x="16" y="26" font-size="16" font-weight="bold" fill="#222">Вкладка «База маркеров»: категории → фрагменты</text>
+  <text x="16" y="46" font-size="12" fill="#777">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <!-- левая колонка -->
+  <rect x="20" y="70" width="280" height="340" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="34" y="92" font-size="13" font-weight="bold" fill="#333">Дерево категорий</text>
+  <text x="34" y="118" font-size="12" fill="#333">▾ Клише — 10 фрагм.</text>
+  <text x="46" y="138" font-size="11" fill="#555">  [с] меж серых зданий</text>
+  <text x="46" y="156" font-size="11" fill="#555">  [с] снова дым</text>
+  <text x="46" y="174" font-size="11" fill="#555">  [ф] 4 фрагм. · 9 исп.</text>
+  <text x="34" y="198" font-size="12" fill="#333">▸ Моветон — 2 фрагм.</text>
+  <text x="34" y="222" font-size="12" fill="#333">▸ Тупая рифма — 5 фрагм.</text>
+  <text x="34" y="256" font-size="11" fill="#888">[с] — слово, [ф] — фраза</text>
+  <text x="34" y="278" font-size="11" fill="#888">наведение — подсказка с</text>
+  <text x="34" y="296" font-size="11" fill="#888">использованиями</text>
+  <text x="34" y="326" font-size="11" fill="#666">Кнопки: Новая… · Переименовать</text>
+  <text x="34" y="344" font-size="11" fill="#666">Архивировать · Восстановить</text>
+  <text x="34" y="362" font-size="11" fill="#666">Удалить из интерфейса · с диска…</text>
+  <text x="34" y="380" font-size="11" fill="#666">Экспорт категории · Импорт</text>
+
+  <!-- средняя колонка -->
+  <rect x="310" y="70" width="320" height="340" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="324" y="92" font-size="13" font-weight="bold" fill="#333">Фрагменты категории</text>
+  <rect x="324" y="104" width="130" height="24" rx="3" fill="#f0f0f0" stroke="#ccc"/>
+  <text x="332" y="120" font-size="11" fill="#555">Сохранить в базу</text>
+  <rect x="458" y="104" width="90" height="24" rx="3" fill="#f0f0f0" stroke="#ccc"/>
+  <text x="466" y="120" font-size="11" fill="#555">Обновить индекс</text>
+  <rect x="324" y="134" width="180" height="24" rx="3" fill="#fbfbfb" stroke="#ccc"/>
+  <text x="332" y="150" font-size="11" fill="#999">Поиск по фрагментам</text>
+  <text x="512" y="150" font-size="11" fill="#666">точное ☐</text>
+
+  <text x="324" y="182" font-size="11" fill="#555">меж серых зданий — 3 исп. / 2 пр.</text>
+  <text x="324" y="202" font-size="11" fill="#555">снова дым — 2 исп. / 2 пр.</text>
+  <text x="324" y="222" font-size="11" fill="#555">серый дым — 1 исп. / 1 пр.</text>
+  <text x="324" y="242" font-size="11" fill="#555">слово «бетон» — 4 исп. / 2 пр.</text>
+
+  <text x="324" y="276" font-size="11" fill="#666">Добавить… · Изменить… · Удалить</text>
+  <text x="324" y="294" font-size="11" fill="#666">Переместить в… · Объединить с…</text>
+  <text x="324" y="312" font-size="11" fill="#666">Найти в датасете</text>
+  <text x="324" y="342" font-size="11" fill="#888">двойной клик по фрагменту —</text>
+  <text x="324" y="360" font-size="11" fill="#888">окно «Использование фрагмента»</text>
+
+  <!-- правая колонка -->
+  <rect x="650" y="70" width="250" height="340" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="664" y="92" font-size="13" font-weight="bold" fill="#333">Карточка фрагмента</text>
+  <text x="664" y="116" font-size="11" fill="#666">Фрагмент:</text>
+  <rect x="664" y="122" width="220" height="24" rx="3" fill="#fbfbfb" stroke="#ccc"/>
+  <text x="672" y="138" font-size="11" fill="#999">Введите слово или фразу</text>
+  <text x="664" y="166" font-size="11" fill="#666">Тип: слово / фраза</text>
+  <text x="664" y="192" font-size="11" fill="#666">Источник:</text>
+  <rect x="664" y="198" width="220" height="24" rx="3" fill="#fbfbfb" stroke="#ccc"/>
+  <text x="672" y="214" font-size="11" fill="#999">Откуда взят фрагмент</text>
+  <text x="664" y="242" font-size="11" fill="#666">Заметка:</text>
+  <rect x="664" y="248" width="220" height="54" rx="3" fill="#fbfbfb" stroke="#ccc"/>
+  <text x="672" y="264" font-size="11" fill="#999">Необязательная заметка</text>
+  <rect x="664" y="318" width="220" height="26" rx="3" fill="#e8f0ff" stroke="#7aa0e0"/>
+  <text x="672" y="336" font-size="11" fill="#204">Добавить / Изменить</text>
+  <rect x="664" y="350" width="220" height="26" rx="3" fill="#f0f0f0" stroke="#ccc"/>
+  <text x="672" y="368" font-size="11" fill="#555">Статистика…</text>
+</svg>

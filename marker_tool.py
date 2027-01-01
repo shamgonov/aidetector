@@ -1546,6 +1546,334 @@ def add_comment_history(history, comment, limit=10):
     return out[:limit]
 
 
+# ---------------------------------------------------------------- подсказки,
+# placeholder-поля и активация окон (задача «FAQ, подсказки, активация»)
+
+_TOOLTIP = {"enabled": True, "delay": 450, "win": None, "after": None,
+            "owner": None, "text": ""}
+
+
+def tooltips_enabled():
+    """Показывать ли подсказки интерфейса (настройка settings.json)."""
+    return bool(_TOOLTIP.get("enabled", True))
+
+
+def set_tooltips_enabled(flag):
+    """Включает/отключает подсказки. Выключение закрывает уже показанную
+    подсказку и отменяет запланированные показы (ТЗ раздел 8)."""
+    _TOOLTIP["enabled"] = bool(flag)
+    if not flag:
+        hide_tooltip()
+
+
+def hide_tooltip():
+    """Скрыть подсказку и отменить отложенный показ."""
+    owner = _TOOLTIP.get("owner")
+    after = _TOOLTIP.get("after")
+    if after is not None and owner is not None:
+        try:
+            owner.after_cancel(after)
+        except Exception:
+            pass
+    _TOOLTIP["after"] = None
+    win = _TOOLTIP.get("win")
+    if win is not None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        _TOOLTIP["win"] = None
+    _TOOLTIP["text"] = ""
+
+
+def _tooltip_show(widget, text):
+    """Показать подсказку рядом с виджетом (единый переиспользуемый
+    контейнер — не десятки независимых окон)."""
+    if not _TOOLTIP.get("enabled") or not text:
+        return
+    try:
+        if not widget.winfo_exists():
+            return
+        top = widget.winfo_toplevel()
+        x = widget.winfo_rootx() + 12
+        y = widget.winfo_rooty() + widget.winfo_height() + 6
+        tip = tk.Toplevel(top)
+        tip.wm_overrideredirect(True)
+        tip.wm_geometry("+%d+%d" % (int(x), int(y)))
+        tk.Label(tip, text=text, justify="left", background="#FFFFE0",
+                 foreground="#000000", relief="solid", borderwidth=1,
+                 padx=6, pady=3, wraplength=420).pack()
+        _TOOLTIP["win"] = tip
+        _TOOLTIP["text"] = text
+    except Exception:
+        _TOOLTIP["win"] = None
+
+
+def add_tooltip(widget, text, delay=None):
+    """Подсказка при наведении на виджет (задержка ~400 мс). Текст также
+    сохраняется в widget._tooltip_text — для тестов и документации."""
+    if widget is None:
+        return widget
+    text = str(text or "").strip()
+    if not text:
+        return widget
+    try:
+        widget._tooltip_text = text
+    except Exception:
+        pass
+
+    def _schedule(_e=None):
+        hide_tooltip()
+        if not _TOOLTIP.get("enabled"):
+            return
+        try:
+            owner = widget.winfo_toplevel()
+        except Exception:
+            return
+        d = int(_TOOLTIP.get("delay", 450) if delay is None else delay)
+
+        def _fire():
+            _TOOLTIP["after"] = None
+            try:
+                if not widget.winfo_exists():
+                    return
+            except Exception:
+                return
+            _tooltip_show(widget, text)
+        try:
+            _TOOLTIP["owner"] = owner
+            _TOOLTIP["after"] = owner.after(d, _fire)
+        except Exception:
+            _TOOLTIP["after"] = None
+
+    def _leave(_e=None):
+        hide_tooltip()
+
+    try:
+        widget.bind("<Enter>", _schedule, add="+")
+        widget.bind("<Leave>", _leave, add="+")
+        widget.bind("<ButtonPress>", _leave, add="+")
+        widget.bind("<Destroy>", _leave, add="+")
+    except Exception:
+        pass
+    return widget
+
+
+def get_tooltip_text(widget):
+    """Текст подсказки виджета ('' — подсказки нет)."""
+    return getattr(widget, "_tooltip_text", "") or ""
+
+
+def set_help_text(widget, title, description):
+    """Единая подсказка «Заголовок — описание» для кнопок, вкладок, полей
+    и функциональных областей интерфейса."""
+    t = str(title or "").strip()
+    d = str(description or "").strip()
+    text = ("%s — %s" % (t, d)) if (t and d) else (t or d)
+    return add_tooltip(widget, text)
+
+
+def set_placeholder(widget, text, color="#9A9A9A"):
+    """Placeholder для Entry/ttk.Entry: серый текст в пустом поле.
+    Исчезает при фокусе, возвращается при потере фокуса (если поле пусто),
+    НЕ попадает в StringVar и не сохраняется как значение."""
+    if widget is None or not str(text or "").strip():
+        return widget
+    ph = str(text).strip()
+    state = {"text": ph, "var": "", "shown": False, "fg": None}
+    try:
+        state["fg"] = widget.cget("fg")
+    except Exception:
+        state["fg"] = None
+    try:
+        if "textvariable" in widget.keys():
+            state["var"] = str(widget.cget("textvariable") or "")
+    except Exception:
+        state["var"] = ""
+    try:
+        widget._placeholder = ph
+    except Exception:
+        pass
+
+    def _show(_e=None):
+        if state["shown"]:
+            return
+        try:
+            cur = widget.get()
+        except Exception:
+            return
+        if str(cur or "").strip():
+            return
+        try:
+            if state["var"]:
+                widget.configure(textvariable="")  # не трогаем StringVar
+            widget.delete(0, "end")
+            widget.insert(0, ph)
+            widget.configure(fg=color)
+            state["shown"] = True
+        except Exception:
+            state["shown"] = False
+
+    def _hide(_e=None):
+        if not state["shown"]:
+            return
+        try:
+            widget.delete(0, "end")
+            if state["fg"] is not None:
+                widget.configure(fg=state["fg"])
+            if state["var"]:
+                widget.configure(textvariable=state["var"])
+        except Exception:
+            pass
+        state["shown"] = False
+
+    def _focus_in(_e=None):
+        _hide()
+
+    def _focus_out(_e=None):
+        _show()
+
+    try:
+        widget.bind("<FocusIn>", _focus_in, add="+")
+        widget.bind("<FocusOut>", _focus_out, add="+")
+        widget.bind("<Destroy>", lambda e: hide_tooltip(), add="+")
+    except Exception:
+        pass
+    try:
+        widget._placeholder_show = _show
+        widget._placeholder_hide = _hide
+    except Exception:
+        pass
+    return widget
+
+
+def set_placeholder_overlay(text_widget, text, color="#9A9A9A"):
+    """Placeholder для поля Text: подсказка рисуется поверх поля отдельным
+    Label — содержимое Text (слова, метки) не меняется. Возвращает функцию
+    обновления (её вызывают после загрузки/очистки текста)."""
+    if text_widget is None or not str(text or "").strip():
+        return None
+    ph = str(text).strip()
+    state = {"lbl": None, "shown": False}
+    try:
+        lbl = tk.Label(text_widget, text=ph, fg=color,
+                       bg=text_widget.cget("bg"))
+        lbl.bind("<Button-1>", lambda e: text_widget.focus_set())
+        state["lbl"] = lbl
+    except Exception:
+        return None
+    try:
+        text_widget._placeholder = ph
+    except Exception:
+        pass
+
+    def update(_e=None):
+        try:
+            empty = text_widget.get("1.0", "end-1c").strip() == ""
+        except Exception:
+            return
+        focused = False
+        try:
+            focused = text_widget.focus_get() is text_widget
+        except Exception:
+            focused = False
+        lbl = state["lbl"]
+        if lbl is None:
+            return
+        if empty and not focused:
+            if not state["shown"]:
+                try:
+                    lbl.configure(bg=text_widget.cget("bg"), fg=color)
+                    lbl.place(x=8, y=6)
+                    state["shown"] = True
+                except Exception:
+                    state["shown"] = False
+        elif state["shown"]:
+            try:
+                lbl.place_forget()
+            except Exception:
+                pass
+            state["shown"] = False
+
+    try:
+        text_widget.bind("<FocusIn>", update, add="+")
+        text_widget.bind("<FocusOut>", update, add="+")
+        text_widget.bind("<KeyRelease>", update, add="+")
+        text_widget.bind("<Configure>", update, add="+")
+    except Exception:
+        pass
+    return update
+
+
+def _drop_topmost(win):
+    """Снять временный topmost (окно не должно оставаться поверх навсегда)."""
+    try:
+        if win.winfo_exists():
+            win.attributes("-topmost", False)
+    except Exception:
+        pass
+
+
+def activate_window(win, parent=None, modal=False):
+    """Показать/поднять окно и сделать его активным (ТЗ раздел 9).
+    modal=True — grab_set ТОЛЬКО для модальных диалогов; большие рабочие
+    окна (База, статистика, настройки) главное окно не блокируют."""
+    if win is None:
+        return None
+    try:
+        if not win.winfo_exists():
+            return win
+    except Exception:
+        return win
+    if parent is not None:
+        try:
+            # transient только для видимого родителя: у скрытого (withdrawn)
+            # мастера Tk прячет и дочернее окно.
+            if parent.winfo_viewable():
+                win.transient(parent)
+        except Exception:
+            pass
+    for fn in ("deiconify", "lift", "focus_force"):
+        try:
+            getattr(win, fn)()
+        except Exception:
+            pass
+    try:
+        win.attributes("-topmost", True)
+        win.after(120, lambda: _drop_topmost(win))
+    except Exception:
+        pass
+    if modal:
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+    try:
+        win._activated = True
+    except Exception:
+        pass
+    return win
+
+
+# Подсказки для кнопок раздела «Источники текстов» (текст кнопки → подсказка).
+SRC_BUTTON_TIPS = {
+    "Добавить источник…": "Подключить папку или файл с текстами как источник датасета.",
+    "Добавить папку…": "Подключить папку с .txt — все файлы рекурсивно станут источником.",
+    "Добавить файлы…": "Подключить выбранные .txt-файлы как один источник.",
+    "Подключить JSONL…": "Подключить файл .jsonl: одна строка — один текст.",
+    "Подключить CSV…": "Подключить файл .csv с колонкой текста.",
+    "Подключить SQLite…": "Подключить базу .sqlite/.db с таблицей текстов.",
+    "Изменить источник…": "Переименовать источник или изменить путь к нему.",
+    "Включить/выключить": "Включённый источник участвует в поиске и счётчиках, "
+                          "выключенный — нет (файлы не удаляются).",
+    "Удалить подключение": "Убрать источник из датасета. Файлы на диске остаются.",
+    "Открыть папку": "Открыть папку источника в проводнике Windows.",
+    "Сканировать источник": "Пересчитать число произведений в источнике.",
+    "Переиндексировать выбранный": "Пересобрать вхождения только по выбранному источнику.",
+    "Переиндексировать все": "Пересобрать индекс по всем включённым источникам.",
+}
+
+
 # ---------------------------------------------------------------- приложение
 
 class App:
@@ -1588,6 +1916,10 @@ class App:
         # маркеров (без дубликатов, в категорию разметки). По умолчанию ВКЛ.
         self.var_auto_add_fragments = tk.BooleanVar(
             value=bool(st.get("auto_add_fragments", True)))
+        # Подсказки интерфейса (tooltip при наведении). По умолчанию ВКЛ.
+        self.var_show_tooltips = tk.BooleanVar(
+            value=bool(st.get("show_tooltips", True)))
+        set_tooltips_enabled(self.var_show_tooltips.get())
         self.custom_verdicts = [str(x) for x in (st.get("custom_verdicts") or [])
                                 if str(x).strip()]
         self.last_title = str(st.get("last_title") or "")
@@ -1806,6 +2138,7 @@ class App:
             "dataset_dir": self.var_dataset_dir.get(),
             "tray": bool(self.var_tray.get()),
             "auto_add_fragments": bool(self.var_auto_add_fragments.get()),
+            "show_tooltips": bool(self.var_show_tooltips.get()),
             "custom_verdicts": self.custom_verdicts,
             "last_title": self.last_title,
             "last_author": self.last_author,
@@ -2234,18 +2567,34 @@ class App:
         top.pack(side="top", fill="x", padx=4, pady=3)
         self.top_bar = top
 
-        tk.Button(top, text="Открыть файл…", command=self._open_file).pack(side="left", padx=2)
-        tk.Button(top, text="Вставить текст…", command=self._paste_text).pack(side="left", padx=2)
-        tk.Checkbutton(top, text="клик = слово", variable=self.opt_click_word,
-                       command=self._save_settings).pack(side="left", padx=2)
-        tk.Checkbutton(top, text="поверх всех окон", variable=self.opt_topmost,
-                       command=self._toggle_topmost).pack(side="left", padx=2)
-        tk.Checkbutton(top, text="подсказки", variable=self.opt_hints,
-                       command=self._toggle_hints).pack(side="left", padx=2)
-        tk.Checkbutton(top, text="буфер", variable=self.opt_clip,
-                       command=self._save_settings).pack(side="left", padx=2)
-        self._accent(tk.Button(top, text="↯ буфер", width=8,
-                               command=self._manual_clip)).pack(side="left", padx=2)
+        b_open = tk.Button(top, text="Открыть файл…", command=self._open_file)
+        b_open.pack(side="left", padx=2)
+        add_tooltip(b_open, "Открыть .txt с текстом для разбора.")
+        b_paste = tk.Button(top, text="Вставить текст…", command=self._paste_text)
+        b_paste.pack(side="left", padx=2)
+        add_tooltip(b_paste, "Вставить текст из буфера обмена в поле редактора.")
+        cb_cw = tk.Checkbutton(top, text="клик = слово", variable=self.opt_click_word,
+                               command=self._save_settings)
+        cb_cw.pack(side="left", padx=2)
+        add_tooltip(cb_cw, "Клик по слову ставит метку активной категорией.")
+        cb_top = tk.Checkbutton(top, text="поверх всех окон", variable=self.opt_topmost,
+                                command=self._toggle_topmost)
+        cb_top.pack(side="left", padx=2)
+        add_tooltip(cb_top, "Держать окно станка поверх остальных программ.")
+        cb_hints = tk.Checkbutton(top, text="подсказки", variable=self.opt_hints,
+                                  command=self._toggle_hints)
+        cb_hints.pack(side="left", padx=2)
+        add_tooltip(cb_hints, "Показывать строку подсказок внизу окна.")
+        cb_clip = tk.Checkbutton(top, text="буфер", variable=self.opt_clip,
+                                 command=self._save_settings)
+        cb_clip.pack(side="left", padx=2)
+        add_tooltip(cb_clip, "Следить за буфером обмена: новый текст открывает "
+                             "окно сортировки.")
+        b_manual_clip = self._accent(tk.Button(top, text="↯ буфер", width=8,
+                                               command=self._manual_clip))
+        b_manual_clip.pack(side="left", padx=2)
+        add_tooltip(b_manual_clip, "Открыть окно сортировки для текста, "
+                                   "который сейчас в буфере.")
 
         tk.Label(top, text="прозрачность").pack(side="left", padx=(8, 2))
         self.alpha_scale = tk.Scale(top, from_=30, to=100, orient="horizontal",
@@ -2256,11 +2605,18 @@ class App:
 
         # Справа — только справка и настройки: вердикты уехали вниз,
         # «База» — в левую панель, поэтому наложения исключены.
-        tk.Button(top, text="Справка (F1)", command=self._help).pack(side="right", padx=2)
-        self._accent(tk.Button(top, text="Настройки", command=self._open_settings)).pack(side="right", padx=2)
+        b_help = tk.Button(top, text="Справка (F1)", command=self._help)
+        b_help.pack(side="right", padx=2)
+        add_tooltip(b_help, "Горячие клавиши, куда сохраняются файлы и что нового.")
+        b_settings = self._accent(tk.Button(top, text="Настройки", command=self._open_settings))
+        b_settings.pack(side="right", padx=2)
+        add_tooltip(b_settings, "Тема, шрифт, подсказки, папка датасетов и "
+                                "автодобавление фрагментов.")
 
         self.nb = ttk.Notebook(self.root)
         self.nb.pack(side="top", fill="both", expand=True, padx=4, pady=2)
+        add_tooltip(self.nb, "Вкладки станка: «Разметка» — работа с текстом, "
+                             "«Вставить фразу» и «Библиотека» — фразы.")
 
         self._build_tab_mark()
         self._build_tab_phrase()
@@ -2279,19 +2635,29 @@ class App:
 
         self.left_btns = tk.Frame(left)
         self.left_btns.pack(side="bottom", fill="x", pady=4)
-        for text, cmd in (
-            ("+ Новая категория", self._new_category),
-            ("⇄ Связать пару", self._link_pair_btn),
-            ("Целая строка", self._mark_line),
-            ("Целая строфа", self._mark_stanza),
-            ("Снять последнее (Ctrl+Z)", self._undo),
-            ("Разорвать последнюю пару", self._unlink_last_pair),
-            ("Сохранить разметку (Ctrl+S)", self._save_marks),
-            ("Экспорт отчёта", self._export_report),
-            ("След. из очереди", self._next_queue),
+        for text, cmd, tip in (
+            ("+ Новая категория", self._new_category,
+             "Добавить свою категорию разметки."),
+            ("⇄ Связать пару", self._link_pair_btn,
+             "Связать два отмеченных слова в пару (например, рифму)."),
+            ("Целая строка", self._mark_line,
+             "Отметить всю строку активной категорией."),
+            ("Целая строфа", self._mark_stanza,
+             "Отметить всю строфу (абзац) активной категорией."),
+            ("Снять последнее (Ctrl+Z)", self._undo,
+             "Откатить последнюю метку или пару."),
+            ("Разорвать последнюю пару", self._unlink_last_pair,
+             "Удалить последнюю созданную пару."),
+            ("Сохранить разметку (Ctrl+S)", self._save_marks,
+             "Сохранить метки в файл разметки и фразы в библиотеку."),
+            ("Экспорт отчёта", self._export_report,
+             "Сформировать рецензию, текст для соцсетей или HTML."),
+            ("След. из очереди", self._next_queue,
+             "Взять следующий текст из очереди data\\texts."),
         ):
             b = tk.Button(self.left_btns, text=text, anchor="w", command=cmd)
             b.pack(fill="x", pady=1)
+            add_tooltip(b, tip)
             if text in ("+ Новая категория", "Сохранить разметку (Ctrl+S)", "Экспорт отчёта"):
                 self._accent(b)
 
@@ -2302,6 +2668,9 @@ class App:
                                   font=("TkDefaultFont", 13, "bold"), height=2,
                                   command=self._open_base)
         self.base_btn.pack(side="top", expand=True, fill="x", padx=2, pady=6)
+        add_tooltip(self.base_btn,
+                    "База маркеров и статистика их использования в "
+                    "подключённых датасетах.")
 
         mid = tk.Frame(frame)
         mid.pack(side="left", fill="both", expand=True, padx=4, pady=4)
@@ -2313,6 +2682,10 @@ class App:
         self.text.bind("<Control-Button-1>", self._on_ctrl_click)
         self.text.bind("<Button-3>", self._on_right_click)
         self.text.bind("<Escape>", self._on_escape)
+        add_tooltip(self.text, "Вставьте сюда текст для разбора.")
+        # Placeholder рисуется поверх пустого поля (содержимое Text не меняется)
+        self._text_placeholder_update = set_placeholder_overlay(
+            self.text, "Вставьте сюда текст для разбора")
 
         # Вердикты и счётчики — горизонтальный ряд сразу под полем текста.
         self.verdict_row = tk.Frame(mid)
@@ -2325,6 +2698,8 @@ class App:
             b = tk.Button(cell, text=v, bg=VERDICT_COLORS[v],
                           command=lambda vv=v: self._set_verdict(vv))
             b.pack(side="left", fill="x", expand=True)
+            add_tooltip(b, "Вердикт текущего текста: %s (Ctrl+%d)."
+                        % (v, VERDICTS.index(v) + 1))
             lbl = tk.Label(cell, text="0 %s" % v, anchor="w")
             lbl.pack(side="left", padx=(4, 0))
             self.verdict_btns[v] = b
@@ -2695,6 +3070,11 @@ class App:
         self._refresh_categories()
         self._update_queue_label()
         self.nb.select(0)
+        try:
+            if getattr(self, "_text_placeholder_update", None):
+                self._text_placeholder_update()
+        except Exception:
+            pass
 
     def _update_queue_label(self):
         n = len(list(QUEUE_DIR.glob("*.txt"))) if QUEUE_DIR.exists() else 0
@@ -3208,8 +3588,8 @@ class App:
     def _make_clip_popup(self, text):
         win = tk.Toplevel(self.root)
         win.title("Новый текст в буфере")
-        win.attributes("-topmost", True)
         win.geometry("620x340")
+        activate_window(win, self.root)
         tk.Label(win, text="Новый текст в буфере — куда?", font=("TkDefaultFont", 11, "bold")).pack(anchor="w", padx=8, pady=6)
         preview = tk.Text(win, height=10, wrap="word", font=("Consolas", 10))
         preview.pack(fill="both", expand=True, padx=8)
@@ -3264,7 +3644,7 @@ class App:
 
     def _open_base(self):
         if self._base_alive():
-            self.base_win.lift()
+            activate_window(self.base_win, self.root)
             self._base_fill_list()
             self._reports_fill()
             try:
@@ -3275,11 +3655,16 @@ class App:
         self.base_win = None
         win = tk.Toplevel(self.root)
         win.title("База — вердикты и файлы")
-        win.geometry("1000x680")
+        win.geometry("1020x700")
         self.base_win = win
+        activate_window(win, self.root)
 
         self.base_nb = ttk.Notebook(win)
         self.base_nb.pack(fill="both", expand=True, padx=4, pady=4)
+        add_tooltip(self.base_nb, "Вкладки окна «База»: «Датасеты» — источники "
+                                  "текстов, «База маркеров» — категории и "
+                                  "фрагменты, «Файлы» — поиск и вердикты, "
+                                  "«Отчёты» — сохранённые рецензии.")
         datasets_tab = tk.Frame(self.base_nb)
         self.base_nb.add(datasets_tab, text="Датасеты")
         markers_tab = tk.Frame(self.base_nb)
@@ -3307,9 +3692,17 @@ class App:
             self.base_search_var = tk.StringVar(value="")
         self.base_search_entry = tk.Entry(srow, textvariable=self.base_search_var, width=30)
         self.base_search_entry.pack(side="left", padx=4)
+        set_placeholder(self.base_search_entry,
+                        "Поиск по словам, фразам, категориям и произведениям")
+        add_tooltip(self.base_search_entry,
+                    "Найдите слово, фразу, категорию, произведение или источник.")
         self.base_search_entry.bind("<Return>", lambda e: self._base_fill_list())
-        tk.Button(srow, text="Найти", command=self._base_fill_list).pack(side="left", padx=2)
-        tk.Button(srow, text="Сброс", command=self._base_search_reset).pack(side="left", padx=2)
+        b_bfind = tk.Button(srow, text="Найти", command=self._base_fill_list)
+        b_bfind.pack(side="left", padx=2)
+        add_tooltip(b_bfind, "Найти подстроку в текстах файлов (без учёта регистра).")
+        b_breset = tk.Button(srow, text="Сброс", command=self._base_search_reset)
+        b_breset.pack(side="left", padx=2)
+        add_tooltip(b_breset, "Очистить поиск и показать все файлы.")
         self.base_search_info = tk.Label(srow, text="")
         self.base_search_info.pack(side="left", padx=8)
 
@@ -3575,7 +3968,7 @@ class App:
             return
         ask = tk.Toplevel(parent)
         ask.title("Подключение датасета")
-        ask.attributes("-topmost", True)
+        activate_window(ask, parent)
         tk.Label(ask, text="Найдено .txt файлов: %d" % len(files),
                  font=("TkDefaultFont", 11, "bold")).pack(padx=12, pady=6)
         tk.Label(ask, text="Вердикт по умолчанию:").pack(anchor="w", padx=12)
@@ -3691,7 +4084,7 @@ class App:
             return
         ask = tk.Toplevel(self.base_win)
         ask.title("Импорт папки — вердикт по умолчанию")
-        ask.attributes("-topmost", True)
+        activate_window(ask, self.base_win)
         tk.Label(ask, text="Вердикт по умолчанию для всех файлов папки:").pack(padx=10, pady=6)
         var = tk.StringVar(value="на разбор")
         for v in VERDICTS:
@@ -3772,26 +4165,33 @@ class App:
 
         row = tk.Frame(parent)
         row.pack(fill="x", padx=6, pady=2)
-        tk.Button(row, text="Создать новый датасет…",
-                  command=self._mb_create_dataset).pack(side="left", padx=2)
-        tk.Button(row, text="Подключить датасет…",
-                  command=self._import_dataset).pack(side="left", padx=2)
-        tk.Button(row, text="Открыть папку датасета",
-                  command=self._mb_open_dataset_folder).pack(side="left", padx=2)
-        tk.Button(row, text="Обновить индекс",
-                  command=self._mb_rebuild_index).pack(side="left", padx=2)
-        tk.Button(row, text="Настройки датасета…",
-                  command=self._mb_dataset_settings).pack(side="left", padx=2)
-        tk.Button(row, text="Импортировать в датасет…",
-                  command=self._mb_import_to_dataset).pack(side="left", padx=2)
+        for txt, cmd, tip in (
+            ("Создать новый датасет…", self._mb_create_dataset,
+             "Создать датасет: имя, папка, описание и свои категории."),
+            ("Подключить датасет…", self._import_dataset,
+             "Подключить существующую папку с .txt как датасет."),
+            ("Открыть папку датасета", self._mb_open_dataset_folder,
+             "Открыть папку датасета в проводнике Windows."),
+            ("Обновить индекс", self._mb_rebuild_index,
+             "Пересобрать индекс вхождений по включённым источникам."),
+            ("Настройки датасета…", self._mb_dataset_settings,
+             "Описание, автор и тип активного датасета."),
+            ("Импортировать в датасет…", self._mb_import_to_dataset,
+             "Скопировать .txt из папки внутрь датасета."),
+        ):
+            b = tk.Button(row, text=txt, command=cmd)
+            b.pack(side="left", padx=2)
+            add_tooltip(b, tip)
 
         mid = tk.Frame(parent)
         mid.pack(fill="both", expand=True, padx=6)
-        self.mb_ds_list = tk.Listbox(mid, width=40, exportselection=False,
+        self.mb_ds_list = tk.Listbox(mid, width=40, height=8,
+                                     exportselection=False,
                                      font=self._list_font())
         self.mb_ds_list.pack(side="left", fill="y")
         self.mb_ds_list.bind("<<ListboxSelect>>", lambda e: self._mb_select_dataset())
-        self.mb_ds_view = tk.Text(mid, wrap="word", font=self._text_font())
+        self.mb_ds_view = tk.Text(mid, wrap="word", height=6,
+                                  font=self._text_font())
         self.mb_ds_view.pack(side="left", fill="both", expand=True, padx=6)
 
         # --- раздел «Источники текстов» (несколько источников в датасете)
@@ -3801,31 +4201,37 @@ class App:
         self.mb_src_info.pack(fill="x", padx=4, pady=(2, 0))
         srow = tk.Frame(src_box)
         srow.pack(fill="x", padx=4, pady=2)
-        self.mb_src_list = tk.Listbox(srow, height=5, exportselection=False,
+        self.mb_src_list = tk.Listbox(srow, height=3, exportselection=False,
                                       font=self._list_font())
-        self.mb_src_list.pack(side="left", fill="both", expand=True)
+        self.mb_src_list.pack(fill="x", expand=True)
         self.mb_src_list.bind("<<ListboxSelect>>", lambda e: self._mb_src_on_select())
-        sbtn = tk.Frame(srow)
-        sbtn.pack(side="left", fill="y", padx=(6, 0))
-        for txt, cmd in (
-                ("Добавить источник…", self._mb_src_add_folder),
-                ("Добавить папку…", self._mb_src_add_folder),
-                ("Добавить файлы…", self._mb_src_add_files),
-                ("Подключить JSONL…", lambda: self._mb_src_add_file_kind("jsonl")),
-                ("Подключить CSV…", lambda: self._mb_src_add_file_kind("csv")),
-                ("Подключить SQLite…", lambda: self._mb_src_add_file_kind("sqlite"))):
-            tk.Button(sbtn, text=txt, command=cmd).pack(fill="x", pady=1)
-        sbtn2 = tk.Frame(srow)
-        sbtn2.pack(side="left", fill="y", padx=(6, 0))
-        for txt, cmd in (
-                ("Изменить источник…", self._mb_src_edit),
-                ("Включить/выключить", self._mb_src_toggle),
-                ("Удалить подключение", self._mb_src_remove),
-                ("Открыть папку", self._mb_src_open_folder),
-                ("Сканировать источник", self._mb_src_scan),
-                ("Переиндексировать выбранный", self._mb_src_reindex),
-                ("Переиндексировать все", self._mb_src_reindex_all)):
-            tk.Button(sbtn2, text=txt, command=cmd).pack(fill="x", pady=1)
+        # кнопки — сетка 3 колонки одинаковой ширины (не обрезаются по высоте)
+        sgrid = tk.Frame(src_box)
+        sgrid.pack(fill="x", padx=4, pady=(2, 4))
+        src_buttons = (
+            ("Добавить источник…", self._mb_src_add_folder),
+            ("Добавить папку…", self._mb_src_add_folder),
+            ("Добавить файлы…", self._mb_src_add_files),
+            ("Подключить JSONL…", lambda: self._mb_src_add_file_kind("jsonl")),
+            ("Подключить CSV…", lambda: self._mb_src_add_file_kind("csv")),
+            ("Подключить SQLite…", lambda: self._mb_src_add_file_kind("sqlite")),
+            ("Изменить источник…", self._mb_src_edit),
+            ("Включить/выключить", self._mb_src_toggle),
+            ("Удалить подключение", self._mb_src_remove),
+            ("Открыть папку", self._mb_src_open_folder),
+            ("Сканировать источник", self._mb_src_scan),
+            ("Переиндексировать выбранный", self._mb_src_reindex),
+            ("Переиндексировать все", self._mb_src_reindex_all),
+        )
+        ncols = 3
+        for c in range(ncols):
+            sgrid.grid_columnconfigure(c, weight=1, uniform="srcbtn")
+        for i, (txt, cmd) in enumerate(src_buttons):
+            sb = tk.Button(sgrid, text=txt, command=cmd, width=24)
+            sb.grid(row=i // ncols, column=i % ncols, sticky="ew", padx=2, pady=1)
+            tip = SRC_BUTTON_TIPS.get(txt)
+            if tip:
+                add_tooltip(sb, tip)
 
         # --- раздел «Обучение/Экспорт»
         exp = tk.LabelFrame(parent, text="Обучение / Экспорт")
@@ -3850,10 +4256,16 @@ class App:
                        variable=self.mb_tr_balance).pack(side="left", padx=8)
         brow = tk.Frame(exp)
         brow.pack(fill="x", padx=4, pady=(2, 4))
-        tk.Button(brow, text="Экспортировать датасет…",
-                  command=self._mb_export_dataset).pack(side="left", padx=2)
-        tk.Button(brow, text="Отчёт о примерах",
-                  command=self._mb_export_report).pack(side="left", padx=2)
+        b_exp_train = tk.Button(brow, text="Экспортировать датасет…",
+                                command=self._mb_export_dataset)
+        b_exp_train.pack(side="left", padx=2)
+        add_tooltip(b_exp_train, "Экспорт обучения: выгрузить размеченные "
+                                 "фрагменты и примеры в JSONL или CSV.")
+        b_exp_rep = tk.Button(brow, text="Отчёт о примерах",
+                              command=self._mb_export_report)
+        b_exp_rep.pack(side="left", padx=2)
+        add_tooltip(b_exp_rep, "Сводка по примерам обучения: сколько чего "
+                               "попадёт в выгрузку.")
         self.mb_tr_info = tk.Label(brow, text="", anchor="w")
         self.mb_tr_info.pack(side="left", padx=8)
 
@@ -4205,15 +4617,19 @@ class App:
         parent = self.base_win if self._base_alive() else self.root
         ask = tk.Toplevel(parent)
         ask.title("Новый датасет")
-        ask.attributes("-topmost", True)
+        activate_window(ask, parent)
         form = tk.Frame(ask)
         form.pack(padx=12, pady=8)
         tk.Label(form, text="Имя:").grid(row=0, column=0, sticky="w")
         name_var = tk.StringVar(value="my_dataset")
-        tk.Entry(form, textvariable=name_var, width=36).grid(row=0, column=1, pady=2)
+        e_dsname = tk.Entry(form, textvariable=name_var, width=36)
+        e_dsname.grid(row=0, column=1, pady=2)
+        set_placeholder(e_dsname, "Название нового датасета")
         tk.Label(form, text="Папка хранения:").grid(row=1, column=0, sticky="w")
         dir_var = tk.StringVar(value=str(DATASETS_DIR / "my_dataset"))
-        tk.Entry(form, textvariable=dir_var, width=36).grid(row=1, column=1, pady=2)
+        e_dsdir = tk.Entry(form, textvariable=dir_var, width=36)
+        e_dsdir.grid(row=1, column=1, pady=2)
+        set_placeholder(e_dsdir, "Выберите папку или файл с текстами")
 
         def pick_dir():
             d = filedialog.askdirectory(initialdir=str(DATASETS_DIR), parent=ask)
@@ -4309,18 +4725,24 @@ class App:
         meta = self.mb_dataset.meta
         ask = tk.Toplevel(self.base_win if self._base_alive() else self.root)
         ask.title("Настройки датасета")
-        ask.attributes("-topmost", True)
+        activate_window(ask, self.base_win if self._base_alive() else self.root)
         form = tk.Frame(ask)
         form.pack(padx=12, pady=8)
         tk.Label(form, text="Описание:").grid(row=0, column=0, sticky="w")
         desc = tk.StringVar(value=str(meta.get("description") or ""))
-        tk.Entry(form, textvariable=desc, width=40).grid(row=0, column=1)
+        e_desc = tk.Entry(form, textvariable=desc, width=40)
+        e_desc.grid(row=0, column=1)
+        set_placeholder(e_desc, "Короткое описание датасета")
         tk.Label(form, text="Автор / проект:").grid(row=1, column=0, sticky="w")
         author = tk.StringVar(value=str(meta.get("author") or ""))
-        tk.Entry(form, textvariable=author, width=40).grid(row=1, column=1)
+        e_author = tk.Entry(form, textvariable=author, width=40)
+        e_author.grid(row=1, column=1)
+        set_placeholder(e_author, "Автор произведения")
         tk.Label(form, text="Тип:").grid(row=2, column=0, sticky="w")
         type_ = tk.StringVar(value=str(meta.get("type") or ""))
-        tk.Entry(form, textvariable=type_, width=40).grid(row=2, column=1)
+        e_type = tk.Entry(form, textvariable=type_, width=40)
+        e_type.grid(row=2, column=1)
+        set_placeholder(e_type, "Например: песни, стихи, проза")
 
         def go():
             meta["description"] = desc.get().strip()
@@ -4346,7 +4768,7 @@ class App:
             return
         ask = tk.Toplevel(self.base_win if self._base_alive() else self.root)
         ask.title("Импорт в датасет")
-        ask.attributes("-topmost", True)
+        activate_window(ask, self.base_win if self._base_alive() else self.root)
         var = tk.StringVar(value="на разбор")
         tk.Label(ask, text="Вердикт импортируемых файлов:").pack(padx=12, pady=4)
         for v in VERDICTS:
@@ -4479,8 +4901,13 @@ class App:
         srow = tk.Frame(left)
         srow.pack(fill="x", pady=2)
         self.mb_cat_search_var = tk.StringVar(value="")
-        tk.Entry(srow, textvariable=self.mb_cat_search_var, width=20).pack(side="left")
-        tk.Button(srow, text="Найти", command=self._mb_fill_categories).pack(side="left", padx=2)
+        e_cat_search = tk.Entry(srow, textvariable=self.mb_cat_search_var, width=20)
+        e_cat_search.pack(side="left")
+        set_placeholder(e_cat_search, "Поиск по категориям")
+        add_tooltip(e_cat_search, "Найдите категорию по названию.")
+        b_cat_find = tk.Button(srow, text="Найти", command=self._mb_fill_categories)
+        b_cat_find.pack(side="left", padx=2)
+        add_tooltip(b_cat_find, "Отфильтровать дерево категорий по строке поиска.")
 
         # дерево: категории (с раздельными счётчиками) → фрагменты
         self.mb_cat_list = ttk.Treeview(left, show="tree", height=16,
@@ -4492,24 +4919,43 @@ class App:
         self.mb_cat_list.bind("<Leave>", lambda e: self._mb_tooltip_hide())
         crow = tk.Frame(left)
         crow.pack(fill="x")
-        tk.Button(crow, text="Новая…", command=self._mb_new_category_base).pack(side="left")
-        tk.Button(crow, text="Переименовать", command=self._mb_rename_category_base).pack(side="left", padx=2)
+        b_new = tk.Button(crow, text="Новая…", command=self._mb_new_category_base)
+        b_new.pack(side="left")
+        add_tooltip(b_new, "Создать новую категорию базы маркеров.")
+        b_ren = tk.Button(crow, text="Переименовать", command=self._mb_rename_category_base)
+        b_ren.pack(side="left", padx=2)
+        add_tooltip(b_ren, "Переименовать выбранную категорию (её ID и "
+                           "фрагменты сохраняются).")
         crow2 = tk.Frame(left)
         crow2.pack(fill="x", pady=2)
-        tk.Button(crow2, text="Архивировать", command=self._mb_archive_cat_base).pack(side="left")
-        tk.Button(crow2, text="Восстановить", command=self._mb_restore_cat_base).pack(side="left", padx=2)
+        b_arch = tk.Button(crow2, text="Архивировать", command=self._mb_archive_cat_base)
+        b_arch.pack(side="left")
+        add_tooltip(b_arch, "Скрыть категорию из рабочего списка, не удаляя "
+                            "её данные с диска.")
+        b_rest = tk.Button(crow2, text="Восстановить", command=self._mb_restore_cat_base)
+        b_rest.pack(side="left", padx=2)
+        add_tooltip(b_rest, "Вернуть архивную категорию в рабочий список.")
         crow3 = tk.Frame(left)
         crow3.pack(fill="x")
-        tk.Button(crow3, text="Удалить из интерфейса",
-                  command=self._mb_remove_from_ui_cat).pack(side="left")
-        tk.Button(crow3, text="Удалить с диска…",
-                  command=self._mb_purge_cat_base).pack(side="left", padx=2)
+        b_rmui = tk.Button(crow3, text="Удалить из интерфейса",
+                           command=self._mb_remove_from_ui_cat)
+        b_rmui.pack(side="left")
+        add_tooltip(b_rmui, "Убрать категорию из списка станка. Данные базы "
+                            "на диске не удаляются.")
+        b_purge = tk.Button(crow3, text="Удалить с диска…",
+                            command=self._mb_purge_cat_base)
+        b_purge.pack(side="left", padx=2)
+        add_tooltip(b_purge, "Окончательное удаление папки категории с диска "
+                             "(двойное подтверждение).")
         crow4 = tk.Frame(left)
         crow4.pack(fill="x", pady=2)
-        tk.Button(crow4, text="Экспорт категории…",
-                  command=self._mb_export_cat).pack(side="left")
-        tk.Button(crow4, text="Импорт в категорию…",
-                  command=self._mb_import_to_cat).pack(side="left", padx=2)
+        b_exp = tk.Button(crow4, text="Экспорт категории…", command=self._mb_export_cat)
+        b_exp.pack(side="left")
+        add_tooltip(b_exp, "Сохранить фрагменты категории в JSONL или CSV.")
+        b_imp = tk.Button(crow4, text="Импорт в категорию…",
+                          command=self._mb_import_to_cat)
+        b_imp.pack(side="left", padx=2)
+        add_tooltip(b_imp, "Загрузить список слов или фраз в выбранную категорию.")
 
         # --- центральная панель: фрагменты
         mid = tk.Frame(parent)
@@ -4517,27 +4963,47 @@ class App:
         tk.Label(mid, text="Фрагменты категории:").pack(anchor="w")
         uprow = tk.Frame(mid)
         uprow.pack(fill="x", pady=(2, 0))
-        tk.Button(uprow, text="Сохранить фрагменты в базу",
-                  command=self._mb_save_marked_fragments).pack(side="left")
-        tk.Button(uprow, text="Обновить индекс",
-                  command=self._mb_rebuild_index).pack(side="left", padx=2)
-        tk.Button(uprow, text="Обновить статистику",
-                  command=self._mb_refresh_all).pack(side="left", padx=2)
-        tk.Button(uprow, text="Обновить всё",
-                  command=self._mb_refresh_everything).pack(side="left", padx=2)
+        b_save_frag = tk.Button(uprow, text="Сохранить фрагменты в базу",
+                                command=self._mb_save_marked_fragments)
+        b_save_frag.pack(side="left")
+        add_tooltip(b_save_frag, "Добавить размеченные фрагменты текущего текста "
+                                 "в активную базу маркеров (без дубликатов).")
+        b_idx = tk.Button(uprow, text="Обновить индекс",
+                          command=self._mb_rebuild_index)
+        b_idx.pack(side="left", padx=2)
+        add_tooltip(b_idx, "Повторно просканировать выбранные источники и "
+                           "пересчитать использования фрагментов.")
+        b_stat = tk.Button(uprow, text="Обновить статистику",
+                           command=self._mb_refresh_all)
+        b_stat.pack(side="left", padx=2)
+        add_tooltip(b_stat, "Пересчитать счётчики категорий и фрагментов "
+                            "по текущему индексу.")
+        b_all = tk.Button(uprow, text="Обновить всё",
+                          command=self._mb_refresh_everything)
+        b_all.pack(side="left", padx=2)
+        add_tooltip(b_all, "Пересобрать индекс и обновить все панели базы.")
         srow2 = tk.Frame(mid)
         srow2.pack(fill="x")
         self.mb_frag_search_var = tk.StringVar(value="")
-        tk.Entry(srow2, textvariable=self.mb_frag_search_var, width=24).pack(side="left")
-        tk.Button(srow2, text="Поиск", command=self._mb_fill_fragments).pack(side="left", padx=2)
+        e_frag_search = tk.Entry(srow2, textvariable=self.mb_frag_search_var, width=24)
+        e_frag_search.pack(side="left")
+        set_placeholder(e_frag_search, "Поиск по фрагментам")
+        add_tooltip(e_frag_search, "Найдите фрагмент по слову, фразе или заметке.")
+        b_frag_find = tk.Button(srow2, text="Поиск", command=self._mb_fill_fragments)
+        b_frag_find.pack(side="left", padx=2)
+        add_tooltip(b_frag_find, "Отфильтровать фрагменты категории по строке поиска.")
         self.mb_exact_var = tk.BooleanVar(value=False)
         tk.Checkbutton(srow2, text="точное", variable=self.mb_exact_var,
                        command=self._mb_fill_fragments).pack(side="left")
         tk.Label(srow2, text="вердикт:").pack(side="left", padx=(6, 0))
         self.mb_verdict_var = tk.StringVar(value=self.mb_verdict_filter)
-        ttk.Combobox(srow2, textvariable=self.mb_verdict_var, width=11, state="readonly",
-                     values=["все"] + VERDICTS,
-                     command=lambda e: self._mb_fill_fragments()).pack(side="left", padx=2)
+        cb_verdict = ttk.Combobox(srow2, textvariable=self.mb_verdict_var, width=11,
+                                  state="readonly", values=["все"] + VERDICTS)
+        cb_verdict.pack(side="left", padx=2)
+        # ttk.Combobox не поддерживает опцию command — событие выбора
+        cb_verdict.bind("<<ComboboxSelected>>", lambda e: self._mb_fill_fragments())
+        add_tooltip(cb_verdict, "Показать фрагменты только из произведений "
+                                "с выбранным вердиктом.")
         tk.Label(srow2, text="сортировка:").pack(side="left", padx=(6, 0))
         self.mb_sort_combo = ttk.Combobox(srow2, width=12, state="readonly",
                                           values=["алфавит", "использования",
@@ -4557,16 +5023,29 @@ class App:
         self.mb_frag_list.bind("<Leave>", lambda e: self._mb_tooltip_hide())
         frow2 = tk.Frame(mid)
         frow2.pack(fill="x")
-        tk.Button(frow2, text="Добавить…", command=self._mb_add_fragment).pack(side="left")
-        tk.Button(frow2, text="Изменить…", command=self._mb_edit_fragment).pack(side="left", padx=2)
-        tk.Button(frow2, text="Удалить из категории",
-                  command=self._mb_remove_fragment).pack(side="left", padx=2)
+        b_add = tk.Button(frow2, text="Добавить…", command=self._mb_add_fragment)
+        b_add.pack(side="left")
+        add_tooltip(b_add, "Добавить слово или фразу в выбранную категорию.")
+        b_edit = tk.Button(frow2, text="Изменить…", command=self._mb_edit_fragment)
+        b_edit.pack(side="left", padx=2)
+        add_tooltip(b_edit, "Изменить текст, тип или заметку фрагмента.")
+        b_rm = tk.Button(frow2, text="Удалить из категории",
+                         command=self._mb_remove_fragment)
+        b_rm.pack(side="left", padx=2)
+        add_tooltip(b_rm, "Пометить фрагмент неактивным (данные не стираются).")
         frow3 = tk.Frame(mid)
         frow3.pack(fill="x", pady=2)
-        tk.Button(frow3, text="Переместить в…", command=self._mb_move_fragment).pack(side="left")
-        tk.Button(frow3, text="Объединить с…", command=self._mb_merge_fragment).pack(side="left", padx=2)
-        tk.Button(frow3, text="Найти в датасете",
-                  command=self._mb_find_in_dataset).pack(side="left", padx=2)
+        b_move = tk.Button(frow3, text="Переместить в…", command=self._mb_move_fragment)
+        b_move.pack(side="left")
+        add_tooltip(b_move, "Перенести фрагмент в другую категорию.")
+        b_merge = tk.Button(frow3, text="Объединить с…", command=self._mb_merge_fragment)
+        b_merge.pack(side="left", padx=2)
+        add_tooltip(b_merge, "Добавить вариант написания (алиас) к фрагменту.")
+        b_find = tk.Button(frow3, text="Найти в датасете",
+                           command=self._mb_find_in_dataset)
+        b_find.pack(side="left", padx=2)
+        add_tooltip(b_find, "Показать произведения, где встречается фрагмент "
+                            "(окно «Использование фрагмента»).")
 
         # --- правая панель: карточка фрагмента
         right = tk.Frame(parent)
@@ -4574,22 +5053,37 @@ class App:
         tk.Label(right, text="Фрагмент:").pack(anchor="w")
         self.mb_frag_text = tk.Entry(right, width=30)
         self.mb_frag_text.pack(fill="x")
+        set_placeholder(self.mb_frag_text, "Введите слово или фразу")
+        add_tooltip(self.mb_frag_text, "Слово или фраза фрагмента. "
+                                       "Пустое поле — добавить новый.")
         tk.Label(right, text="Тип:").pack(anchor="w", pady=(4, 0))
         self.mb_kind_var = tk.StringVar(value="слово")
-        ttk.Combobox(right, textvariable=self.mb_kind_var, width=12, state="readonly",
-                     values=["слово", "фраза"]).pack(anchor="w")
+        cb_kind = ttk.Combobox(right, textvariable=self.mb_kind_var, width=12,
+                               state="readonly", values=["слово", "фраза"])
+        cb_kind.pack(anchor="w")
+        add_tooltip(cb_kind, "Слово ищется целиком, фраза — по словам подряд.")
         tk.Label(right, text="Источник:").pack(anchor="w", pady=(4, 0))
         self.mb_source_entry = tk.Entry(right, width=30)
         self.mb_source_entry.pack(fill="x")
+        set_placeholder(self.mb_source_entry, "Откуда взят фрагмент")
+        add_tooltip(self.mb_source_entry, "Необязательная пометка источника "
+                                          "(например: manual, markup).")
         tk.Label(right, text="Заметка:").pack(anchor="w", pady=(4, 0))
         self.mb_note = tk.Text(right, width=30, height=4, wrap="word")
         self.mb_note.pack(fill="x")
+        set_placeholder_overlay(self.mb_note, "Необязательная заметка о фрагменте")
+        add_tooltip(self.mb_note, "Необязательная заметка о фрагменте.")
         self.mb_stats_label = tk.Label(right, text="", anchor="w", justify="left")
         self.mb_stats_label.pack(fill="x", pady=4)
-        tk.Button(right, text="Добавить / Изменить",
-                  command=self._mb_save_fragment).pack(fill="x", pady=2)
-        tk.Button(right, text="Статистика…",
-                  command=self._mb_open_frag_stats).pack(fill="x", pady=2)
+        b_save_frag2 = tk.Button(right, text="Добавить / Изменить",
+                                 command=self._mb_save_fragment)
+        b_save_frag2.pack(fill="x", pady=2)
+        add_tooltip(b_save_frag2, "Сохранить фрагмент в выбранную категорию.")
+        b_stats = tk.Button(right, text="Статистика…",
+                            command=self._mb_open_frag_stats)
+        b_stats.pack(fill="x", pady=2)
+        add_tooltip(b_stats, "Окно «Использование фрагмента»: произведения, "
+                             "вердикты и переход к тексту.")
 
         self._mb_fill_base_box()
         self._mb_fill_categories()
@@ -4667,7 +5161,7 @@ class App:
             return
         ask = tk.Toplevel(self.base_win)
         ask.title("Объединение баз")
-        ask.attributes("-topmost", True)
+        activate_window(ask, self.base_win)
         tk.Label(ask, text="Конфликт имён категорий:").pack(padx=12, pady=4)
         strategy = tk.StringVar(value="merge")
         for val, label in (("merge", "объединить"), ("rename", "переименовать"),
@@ -5391,7 +5885,7 @@ class App:
             return
         ask = tk.Toplevel(self.base_win)
         ask.title("Переместить в категорию")
-        ask.attributes("-topmost", True)
+        activate_window(ask, self.base_win)
         var = tk.StringVar(value=cats[0]["id"])
         for c in cats:
             tk.Radiobutton(ask, text=c["name"], value=c["id"],
@@ -5460,6 +5954,7 @@ class App:
         win.title("Использование фрагмента: %s" % f.get("text"))
         win.geometry("620x500")
         self.mb_stats_win = win
+        activate_window(win, self.base_win if self._base_alive() else self.root)
         head = tk.Frame(win)
         head.pack(fill="x", padx=8, pady=4)
         tk.Label(head, text="Фрагмент: %s" % f.get("text"),
@@ -5822,10 +6317,10 @@ class App:
             return
         dlg = tk.Toplevel(self.root)
         dlg.title("Экспорт отчёта")
-        dlg.attributes("-topmost", True)
         dlg.geometry("720x780")
         dlg.minsize(620, 620)
         self.export_win = dlg
+        activate_window(dlg, self.root)
 
         default_title = self.last_title or (self.current_path.stem if self.current_path else "")
         default_author = self.last_author or ""
@@ -6041,6 +6536,7 @@ class App:
     def _help(self, event=None):
         win = tk.Toplevel(self.root)
         win.title("Справка")
+        activate_window(win, self.root)
         txt = (
             "Горячие клавиши:\n"
             "  Ctrl+V — вставить текст в редактор\n"
@@ -6109,6 +6605,7 @@ class App:
 
     def _settings_apply(self):
         self._save_settings()
+        set_tooltips_enabled(self.var_show_tooltips.get())
         self._apply_accent()
         self._apply_fonts()
         self._refresh_review_view()
@@ -6121,14 +6618,15 @@ class App:
         if self.settings_win is not None:
             try:
                 if self.settings_win.winfo_exists():
-                    self.settings_win.lift()
+                    activate_window(self.settings_win, self.root)
                     return
             except Exception:
                 pass
         win = tk.Toplevel(self.root)
         win.title("Настройки")
-        win.geometry("620x660")
+        win.geometry("620x720")
         self.settings_win = win
+        activate_window(win, self.root)
 
         tk.Label(win, text="Тема:").pack(anchor="w", padx=10, pady=(8, 0))
         trow = tk.Frame(win)
@@ -6161,22 +6659,37 @@ class App:
         self.warmth_scale.pack(anchor="w", padx=10)
 
         tk.Label(win, text="ФИО / псевдоним рецензента:").pack(anchor="w", padx=10, pady=(8, 0))
-        tk.Entry(win, textvariable=self.var_reviewer, width=60).pack(fill="x", padx=10)
+        e_reviewer = tk.Entry(win, textvariable=self.var_reviewer, width=60)
+        e_reviewer.pack(fill="x", padx=10)
+        set_placeholder(e_reviewer, "ФИО или псевдоним рецензента")
+        add_tooltip(e_reviewer, "Подставляется в подпись рецензии и HTML.")
 
         # Бренд-подпись: последняя строка всех выгрузок и панели.
         # Пустой brand_line → подпись не выводится.
         tk.Label(win, text="Бренд-подпись (brand_line; пусто — подписи нет):").pack(
             anchor="w", padx=10, pady=(8, 0))
-        tk.Entry(win, textvariable=self.var_brand_line, width=60).pack(fill="x", padx=10)
+        e_brand = tk.Entry(win, textvariable=self.var_brand_line, width=60)
+        e_brand.pack(fill="x", padx=10)
+        set_placeholder(e_brand, "Например: Рецензия создана в «SLOPOBLUD»")
+        add_tooltip(e_brand, "Последняя строка всех выгрузок и панели. "
+                             "Пустое поле — подписи нет.")
         tk.Label(win, text="crafted by (вторая часть подписи):").pack(
             anchor="w", padx=10, pady=(4, 0))
-        tk.Entry(win, textvariable=self.var_crafted_by, width=60).pack(fill="x", padx=10)
+        e_crafted = tk.Entry(win, textvariable=self.var_crafted_by, width=60)
+        e_crafted.pack(fill="x", padx=10)
+        set_placeholder(e_crafted, "Например: crafted by ПараТел")
+        add_tooltip(e_crafted, "Вторая часть бренд-подписи.")
 
         tk.Label(win, text="Папка датасетов:").pack(anchor="w", padx=10, pady=(8, 0))
         drow = tk.Frame(win)
         drow.pack(fill="x", padx=10)
-        tk.Entry(drow, textvariable=self.var_dataset_dir).pack(side="left", fill="x", expand=True)
-        tk.Button(drow, text="Обзор…", command=self._choose_dataset_dir).pack(side="left", padx=(6, 0))
+        e_dsdir = tk.Entry(drow, textvariable=self.var_dataset_dir)
+        e_dsdir.pack(side="left", fill="x", expand=True)
+        set_placeholder(e_dsdir, "Выберите папку или файл с текстами")
+        add_tooltip(e_dsdir, "Укажите папку или файл, содержащий тексты датасета.")
+        b_browse = tk.Button(drow, text="Обзор…", command=self._choose_dataset_dir)
+        b_browse.pack(side="left", padx=(6, 0))
+        add_tooltip(b_browse, "Выбрать папку датасетов на диске.")
 
         tk.Label(win, text="Сворачивание в трей:").pack(anchor="w", padx=10, pady=(8, 0))
         tk.Checkbutton(win, text="сворачивать в трей при закрытии окна",
@@ -6191,6 +6704,16 @@ class App:
             "добавлять новые фрагменты в активную базу автоматически "
             "(при сохранении разметки/отчёта, без дубликатов)"),
             variable=self.var_auto_add_fragments).pack(anchor="w", padx=10)
+
+        # Подсказки интерфейса (tooltip при наведении) — общий переключатель.
+        tk.Label(win, text="Подсказки:").pack(anchor="w", padx=10, pady=(8, 0))
+        cb_tips = tk.Checkbutton(
+            win, text="Показывать подсказки интерфейса",
+            variable=self.var_show_tooltips)
+        cb_tips.pack(anchor="w", padx=10)
+        add_tooltip(cb_tips, "Включает или отключает пояснения при наведении "
+                             "на элементы интерфейса.")
+        self.settings_tips_check = cb_tips
 
         brow = tk.Frame(win)
         brow.pack(fill="x", padx=10, pady=10)

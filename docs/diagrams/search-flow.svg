@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420"
+     font-family="Segoe UI, Arial, sans-serif">
+  <rect width="900" height="420" fill="#f7f7f9"/>
+  <text x="16" y="26" font-size="16" font-weight="bold" fill="#222">Как работает поиск</text>
+  <text x="16" y="46" font-size="12" fill="#777">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <rect x="20" y="80" width="190" height="70" rx="6" fill="#fff" stroke="#999"/>
+  <text x="34" y="104" font-size="12" font-weight="bold" fill="#333">1. Запрос</text>
+  <text x="34" y="124" font-size="11" fill="#555">поле поиска в «Базе»</text>
+  <text x="34" y="140" font-size="11" fill="#555">или по фрагментам</text>
+
+  <line x1="214" y1="115" x2="254" y2="115" stroke="#888" stroke-width="2"/>
+  <polygon points="262,115 250,109 250,121" fill="#888"/>
+
+  <rect x="270" y="80" width="190" height="70" rx="6" fill="#fff" stroke="#999"/>
+  <text x="284" y="104" font-size="12" font-weight="bold" fill="#333">2. Фильтры</text>
+  <text x="284" y="124" font-size="11" fill="#555">вердикт, точное</text>
+  <text x="284" y="140" font-size="11" fill="#555">совпадение, сортировка</text>
+
+  <line x1="464" y1="115" x2="504" y2="115" stroke="#888" stroke-width="2"/>
+  <polygon points="512,115 500,109 500,121" fill="#888"/>
+
+  <rect x="520" y="80" width="200" height="70" rx="6" fill="#fff" stroke="#999"/>
+  <text x="534" y="104" font-size="12" font-weight="bold" fill="#333">3. Поиск</text>
+  <text x="534" y="124" font-size="11" fill="#555">подстрока, без учёта регистра</text>
+  <text x="534" y="140" font-size="11" fill="#555">кэш по mtime</text>
+
+  <line x1="724" y1="115" x2="764" y2="115" stroke="#888" stroke-width="2"/>
+  <polygon points="772,115 760,109 760,121" fill="#888"/>
+
+  <rect x="780" y="80" width="100" height="70" rx="6" fill="#fff8e8" stroke="#d79b3a"/>
+  <text x="790" y="104" font-size="12" font-weight="bold" fill="#7a4a00">4. Итог</text>
+  <text x="790" y="124" font-size="11" fill="#555">найдено: N</text>
+
+  <rect x="20" y="180" width="860" height="60" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="34" y="204" font-size="12" font-weight="bold" fill="#333">Что попадает в результаты</text>
+  <text x="34" y="226" font-size="11" fill="#555">произведения (файлы), фрагменты категорий, названия категорий, источники — ищется подстрока в тексте, а не только в имени</text>
+
+  <rect x="20" y="260" width="420" height="140" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="34" y="284" font-size="12" font-weight="bold" fill="#333">Подсветка совпадений</text>
+  <text x="34" y="306" font-size="11" fill="#555">все совпадения в тексте подсвечиваются</text>
+  <text x="34" y="324" font-size="11" fill="#555">если фрагмент встречается 5 раз — подсветятся</text>
+  <text x="34" y="342" font-size="11" fill="#555">все 5 позиций</text>
+  <text x="34" y="366" font-size="11" fill="#555">теги cat_*, catu_*, pair_* не сбрасываются</text>
+  <text x="34" y="384" font-size="11" fill="#555">при поиске</text>
+
+  <rect x="460" y="260" width="420" height="140" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="474" y="284" font-size="12" font-weight="bold" fill="#333">Переходы</text>
+  <text x="474" y="306" font-size="11" fill="#555">клик по результату — открыть произведение</text>
+  <text x="474" y="324" font-size="11" fill="#555">клик по цитате — прыжок к слову в станке</text>
+  <text x="474" y="342" font-size="11" fill="#555">поле поиска не очищается при смене фильтра</text>
+  <text x="474" y="366" font-size="11" fill="#555">«Сброс» очищает поиск и показывает всё</text>
+  <text x="474" y="384" font-size="11" fill="#555">счётчик «найдено: N» всегда виден</text>
+</svg>

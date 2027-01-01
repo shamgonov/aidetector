@@ -2658,6 +2658,38 @@ def gui_counts_sources(tmp):
     # --- W: раздел «Источники текстов»
     app._mb_src_fill()
     root.update()
+    # кнопки раздела: без наложений, внутри окна, одинаковой ширины
+    win_h = app.base_win.winfo_height()
+    win_w = app.base_win.winfo_width()
+    src_btns = [w for w in _all_widgets(app.base_win)
+                if w.winfo_class() == "Button"
+                and w.winfo_ismapped()
+                and str(w.cget("text")) in (
+                    "Добавить источник…", "Добавить папку…",
+                    "Добавить файлы…", "Подключить JSONL…",
+                    "Подключить CSV…", "Подключить SQLite…",
+                    "Изменить источник…", "Включить/выключить",
+                    "Удалить подключение", "Открыть папку",
+                    "Сканировать источник", "Переиндексировать выбранный",
+                    "Переиндексировать все")]
+    check("W: все 13 кнопок источников на месте", len(src_btns) == 13,
+          str(len(src_btns)))
+    clipped = [b.cget("text") for b in src_btns
+               if b.winfo_rooty() - app.base_win.winfo_rooty()
+               + b.winfo_height() > win_h
+               or b.winfo_rootx() - app.base_win.winfo_rootx()
+               + b.winfo_width() > win_w]
+    check("W: ни одна кнопка не обрезана краем окна", not clipped, str(clipped))
+    widths = sorted({b.winfo_width() for b in src_btns})
+    check("W: кнопки одинаковой ширины (выровнены)",
+          bool(widths) and widths[-1] - widths[0] <= 2, str(widths))
+    rects = [(b.winfo_rootx(), b.winfo_rooty(), b.winfo_width(),
+              b.winfo_height()) for b in src_btns]
+    overlap = any(
+        not (r1[0] + r1[2] <= r2[0] or r2[0] + r2[2] <= r1[0]
+             or r1[1] + r1[3] <= r2[1] or r2[1] + r2[3] <= r1[1])
+        for i, r1 in enumerate(rects) for r2 in rects[i + 1:])
+    check("W: кнопки не накладываются друг на друга", not overlap)
     entries = app.mb_src_entries
     src_idx = next((i for i, s in enumerate(entries) if s.get("id") == src["id"]),
                    -1)
@@ -2789,6 +2821,234 @@ def gui_counts_sources(tmp):
     root.update()
 
 
+# ============================================================ часть 3: FAQ, подсказки, активация окон
+
+ROOT_DIR = Path(__file__).resolve().parent
+
+
+def _doc_text(name):
+    p = ROOT_DIR / "docs" / name
+    return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+def test_faq_docs(tmp):
+    """A–E, O, P, Q, R: документация, FAQ, схемы и ссылки."""
+    print("\n[18] Документация: FAQ, правила агентов, схемы, ссылки")
+    import xml.etree.ElementTree as ET
+
+    docs = ROOT_DIR / "docs"
+    faq_path = docs / "FAQ.md"
+    # A
+    check("A: docs/FAQ.md существует", faq_path.exists())
+    faq = _doc_text("FAQ.md")
+    # B
+    for word in ("База", "Датасеты", "Источники", "Поиск", "Импорт", "Экспорт",
+                 "Подсказки", "Решение проблем"):
+        check("B: FAQ содержит раздел «%s»" % word, word in faq)
+    # C
+    agents_path = ROOT_DIR / "AGENTS.md"
+    check("C: AGENTS.md существует", agents_path.exists())
+    agents = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
+    # D
+    check("D: AGENTS.md требует прочитать docs/FAQ.md",
+          "docs/FAQ.md" in agents and "Прочитать `docs/FAQ.md`" in agents)
+    check("D: AGENTS.md — документация часть функционала",
+          "Документация является частью функционала" in agents)
+    check("D: AGENTS.md — чек-листы «Перед изменением» и «После изменения»",
+          "### Перед изменением" in agents and "### После изменения" in agents)
+    check("D: AGENTS.md — нельзя завершать задачу без FAQ",
+          "Нельзя завершать задачу фразой" in agents)
+    # E
+    readme = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
+    check("E: README описывает несколько источников и несколько баз",
+          "нескольких источников" in readme and "несколько баз маркеров" in readme)
+    check("E: FAQ описывает несколько источников в одном датасете",
+          "несколько источников" in faq)
+    # O: визуальные материалы
+    diagrams = docs / "diagrams"
+    svgs = sorted(diagrams.glob("*.svg")) if diagrams.exists() else []
+    check("O: минимум 9 SVG-схем в docs/diagrams", len(svgs) >= 9, str(len(svgs)))
+    bad = []
+    for f in svgs:
+        try:
+            ET.parse(str(f))
+        except Exception as exc:
+            bad.append("%s: %s" % (f.name, exc))
+    check("O: все SVG валидны (XML)", not bad, str(bad[:3]))
+    check("O: схемы подписаны «Схематичная иллюстрация»",
+          all("Схематичная иллюстрация" in f.read_text(encoding="utf-8") for f in svgs),
+          "нет подписи")
+    check("O: папка docs/screenshots существует", (docs / "screenshots").is_dir())
+    check("O: папка docs/examples существует", (docs / "examples").is_dir())
+    # P: относительные ссылки из docs/*.md ведут к существующим файлам
+    link_re = re.compile(r"\]\(([^)]+)\)")
+    broken = []
+    total = 0
+    for md in sorted(docs.glob("*.md")):
+        for m in link_re.finditer(md.read_text(encoding="utf-8")):
+            target = m.group(1).strip()
+            if not target or target.startswith(("#", "http://", "https://", "mailto:")):
+                continue
+            target = target.split("#")[0]
+            total += 1
+            if not (md.parent / target).exists():
+                broken.append("%s -> %s" % (md.name, target))
+    check("P: относительные ссылки docs/*.md ведут к существующим файлам",
+          total > 0 and not broken, str(broken[:5]))
+    # Q: FAQ синхронизирован с интерфейсом
+    for name in ("Обновить индекс", "Архивировать", "Экспортировать датасет",
+                 "Экспорт отчёта", "Показывать подсказки интерфейса",
+                 "Введите слово или фразу"):
+        check("Q: FAQ упоминает «%s»" % name, name in faq)
+    # R: тесты работают во временной папке (реальные data/ не тронуты)
+    check("R: тесты используют временную папку, не реальные data/",
+          mt.DATASETS_DIR != _REAL_DATASETS_DIR
+          and mt.MARKER_BASES_DIR != _REAL_MARKER_BASES_DIR)
+
+
+def gui_tooltips_activation(tmp):
+    """F–N: подсказки, placeholder и активация окон (живой tkinter)."""
+    print("\n[19] GUI: подсказки, placeholder, активация окон (F–N)")
+    import tkinter as tk
+
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    mt.set_tooltips_enabled(True)
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    root.update()
+
+    # --- F: ключевые кнопки имеют подсказку
+    check("F: у кнопки «База» есть подсказка",
+          bool(mt.get_tooltip_text(app.base_btn)))
+    for text in ("Открыть файл…", "Вставить текст…", "Настройки", "Справка (F1)",
+                 "Сохранить разметку (Ctrl+S)", "Экспорт отчёта",
+                 "След. из очереди", "+ Новая категория", "⇄ Связать пару"):
+        w = find_button(app.root, text)
+        check("F: у кнопки «%s» есть подсказка" % text,
+              w is not None and bool(mt.get_tooltip_text(w)))
+    check("F: у поля текста есть подсказка", bool(mt.get_tooltip_text(app.text)))
+    check("F: у поля текста есть placeholder",
+          bool(getattr(app.text, "_placeholder", "")),
+          str(getattr(app.text, "_placeholder", "")))
+
+    # --- G/H: подсказки отключаются и включаются настройкой
+    app.var_show_tooltips.set(False)
+    app._settings_apply()
+    check("G: подсказки выключены настройкой", mt.tooltips_enabled() is False)
+    mt._tooltip_show(app.base_btn, "тест")
+    check("G: выключенная подсказка не открывается",
+          mt._TOOLTIP.get("win") is None)
+    app.var_show_tooltips.set(True)
+    app._settings_apply()
+    check("H: подсказки снова включены", mt.tooltips_enabled() is True)
+
+    # --- I/J: placeholder не попадает в значение и в StringVar
+    var = tk.StringVar(value="")
+    e = tk.Entry(root, textvariable=var, width=20)
+    e.pack()
+    mt.set_placeholder(e, "Введите слово или фразу")
+    e._placeholder_show()
+    check("I: placeholder появился в пустом поле",
+          e.get() == "Введите слово или фразу", e.get())
+    check("J: placeholder не попал в StringVar", var.get() == "", var.get())
+    e._placeholder_hide()
+    check("J: после фокуса поле снова пустое", e.get() == "" and var.get() == "")
+    e.destroy()
+
+    # --- K: окно «База» активируется
+    app._open_base()
+    root.update()
+    check("K: окно «База» получило фокус (_activated)",
+          bool(getattr(app.base_win, "_activated", False)))
+    check("K: окно «База» отображено", bool(app.base_win.winfo_viewable()))
+    for text in ("Обновить индекс", "Архивировать", "Добавить источник…",
+                 "Экспортировать датасет…"):
+        w = find_button(app.base_win, text)
+        check("F: у кнопки базы «%s» есть подсказка" % text,
+              w is not None and bool(mt.get_tooltip_text(w)))
+    check("I: placeholder в поиске базы",
+          bool(getattr(app.base_search_entry, "_placeholder", "")),
+          str(getattr(app.base_search_entry, "_placeholder", "")))
+    check("I: placeholder в поле фрагмента",
+          getattr(app.mb_frag_text, "_placeholder", "") == "Введите слово или фразу",
+          str(getattr(app.mb_frag_text, "_placeholder", "")))
+
+    # --- L: повторное открытие поднимает окно, не дублирует
+    win1 = app.base_win
+    app._open_base()
+    root.update()
+    check("L: повторное открытие — то же окно", app.base_win is win1)
+    base_tops = [w for w in root.winfo_children()
+                 if isinstance(w, tk.Toplevel)
+                 and str(w.title()).startswith("База")]
+    check("L: окно «База» в программе одно", len(base_tops) == 1,
+          str(len(base_tops)))
+
+    # --- M: grab_set только у модальных (в исходнике — только activate_window)
+    src = (ROOT_DIR / "marker_tool.py").read_text(encoding="utf-8")
+    lines = src.splitlines()
+    grab_lines = [i for i, l in enumerate(lines) if "grab_set(" in l]
+    start = next((i for i, l in enumerate(lines)
+                  if l.startswith("def activate_window")), -1)
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].startswith("def ")), len(lines)) if start >= 0 else -1
+    check("M: grab_set встречается только в activate_window",
+          bool(grab_lines) and start >= 0
+          and all(start <= i < end for i in grab_lines), str(grab_lines))
+    check("M: grab_set только при modal=True",
+          start >= 0 and any("if modal:" in lines[i] for i in range(start, end)))
+    check("M: у рабочих окон нет собственных grab_set",
+          "base_win.grab_set" not in src and "export_win.grab_set" not in src
+          and "settings_win.grab_set" not in src)
+
+    # --- N: рабочие окна не блокируют главное
+    check("N: окно «База» не захватывает grab", root.grab_current() is None)
+    w = tk.Toplevel(root)
+    mt.activate_window(w, root, modal=False)
+    root.update()
+    check("N: activate_window(modal=False) не ставит grab",
+          root.grab_current() is None)
+    mt.activate_window(w, root, modal=True)
+    root.update()
+    check("M: activate_window(modal=True) ставит grab", root.grab_current() is w)
+    try:
+        w.grab_release()
+    except Exception:
+        pass
+    w.destroy()
+
+    # окно настроек — тоже рабочее, без grab
+    app._open_settings()
+    root.update()
+    check("K: окно настроек активируется",
+          bool(getattr(app.settings_win, "_activated", False)))
+    check("N: окно настроек не блокирует главное", root.grab_current() is None)
+    check("F: у чекбокса подсказок есть подсказка",
+          bool(mt.get_tooltip_text(getattr(app, "settings_tips_check", None))))
+    settings_entries = [w for w in _all_widgets(app.settings_win)
+                        if w.winfo_class() == "Entry"
+                        and getattr(w, "_placeholder", "")]
+    check("I: placeholder'ы в полях окна настроек",
+          len(settings_entries) >= 3, str(len(settings_entries)))
+
+    try:
+        app.base_win.destroy()
+    except Exception:
+        pass
+    try:
+        app.settings_win.destroy()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -2809,6 +3069,7 @@ def main():
         test_grouped_multicat(tmp)
         test_marker_base(tmp)
         test_sources_and_counts(tmp)
+        test_faq_docs(tmp)
         gui_smoke(tmp)
         gui_comment_and_panel(tmp)
         gui_textmarks_brand_preview(tmp)
@@ -2816,6 +3077,7 @@ def main():
         gui_marker_base(tmp)
         gui_counts_sources(tmp)
         gui_layout_theme_tray(tmp)
+        gui_tooltips_activation(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

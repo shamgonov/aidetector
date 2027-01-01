@@ -1,0 +1,23 @@
+{
+  "slug": "primer-pesni",
+  "title": "Пример песни",
+  "author": "Неизвестен",
+  "verdict": "ИИ",
+  "date": "2027-01-01",
+  "reviewer": "ПараТел",
+  "filename": "poem_001.txt",
+  "text": "меж серых зданий я иду один\nи снова тот же дым",
+  "marks": {"2": ["Клише"], "3": ["ИИ-маркер"]},
+  "pairs": [],
+  "review": "Название: Пример песни\n...",
+  "social": "🎼 ПРИМЕР ПЕСНИ\n⚖️ ВЕРДИКТ: ИИ\n...",
+  "html": "<!doctype html>...",
+  "html_file": "primer-pesni.html",
+  "social_length": "средний",
+  "reviewer_comment": "",
+  "reviewer_comment_in_social": false,
+  "char_spans": [[0, 3], [4, 9], [10, 16], [17, 18], [19, 22], [23, 27], [28, 32], [33, 37], [38, 42]],
+  "mark_spans": [{"start": 0, "end": 15, "cat": "cat-klishe", "name": "Клише"}],
+  "attach_text": true,
+  "brand": "Рецензия создана в \"SLOPOBLUD\" · crafted by ПараТел"
+}

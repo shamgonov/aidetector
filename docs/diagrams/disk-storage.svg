@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="480" viewBox="0 0 920 480"
+     font-family="Segoe UI, Arial, sans-serif">
+  <rect width="920" height="480" fill="#f7f7f9"/>
+  <text x="16" y="26" font-size="16" font-weight="bold" fill="#222">Что лежит на диске</text>
+  <text x="16" y="46" font-size="12" fill="#777">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <!-- datasets -->
+  <rect x="20" y="70" width="430" height="180" rx="6" fill="#fff" stroke="#999"/>
+  <text x="34" y="92" font-size="12" font-weight="bold" fill="#333" font-family="Consolas, monospace">data/datasets/&lt;id&gt;/</text>
+  <text x="34" y="116" font-size="11" fill="#333" font-family="Consolas, monospace">  dataset.json</text>
+  <text x="150" y="116" font-size="11" fill="#777">имя, описание, список источников</text>
+  <text x="34" y="138" font-size="11" fill="#333" font-family="Consolas, monospace">  texts/</text>
+  <text x="150" y="138" font-size="11" fill="#777">тексты произведений</text>
+  <text x="34" y="160" font-size="11" fill="#333" font-family="Consolas, monospace">  reports/</text>
+  <text x="150" y="160" font-size="11" fill="#777">отчёты по этому датасету</text>
+  <text x="34" y="182" font-size="11" fill="#333" font-family="Consolas, monospace">  index/</text>
+  <text x="150" y="182" font-size="11" fill="#777">индекс вхождений (слово → файлы)</text>
+  <text x="34" y="210" font-size="11" fill="#666">Свои источники можно подключать из любых папок;</text>
+  <text x="34" y="228" font-size="11" fill="#666">при удалении подключения файлы источника остаются.</text>
+
+  <!-- marker bases -->
+  <rect x="470" y="70" width="430" height="180" rx="6" fill="#fff" stroke="#999"/>
+  <text x="484" y="92" font-size="12" font-weight="bold" fill="#333" font-family="Consolas, monospace">data/marker_bases/&lt;id&gt;/</text>
+  <text x="484" y="116" font-size="11" fill="#333" font-family="Consolas, monospace">  base.json</text>
+  <text x="600" y="116" font-size="11" fill="#777">имя базы, настройки</text>
+  <text x="484" y="138" font-size="11" fill="#333" font-family="Consolas, monospace">  categories/&lt;category-id&gt;/</text>
+  <text x="484" y="160" font-size="11" fill="#333" font-family="Consolas, monospace">    category.json</text>
+  <text x="620" y="160" font-size="11" fill="#777">имя, цвет, описание, архив</text>
+  <text x="484" y="182" font-size="11" fill="#333" font-family="Consolas, monospace">    phrases.txt</text>
+  <text x="600" y="182" font-size="11" fill="#777">слова и фразы категории</text>
+  <text x="484" y="204" font-size="11" fill="#333" font-family="Consolas, monospace">    phrases.jsonl</text>
+  <text x="604" y="204" font-size="11" fill="#777">полные записи фрагментов</text>
+  <text x="484" y="230" font-size="11" fill="#666">ID категории стабилен: переименование не ломает разметку.</text>
+
+  <!-- остальное -->
+  <rect x="20" y="270" width="880" height="190" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="34" y="294" font-size="12" font-weight="bold" fill="#333">Остальные папки</text>
+  <text x="34" y="318" font-size="11" fill="#333" font-family="Consolas, monospace">data/texts/</text>
+  <text x="220" y="318" font-size="11" fill="#777">очередь текстов (вход)</text>
+  <text x="34" y="340" font-size="11" fill="#333" font-family="Consolas, monospace">data/labeled/ИИ|человек|на разбор|пропуск/</text>
+  <text x="420" y="340" font-size="11" fill="#777">размеченные по вердиктам</text>
+  <text x="34" y="362" font-size="11" fill="#333" font-family="Consolas, monospace">data/labels.csv</text>
+  <text x="220" y="362" font-size="11" fill="#777">реестр filename,verdict,ts</text>
+  <text x="34" y="384" font-size="11" fill="#333" font-family="Consolas, monospace">data/markers/settings.json</text>
+  <text x="280" y="384" font-size="11" fill="#777">тема, шрифт, подсказки, пути, бренд</text>
+  <text x="34" y="406" font-size="11" fill="#333" font-family="Consolas, monospace">data/markers/marks/&lt;файл&gt;.json</text>
+  <text x="300" y="406" font-size="11" fill="#777">разметка: marks, pairs</text>
+  <text x="34" y="428" font-size="11" fill="#333" font-family="Consolas, monospace">data/reports/&lt;slug&gt;.json|html</text>
+  <text x="280" y="428" font-size="11" fill="#777">сохранённые рецензии</text>
+  <text x="34" y="450" font-size="11" fill="#777">Резервные копии перед правками лежат рядом: *.bak_faq, *.bak_datasets и т.д.</text>
+</svg>

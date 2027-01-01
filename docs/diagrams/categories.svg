@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420"
+     font-family="Segoe UI, Arial, sans-serif">
+  <rect width="900" height="420" fill="#f7f7f9"/>
+  <text x="16" y="26" font-size="16" font-weight="bold" fill="#222">Категории: станок ↔ база маркеров</text>
+  <text x="16" y="46" font-size="12" fill="#777">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <!-- левая часть: станок -->
+  <rect x="20" y="70" width="250" height="300" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="34" y="92" font-size="13" font-weight="bold" fill="#333">Станок (слева в окне)</text>
+  <text x="34" y="116" font-size="12" fill="#555">Клише · 3</text>
+  <text x="34" y="136" font-size="12" fill="#555">Моветон · 1</text>
+  <text x="34" y="156" font-size="12" fill="#555">Тупая рифма · 2</text>
+  <text x="34" y="184" font-size="11" fill="#888">правый клик по категории:</text>
+  <text x="34" y="202" font-size="11" fill="#888">переименовать, сменить цвет,</text>
+  <text x="34" y="220" font-size="11" fill="#888">удалить (файлы на диске целы)</text>
+  <text x="34" y="252" font-size="11" fill="#888">число справа — сколько меток</text>
+  <text x="34" y="270" font-size="11" fill="#888">этой категории в текущем тексте</text>
+  <text x="34" y="310" font-size="11" fill="#888">ID категории: cat-klishe</text>
+
+  <!-- стрелка -->
+  <line x1="280" y1="220" x2="330" y2="220" stroke="#888" stroke-width="2"/>
+  <polygon points="338,220 326,214 326,226" fill="#888"/>
+  <text x="282" y="208" font-size="11" fill="#777">синхронизация</text>
+  <text x="282" y="244" font-size="11" fill="#777">по stable ID</text>
+
+  <!-- правая часть: база -->
+  <rect x="350" y="70" width="530" height="300" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="364" y="92" font-size="13" font-weight="bold" fill="#333">База маркеров (вкладка «База маркеров»)</text>
+
+  <rect x="364" y="106" width="240" height="120" rx="4" fill="#fafbfd" stroke="#ddd"/>
+  <text x="376" y="126" font-size="12" font-weight="bold" fill="#444">Клише (cat-klishe)</text>
+  <text x="376" y="146" font-size="11" fill="#555">Фрагменты: 12</text>
+  <text x="376" y="164" font-size="11" fill="#555">Использования: 32</text>
+  <text x="376" y="182" font-size="11" fill="#555">Произведения: 8</text>
+  <text x="376" y="200" font-size="11" fill="#555">Использованные фрагменты: 6</text>
+  <text x="376" y="218" font-size="11" fill="#888">счётчики пересчитываются по индексу</text>
+
+  <rect x="620" y="106" width="246" height="120" rx="4" fill="#fafbfd" stroke="#ddd"/>
+  <text x="632" y="126" font-size="12" font-weight="bold" fill="#444">Архив и удаление</text>
+  <text x="632" y="146" font-size="11" fill="#555">Архивировать — скрыть из списка</text>
+  <text x="632" y="164" font-size="11" fill="#555">Восстановить — вернуть</text>
+  <text x="632" y="182" font-size="11" fill="#555">Удалить из интерфейса — без диска</text>
+  <text x="632" y="200" font-size="11" fill="#555">Удалить с диска… — двойное</text>
+  <text x="632" y="218" font-size="11" fill="#555">подтверждение, папка стирается</text>
+
+  <text x="364" y="258" font-size="11" fill="#666">Папка категории на диске:</text>
+  <text x="364" y="278" font-size="11" fill="#333" font-family="Consolas, monospace">data/marker_bases/&lt;id&gt;/categories/&lt;category-id&gt;/</text>
+  <text x="364" y="296" font-size="11" fill="#333" font-family="Consolas, monospace">  category.json   phrases.txt   phrases.jsonl</text>
+  <text x="364" y="330" font-size="11" fill="#777">ID категории не меняется при переименовании —</text>
+  <text x="364" y="348" font-size="11" fill="#777">разметка в файлах остаётся валидной.</text>
+</svg>

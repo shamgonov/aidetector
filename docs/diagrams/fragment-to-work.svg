@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420"
+     font-family="Segoe UI, Arial, sans-serif">
+  <rect width="900" height="420" fill="#f7f7f9"/>
+  <text x="16" y="26" font-size="16" font-weight="bold" fill="#222">Переход: фрагмент → произведение</text>
+  <text x="16" y="46" font-size="12" fill="#777">Схематичная иллюстрация (не снимок экрана)</text>
+
+  <rect x="20" y="80" width="230" height="110" rx="6" fill="#fff" stroke="#999"/>
+  <text x="34" y="104" font-size="12" font-weight="bold" fill="#333">Фрагмент «бетон»</text>
+  <text x="34" y="124" font-size="11" fill="#555">Использования: 3</text>
+  <text x="34" y="142" font-size="11" fill="#555">Произведения: 1</text>
+  <text x="34" y="160" font-size="11" fill="#555">Вердикт произведений: ИИ</text>
+  <text x="34" y="180" font-size="11" fill="#888">счётчик не бывает 0, если</text>
+
+  <line x1="254" y1="135" x2="294" y2="135" stroke="#888" stroke-width="2"/>
+  <polygon points="302,135 290,129 290,141" fill="#888"/>
+
+  <rect x="310" y="80" width="270" height="110" rx="6" fill="#fff" stroke="#999"/>
+  <text x="324" y="104" font-size="12" font-weight="bold" fill="#333">Окно «Использование фрагмента»</text>
+  <text x="324" y="124" font-size="11" fill="#555">фильтр по вердикту</text>
+  <text x="324" y="142" font-size="11" fill="#555">список произведений</text>
+  <text x="324" y="160" font-size="11" fill="#555">«Открыть произведение»</text>
+  <text x="324" y="180" font-size="11" fill="#888">не модальное — главное окно</text>
+
+  <line x1="584" y1="135" x2="624" y2="135" stroke="#888" stroke-width="2"/>
+  <polygon points="632,135 620,129 620,141" fill="#888"/>
+
+  <rect x="640" y="80" width="240" height="110" rx="6" fill="#fff8e8" stroke="#d79b3a"/>
+  <text x="654" y="104" font-size="12" font-weight="bold" fill="#7a4a00">Произведение в станке</text>
+  <text x="654" y="124" font-size="11" fill="#555">текст загружается в редактор</text>
+  <text x="654" y="142" font-size="11" fill="#555">разметка восстанавливается</text>
+  <text x="654" y="160" font-size="11" fill="#555">окно станка поднимается наверх</text>
+  <text x="654" y="180" font-size="11" fill="#888">из «Базы» → «Открыть в редакторе»</text>
+
+  <rect x="20" y="220" width="860" height="170" rx="6" fill="#fff" stroke="#bbb"/>
+  <text x="34" y="244" font-size="12" font-weight="bold" fill="#333">Пример: фрагмент встречается 3 раза в одном произведении</text>
+
+  <text x="34" y="276" font-size="11" fill="#555">Использования: 3 · Произведения: 1</text>
+  <text x="34" y="304" font-size="11" fill="#555">бетон вокруг, бетон внизу, бетон в голове</text>
+  <rect x="34" y="292" width="42" height="14" fill="#ffe08a"/>
+  <rect x="140" y="292" width="42" height="14" fill="#ffe08a"/>
+  <rect x="228" y="292" width="42" height="14" fill="#ffe08a"/>
+  <text x="34" y="332" font-size="11" fill="#555">подсвечены все три позиции, а не только первая</text>
+  <text x="34" y="358" font-size="11" fill="#555">удаление подключения источника не удаляет файлы произведения с диска</text>
+  <text x="34" y="378" font-size="11" fill="#555">наведение на строку фрагмента показывает подсказку и не меняет выбранное</text>
+</svg>
