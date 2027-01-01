@@ -1,5 +1,74 @@
 ﻿# Журнал фиксов
 
+## 2027-01-01 — Разделение датасетов, баз фрагментов и безопасная синхронизация
+
+### Что сделано
+
+- Данные разделены на три независимых хранилища: `data/datasets/<id>/`
+  (произведения), `data/marker_bases/<id>/` (слова и фразы),
+  `data/training/{exports,prepared,reports}/` (обучающие экспорты).
+  Резервные копии — `data/backups/<YYYY-MM-DD_HH-MM-SS>/`
+  (`manifest.json`, `datasets/`, `marker_bases/`, `training/`, `files/`).
+- `marker_base.py`: новый блок «РАЗДЕЛЕНИЕ ДАННЫХ И СИНХРОНИЗАЦИЯ» —
+  `TRAINING_SUBDIRS`, `BACKUP_KINDS`, `DELETE_CONFIRM_WORD`,
+  `SOURCE_STATUS` (🟢/🔴/🟡/⚪ + `label`/`text`/`tooltip`), `source_status`,
+  `sha256_file`, `read_text_any`, `file_meta`, `_norm_text_hash`,
+  `scan_text_source`, `find_text_duplicates`, `apply_text_scan`,
+  `scan_dataset_sources`, `apply_dataset_scan`, `sync_text_source`,
+  `parse_fragment_text`, `fragment_plan`, `apply_fragment_plan`,
+  `cross_category_matches`, `cleanup_fragment_file`, `scan_fragment_folder`,
+  `scan_training`, `apply_training_scan`, `make_backup`, `list_backups`,
+  `restore_backup`, `physical_delete`, `delete_target_info`, `archive_path`,
+  `build_sync_report`, `format_sync_report`.
+- Двухфазная синхронизация: `scan_*` только читает и считает, `apply_*`
+  меняет данные лишь после подтверждения. До подтверждения изменяется только
+  служебный индекс `index/scan.json` (метаданные файлов: путь, размер,
+  `mtime_ns`, `sha256`, статус, источник).
+- Дубликаты текстов определяются по SHA-256 файла и по нормализованному
+  тексту; не удаляются автоматически; совпадение текста с разными
+  метаданными/вердиктами — конфликт, обе записи сохраняются.
+- Файлы фрагментов читаются в форматах `.txt` (запятая, `;`, табуляция,
+  перенос строки, смешанный), `.csv`, `.jsonl`. Предпросмотр: новых, уже
+  существующих, дубликатов внутри файла, пустых. Исходный файл по умолчанию не
+  меняется; очистка дубликатов — только по согласию с резервной копией.
+- Межкатегорийные одинаковые фрагменты — допустимое состояние: показываются,
+  но не удаляются.
+- Защита от удаления: «Удалить подключение»/«Отключить источник» файлы не
+  трогают; физическое удаление — `physical_delete` с двойным подтверждением и
+  вводом слова `УДАЛИТЬ НАВСЕГДА` (плюс предложение резервной копии).
+- `marker_tool.py`: вкладка «Данные» в окне «База» — три блока («Датасеты
+  текстов», «Базы фрагментов и маркеров», «Обучающие данные»), кнопки
+  синхронизации, мини-инструкция `DATA_HELP_TEXT`, блок «Резервные копии».
+  Окно предпросмотра синхронизации с кнопками «Применить все изменения»,
+  «Применить только новые», «Открыть список», «Пропустить», «Отмена».
+- Уведомления об изменениях при запуске и при открытии вкладки «База»
+  (настройка «Проверять изменения при запуске», по умолчанию ВКЛ; подпись
+  состояния хранится в `settings.json` → `sync_notice_seen`, повторно то же
+  уведомление не показывается).
+- Новые настройки: `check_changes_on_start` (ВКЛ),
+  `auto_reindex_after_sync` (ВЫКЛ), `marker_base_enabled`, `sync_notice_seen`.
+- Индекс после синхронизации фрагментов помечается устаревшим; пересборка
+  только по настройке `auto_reindex_after_sync` или кнопкой «Обновить индекс».
+- Исправлено: `_sync_check_on_start` не показывает уведомление, если главное
+  окно скрыто (устранено `TypeError` в `_refresh_categories` lambda при
+  запуске проверки в GUI-тестах).
+
+### Проверки
+
+- `python -m py_compile marker_tool.py convert_dataset_to_txt.py marker_base.py`
+- `python audit_marker_tool.py` — 0 ошибок.
+- `python test_marker_tool_logic.py` — PASSED=832 FAILED=0; добавлены
+  `test_data_separation_and_sync` (A–AF) и `gui_data_sync`.
+
+### Документация
+
+- `docs/FAQ.md` — раздел 14 «Разделение данных и синхронизация» (13
+  подразделов), ссылка на схему.
+- `docs/DATASETS.md`, `docs/MARKER_BASES.md`, `docs/IMPORT_EXPORT.md`,
+  `docs/TROUBLESHOOTING.md` — новые разделы про синхронизацию.
+- `docs/diagrams/data-separation-and-sync.svg` — новая схема.
+- `AGENTS.md` — обязательное правило о разделении данных и защите от удаления.
+
 ## 2027-01-01 — Автоанализ, ручная корректировка и сохранение фрагментов
 
 ### Что сделано

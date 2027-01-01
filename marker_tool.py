@@ -53,6 +53,9 @@ CUSTOM_VERDICTS_FILE = MARKERS_DIR / "custom_verdicts.json"
 # Пути относительные (внутри data/), активные ID хранятся в settings.json.
 DATASETS_DIR = DATA_DIR / "datasets"
 MARKER_BASES_DIR = DATA_DIR / "marker_bases"
+# Обучающие данные и резервные копии — отдельно от текстов и баз фрагментов.
+TRAINING_DIR = DATA_DIR / "training"
+BACKUPS_DIR = DATA_DIR / "backups"
 
 DEFAULT_DATASET_DIR = r"C:\dev\datasets"
 
@@ -193,6 +196,10 @@ def ensure_dirs():
     for d in VERDICT_DIRS.values():
         d.mkdir(parents=True, exist_ok=True)
     MARKS_DIR.mkdir(parents=True, exist_ok=True)
+    for sub in ("exports", "prepared", "reports"):
+        (TRAINING_DIR / sub).mkdir(parents=True, exist_ok=True)
+    for sub in ("datasets", "marker_bases", "training"):
+        (BACKUPS_DIR / sub).mkdir(parents=True, exist_ok=True)
 
 
 def migrate_legacy_folders():
@@ -2114,6 +2121,19 @@ class App:
         if _auto_mode not in AUTO_MODES:
             _auto_mode = AUTO_MODE_NEW
         self.var_auto_mode = tk.StringVar(value=_auto_mode)
+        # Разделение данных и синхронизация (ТЗ 11): проверка изменений при
+        # запуске (по умолчанию ВКЛ), авто-переиндексация после синхронизации
+        # (по умолчанию ВЫКЛ — тяжёлая операция только по настройке), состояние
+        # активной базы фрагментов и подпись последнего показанного уведомления.
+        self.var_check_changes_on_start = tk.BooleanVar(
+            value=bool(st.get("check_changes_on_start", True)))
+        self.var_auto_reindex = tk.BooleanVar(
+            value=bool(st.get("auto_reindex_after_sync", False)))
+        self.var_base_enabled = tk.BooleanVar(
+            value=bool(st.get("marker_base_enabled", True)))
+        self._sync_notice_seen = str(st.get("sync_notice_seen") or "")
+        self._sync_report = None
+        self._sync_busy = False
         # Подсказки интерфейса (tooltip при наведении). По умолчанию ВКЛ.
         self.var_show_tooltips = tk.BooleanVar(
             value=bool(st.get("show_tooltips", True)))
@@ -2255,6 +2275,12 @@ class App:
         if self.tray_available and self.var_tray.get():
             self._setup_tray()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # Проверка изменений в подключённых источниках при запуске (ТЗ 11):
+        # быстрый scan без изменения данных, окно — только если есть изменения.
+        try:
+            self._sync_start_after = self.root.after(900, self._sync_check_on_start)
+        except Exception:
+            self._sync_start_after = None
 
     # --- база маркеров и датасеты: инициализация -------------------------
 
@@ -2346,6 +2372,10 @@ class App:
             "tray": bool(self.var_tray.get()),
             "auto_add_fragments": bool(self.var_auto_add_fragments.get()),
             "autoanalysis_mode": self.var_auto_mode.get(),
+            "check_changes_on_start": bool(self.var_check_changes_on_start.get()),
+            "auto_reindex_after_sync": bool(self.var_auto_reindex.get()),
+            "marker_base_enabled": bool(self.var_base_enabled.get()),
+            "sync_notice_seen": self._sync_notice_seen,
             "show_tooltips": bool(self.var_show_tooltips.get()),
             "custom_verdicts": self.custom_verdicts,
             "last_title": self.last_title,
@@ -4535,6 +4565,8 @@ class App:
             self._reports_fill()
             try:
                 self._mb_refresh_all()
+                self._data_refresh()
+                self._sync_check_on_base_open()
             except Exception:
                 pass
             return
@@ -4559,16 +4591,24 @@ class App:
         self.base_nb.add(files_tab, text="Файлы")
         reports_tab = tk.Frame(self.base_nb)
         self.base_nb.add(reports_tab, text="Отчёты")
+        data_tab = tk.Frame(self.base_nb)
+        self.base_nb.add(data_tab, text="Данные")
         try:
             self._build_tab_datasets(datasets_tab)
+            self._build_tab_data(data_tab)
             self._build_tab_markers(markers_tab)
             self._mb_fill_datasets()
             self._mb_fill_base_box()
             self._mb_fill_categories()
             self._mb_fill_fragments()
+            self._data_refresh()
         except Exception as exc:
             if not getattr(self, "_mb_init_error", None):
                 self._mb_init_error = "вкладки Базы: %s" % exc
+        try:
+            self._sync_check_on_base_open()
+        except Exception:
+            pass
 
         # --- строка поиска (подстрока в тексте файла, регистронезависимо)
         srow = tk.Frame(files_tab)
@@ -7900,6 +7940,1075 @@ class App:
             except Exception:
                 pass
         self._quit_app()
+
+    # ============================================ ПОДКЛЮЧЁННЫЕ ДАННЫЕ (ТЗ 11)
+
+    DATA_HELP_TEXT = (
+        "1. Папка с произведениями подключается в разделе «Датасеты текстов».\n"
+        "2. Папка со словами и фразами подключается в разделе «Базы фрагментов».\n"
+        "3. Файлы JSONL/CSV с разметкой подключаются в разделе «Обучающие данные» "
+        "или через импорт.\n"
+        "4. После добавления файлов нажмите «Проверить изменения», затем "
+        "«Синхронизировать».\n"
+        "5. После синхронизации при необходимости нажмите «Обновить индекс».")
+
+    def _build_tab_data(self, parent):
+        """Вкладка «Данные» окна «База»: раздел «Подключённые данные» с тремя
+        независимыми блоками — датасеты текстов, базы фрагментов, обучающие
+        данные — плюс мини-инструкция и резервные копии."""
+        self.data_tab = parent
+        top = tk.Frame(parent)
+        top.pack(fill="x", padx=6, pady=(6, 2))
+        tk.Label(top, text="Подключённые данные",
+                 font=("", 12, "bold")).pack(side="left")
+        self.data_status = tk.Label(top, text="", anchor="w")
+        self.data_status.pack(side="left", padx=10)
+        srow = tk.Frame(parent)
+        srow.pack(fill="x", padx=6, pady=2)
+        for txt, cmd, tip in (
+            ("Проверить изменения сейчас", self._data_check_now,
+             "Быстрое сканирование подключённых папок без изменения данных."),
+            ("Синхронизировать", self._data_sync_all,
+             "Синхронизировать всё: сначала предпросмотр, потом подтверждение."),
+            ("Синхронизировать тексты", self._data_sync_texts,
+             "Предпросмотр и применение изменений в папках текстов."),
+            ("Синхронизировать базы фрагментов", self._data_sync_base,
+             "Предпросмотр и применение изменений в файлах фрагментов."),
+            ("Синхронизировать всё", self._data_sync_all,
+             "Тексты + фрагменты + обучающие файлы."),
+            ("Обновить индекс", self._mb_rebuild_index,
+             "Пересобрать индекс вхождений по включённым источникам."),
+        ):
+            b = tk.Button(srow, text=txt, command=cmd)
+            b.pack(side="left", padx=2)
+            add_tooltip(b, tip)
+
+        # ---------------- блок 1: датасеты текстов
+        tbox = tk.LabelFrame(parent, text="Датасеты текстов")
+        tbox.pack(fill="x", padx=6, pady=3)
+        tk.Label(tbox, justify="left", anchor="w", wraplength=960,
+                 text="Здесь подключаются папки и файлы с произведениями: "
+                      "ИИ-тексты, человеческие тексты, тексты на разбор и "
+                      "другие корпуса.").pack(fill="x", padx=4, pady=(2, 0))
+        self.data_src_text = tk.Text(tbox, height=6, wrap="word")
+        self.data_src_text.pack(fill="x", padx=4, pady=2)
+        self.data_src_text.configure(state="disabled")
+        tgrid = tk.Frame(tbox)
+        tgrid.pack(fill="x", padx=4, pady=(0, 4))
+        self._data_grid(tgrid, (
+            ("Создать датасет", self._data_create_dataset,
+             "Создать новый датасет текстов (папка data/datasets/<id>)."),
+            ("Подключить датасет", self._data_connect_dataset,
+             "Подключить существующую папку как датасет текстов."),
+            ("Добавить папку с текстами", self._data_add_text_folder,
+             "Подключить папку с .txt как источник текстов. Содержимое в базу "
+             "фрагментов не попадает."),
+            ("Добавить файлы", self._data_add_files,
+             "Подключить отдельные файлы (txt/jsonl/csv/sqlite) как источники."),
+            ("Синхронизировать тексты", self._data_sync_texts,
+             "Проверить и синхронизировать папки текстов (с предпросмотром)."),
+            ("Отключить источник", lambda: self._data_toggle_source(False),
+             "Отключить источник: файлы остаются на диске, но не участвуют в "
+             "статистике и автоанализе."),
+            ("Подключить источник", lambda: self._data_toggle_source(True),
+             "Включить источник обратно."),
+            ("Открыть папку", self._data_open_source_folder,
+             "Открыть папку выбранного источника в проводнике."),
+            ("Удалить подключение", self._data_remove_source,
+             "Убрать подключение источника. Файлы на диске НЕ удаляются."),
+            ("Удалить с диска окончательно", self._data_hard_delete_selected,
+             "Физическое удаление папки источника. Требует двойного "
+             "подтверждения и ввода слова УДАЛИТЬ НАВСЕГДА."),
+        ))
+
+        # ---------------- блок 2: базы фрагментов
+        bbox = tk.LabelFrame(parent, text="Базы фрагментов и маркеров")
+        bbox.pack(fill="x", padx=6, pady=3)
+        tk.Label(bbox, justify="left", anchor="w", wraplength=960,
+                 text="Здесь подключаются слова, фразы и фрагменты, по которым "
+                      "выполняется ручная разметка и автоанализ.").pack(
+            fill="x", padx=4, pady=(2, 0))
+        self.data_base_text = tk.Text(bbox, height=5, wrap="word")
+        self.data_base_text.pack(fill="x", padx=4, pady=2)
+        self.data_base_text.configure(state="disabled")
+        bgrid = tk.Frame(bbox)
+        bgrid.pack(fill="x", padx=4, pady=(0, 4))
+        self._data_grid(bgrid, (
+            ("Создать базу фрагментов", self._data_create_base,
+             "Создать новую базу фрагментов (data/marker_bases/<id>)."),
+            ("Подключить существующую базу", self._data_connect_base,
+             "Подключить существующую базу фрагментов (папку с base.json)."),
+            ("Добавить категорию", self._data_add_category,
+             "Создать новую категорию в активной базе фрагментов."),
+            ("Импортировать файл фрагментов", self._data_import_fragment_file,
+             "Импорт txt/csv/jsonl с фрагментами: сначала предпросмотр "
+             "дубликатов, потом подтверждение."),
+            ("Синхронизировать базу", self._data_sync_base,
+             "Проверить файлы фрагментов и показать новые строки и дубликаты."),
+            ("Отключить базу", lambda: self._data_toggle_base(False),
+             "Отключить активную базу фрагментов: файлы остаются, база не "
+             "используется автоанализом."),
+            ("Подключить базу", lambda: self._data_toggle_base(True),
+             "Включить активную базу фрагментов обратно."),
+            ("Открыть папку", self._data_open_base_folder,
+             "Открыть папку активной базы фрагментов в проводнике."),
+            ("Экспортировать базу", self._data_export_base,
+             "Выгрузить фрагменты базы в JSONL."),
+        ))
+
+        # ---------------- блок 3: обучающие данные
+        trbox = tk.LabelFrame(parent, text="Обучающие данные")
+        trbox.pack(fill="x", padx=6, pady=3)
+        tk.Label(trbox, justify="left", anchor="w", wraplength=960,
+                 text="Здесь находятся экспортированные JSONL/CSV-файлы для "
+                      "последующего обучения или анализа. Эти файлы не заменяют "
+                      "рабочую базу маркеров и не изменяют исходные тексты "
+                      "автоматически.").pack(fill="x", padx=4, pady=(2, 0))
+        self.data_train_text = tk.Text(trbox, height=4, wrap="word")
+        self.data_train_text.pack(fill="x", padx=4, pady=2)
+        self.data_train_text.configure(state="disabled")
+        trgrid = tk.Frame(trbox)
+        trgrid.pack(fill="x", padx=4, pady=(0, 4))
+        self._data_grid(trgrid, (
+            ("Открыть папку экспортов", self._data_open_training_folder,
+             "Открыть data/training/exports в проводнике."),
+            ("Создать обучающий экспорт", self._data_create_training_export,
+             "Собрать обучающий экспорт из датасета и разметки в "
+             "data/training/exports."),
+            ("Импортировать подготовленные данные",
+             self._data_import_prepared,
+             "Подключить JSONL/CSV как файловый источник текстов."),
+            ("Показать последний экспорт", self._data_show_last_export,
+             "Показать сведения о последнем обучающем экспорте."),
+            ("Открыть отчёт", self._data_open_training_report,
+             "Открыть папку data/training/reports."),
+        ))
+
+        # ---------------- мини-инструкция
+        hbox = tk.LabelFrame(parent, text="Как подключить данные")
+        hbox.pack(fill="x", padx=6, pady=3)
+        self.data_help_text = tk.Label(hbox, justify="left", anchor="w",
+                                       text=self.DATA_HELP_TEXT)
+        self.data_help_text.pack(fill="x", padx=4, pady=2)
+        hgrid = tk.Frame(hbox)
+        hgrid.pack(fill="x", padx=4, pady=(0, 4))
+        self._data_grid(hgrid, (
+            ("Показать инструкцию", self._data_show_instruction,
+             "Показать инструкцию по подключению данных."),
+            ("Открыть FAQ", lambda: self._open_docs("FAQ.md"),
+             "Открыть FAQ со разделом про разделение данных."),
+            ("Открыть папку датасетов", self._data_open_datasets_folder,
+             "Открыть data/datasets в проводнике."),
+            ("Открыть папку баз фрагментов", self._data_open_bases_folder,
+             "Открыть data/marker_bases в проводнике."),
+            ("Открыть папку обучающих экспортов", self._data_open_training_folder,
+             "Открыть data/training/exports в проводнике."),
+        ))
+
+        # ---------------- резервные копии
+        rbox = tk.LabelFrame(parent, text="Резервные копии")
+        rbox.pack(fill="x", padx=6, pady=3)
+        self.data_backup_text = tk.Label(rbox, justify="left", anchor="w",
+                                         text="")
+        self.data_backup_text.pack(fill="x", padx=4, pady=2)
+        rgrid = tk.Frame(rbox)
+        rgrid.pack(fill="x", padx=4, pady=(0, 4))
+        self._data_grid(rgrid, (
+            ("Создать резервную копию сейчас", self._data_backup_now,
+             "Скопировать датасеты, базы фрагментов и обучение в data/backups."),
+            ("Открыть резервные копии", self._data_open_backups,
+             "Открыть папку data/backups в проводнике."),
+            ("Восстановить из резервной копии", self._data_restore_backup,
+             "Восстановить файлы из выбранной резервной копии (manifest.json)."),
+        ))
+
+        self._data_refresh()
+
+    def _all_data_button_labels(self):
+        """Подписи всех кнопок вкладки «Данные» (для тестов и подсказок)."""
+        out = []
+        tab = getattr(self, "data_tab", None)
+        if tab is None:
+            return out
+        stack = [tab]
+        while stack:
+            w = stack.pop()
+            try:
+                children = list(w.winfo_children())
+            except Exception:
+                continue
+            for ch in children:
+                try:
+                    if ch.winfo_class() == "Button":
+                        out.append(ch.cget("text"))
+                except Exception:
+                    pass
+                stack.append(ch)
+        return out
+
+    def _data_grid(self, parent, items, ncols=3):
+        """Сетка кнопок одинаковой ширины (как на вкладке «Датасеты»)."""
+        for c in range(ncols):
+            parent.grid_columnconfigure(c, weight=1, uniform="databtn")
+        for i, (txt, cmd, tip) in enumerate(items):
+            b = tk.Button(parent, text=txt, command=cmd, width=28)
+            b.grid(row=i // ncols, column=i % ncols, sticky="ew",
+                   padx=2, pady=1)
+            if tip:
+                add_tooltip(b, tip)
+
+    def _data_set_text(self, widget, text):
+        try:
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
+            widget.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _data_set_status(self, text):
+        try:
+            if self.data_status is not None:
+                self.data_status.config(text=text)
+        except Exception:
+            pass
+
+    def _data_source_has_changes(self, source_id):
+        rep = getattr(self, "_sync_report", None) or {}
+        for s in (rep.get("texts", {}) or {}).get("sources", []):
+            if s.get("source_id") == source_id:
+                return bool(s.get("has_changes"))
+        return False
+
+    def _data_refresh(self):
+        """Заполнить три блока вкладки «Данные»: индикаторы источников,
+        состояние базы фрагментов, обучающие экспорты, резервные копии."""
+        # --- датасеты текстов
+        lines = []
+        if self.mb_dataset is None:
+            lines.append("Активный датасет не выбран. Нажмите «Создать датасет» "
+                         "или «Подключить датасет».")
+        else:
+            lines.append("Датасет: %s" % self.mb_dataset.meta.get("name", "?"))
+            srcs = self.mb_dataset.sources()
+            if not srcs:
+                lines.append("Источники не подключены.")
+            for s in srcs:
+                st = mb.source_status(s, self._data_source_has_changes(s.get("id")))
+                try:
+                    n = len(self.mb_dataset.texts(source_ids=[s.get("id")]))
+                except Exception:
+                    n = 0
+                lines.append("%s %s" % (st["text"], s.get("name", "?")))
+                lines.append("   Путь: %s" % s.get("path", ""))
+                lines.append("   Файлов: %d" % n)
+        self._data_set_text(self.data_src_text, "\n".join(lines))
+
+        # --- базы фрагментов
+        blines = []
+        if self.mb_base is None:
+            blines.append("Активная база фрагментов не подключена.")
+        else:
+            cats = self.mb_base.categories()
+            n_frag = 0
+            for c in cats:
+                n_frag += len(self.mb_base.fragments(c["id"]))
+            enabled = bool(self.var_base_enabled.get())
+            blines.append("%s %s" % ("🟢 Включена" if enabled else "🔴 Отключена",
+                                     self.mb_base.meta.get("name", "?")))
+            blines.append("   Путь: %s" % self.mb_base.root_dir)
+            blines.append("   Категорий: %d · Фрагментов: %d" % (len(cats), n_frag))
+            frep = (getattr(self, "_sync_report", None) or {}).get("fragments", {})
+            if frep.get("new") or frep.get("duplicates"):
+                blines.append("   Новых после проверки: %d · Дубликатов: %d" % (
+                    frep.get("new", 0), frep.get("duplicates", 0)))
+        self._data_set_text(self.data_base_text, "\n".join(blines))
+
+        # --- обучающие данные
+        try:
+            exps = mb.training_exports(TRAINING_DIR)
+        except Exception:
+            exps = []
+        tlines = ["Папка обучающих экспортов: %s" % TRAINING_DIR]
+        if not exps:
+            tlines.append("Экспортов пока нет.")
+        else:
+            last = exps[-1]
+            tlines.append("Экспортов: %d · Последний: %s" % (len(exps), last["name"]))
+        self._data_set_text(self.data_train_text, "\n".join(tlines))
+
+        # --- резервные копии
+        try:
+            bks = mb.list_backups(BACKUPS_DIR)
+        except Exception:
+            bks = []
+        if bks:
+            self.data_backup_text.config(
+                text="Резервных копий: %d · Последняя: %s (%s)" % (
+                    len(bks), bks[0]["name"], bks[0].get("operation", "")))
+        else:
+            self.data_backup_text.config(text="Резервных копий пока нет.")
+
+    # --- построение отчёта и предпросмотр синхронизации
+
+    def _data_build_report(self, scope="all"):
+        """Отчёт синхронизации (только чтение, данные не меняются)."""
+        ds = self.mb_dataset if scope in ("all", "texts") else None
+        base = self.mb_base if scope in ("all", "fragments") else None
+        rep = mb.build_sync_report(ds, base, TRAINING_DIR if scope == "all" else None)
+        return rep
+
+    def _sync_changes_count(self, report):
+        t = report.get("texts", {})
+        f = report.get("fragments", {})
+        tr = report.get("training", {})
+        return (t.get("new", 0) + t.get("modified", 0) + t.get("missing", 0)
+                + len(t.get("duplicates", [])) + f.get("new", 0)
+                + f.get("duplicates", 0) + len(tr.get("new", []))
+                + len(tr.get("modified", [])))
+
+    def _data_check_now(self):
+        """Кнопка «Проверить изменения сейчас»: сканирование без изменений."""
+        self._data_set_status("Проверка источников...")
+        try:
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        rep = self._data_build_report("all")
+        self._sync_report = rep
+        n = self._sync_changes_count(rep)
+        self._data_refresh()
+        if n:
+            self._data_set_status("Найдено изменений: %d · Готово к синхронизации." % n)
+        else:
+            self._data_set_status("Изменений не найдено.")
+        return rep
+
+    def _data_sync_all(self):
+        return self._data_sync("all")
+
+    def _data_sync_texts(self):
+        return self._data_sync("texts")
+
+    def _data_sync_base(self):
+        return self._data_sync("fragments")
+
+    def _data_sync(self, scope="all"):
+        """Синхронизация: сначала предпросмотр, применение — по кнопке."""
+        if getattr(self, "_sync_busy", False):
+            self._flash_status("Синхронизация уже выполняется.")
+            return None
+        self._sync_busy = True
+        try:
+            rep = self._data_build_report(scope)
+            self._sync_report = rep
+            n = self._sync_changes_count(rep)
+            self._data_refresh()
+            self._data_set_status("Найдено изменений: %d" % n)
+            if not rep.get("has_changes"):
+                self._data_set_status("Изменений не найдено.")
+                return rep
+            self._show_sync_preview(rep, scope)
+            return rep
+        finally:
+            self._sync_busy = False
+
+    def _show_sync_preview(self, report, scope="all"):
+        """Окно предварительного просмотра синхронизации (ТЗ раздел 5)."""
+        win = tk.Toplevel(self.root)
+        win.title("Синхронизация — предварительный просмотр")
+        win.geometry("640x520")
+        self.sync_preview_win = win
+        activate_window(win, self.root)
+        txt = tk.Text(win, wrap="word", height=18)
+        txt.pack(fill="both", expand=True, padx=8, pady=(8, 4))
+        txt.insert("1.0", mb.format_sync_report(report))
+        txt.configure(state="disabled")
+
+        details = []
+        for s in (report.get("texts", {}) or {}).get("sources", []):
+            if s.get("new") or s.get("modified") or s.get("missing"):
+                details.append("%s: новых %d, изменённых %d, удалённых %d" % (
+                    s.get("source_name") or s.get("source_id"),
+                    len(s.get("new", [])), len(s.get("modified", [])),
+                    len(s.get("missing", []))))
+        for d in (report.get("texts", {}) or {}).get("duplicates", []):
+            details.append("Дубликат (%s): %s ↔ %s" % (d.get("kind"), d.get("a"), d.get("b")))
+        for f in (report.get("fragments", {}) or {}).get("files", []):
+            if f.get("new") or f.get("duplicates"):
+                details.append("Фрагменты [%s]: новых %d, уже есть %d, дубликатов %d" % (
+                    f.get("category_name"), f.get("new", 0), f.get("existing", 0),
+                    f.get("duplicates", 0)))
+        if details:
+            txt.configure(state="normal")
+            txt.insert("end", "\n\nПодробности:\n" + "\n".join(details))
+            txt.configure(state="disabled")
+
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=(0, 8))
+        for label, cb in (
+            ("Применить все изменения",
+             lambda: self._sync_apply_from_preview(win, report, scope, False)),
+            ("Применить только новые",
+             lambda: self._sync_apply_from_preview(win, report, scope, True)),
+            ("Открыть список", lambda: self._data_show_list_window(report)),
+            ("Пропустить", win.destroy),
+            ("Отмена", win.destroy),
+        ):
+            b = tk.Button(row, text=label, command=cb)
+            b.pack(side="left", padx=2)
+        return win
+
+    def _sync_apply_from_preview(self, win, report, scope, only_new):
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        return self._apply_sync_report(report, only_new=only_new, scope=scope)
+
+    def _data_show_list_window(self, report):
+        """Список изменений текстом (для кнопки «Открыть список»)."""
+        win = tk.Toplevel(self.root)
+        win.title("Список изменений")
+        win.geometry("600x420")
+        self.sync_list_win = win
+        t = tk.Text(win, wrap="word")
+        t.pack(fill="both", expand=True, padx=8, pady=8)
+        lines = []
+        for s in (report.get("texts", {}) or {}).get("sources", []):
+            for rec in s.get("new", []):
+                lines.append("+ %s (%s)" % (rec.get("relative_path"), s.get("source_name")))
+            for rec in s.get("modified", []):
+                lines.append("~ %s (%s)" % (rec.get("relative_path"), s.get("source_name")))
+            for rec in s.get("missing", []):
+                lines.append("- %s (недоступен, не удаляется)" % rec.get("relative_path"))
+        for d in (report.get("texts", {}) or {}).get("duplicates", []):
+            lines.append("дубликат (%s): %s ↔ %s" % (d.get("kind"), d.get("a"), d.get("b")))
+        for f in (report.get("fragments", {}) or {}).get("files", []):
+            for v in f.get("plan", {}).get("new", []):
+                lines.append("+ [%s] %s" % (f.get("category_name"), v))
+            for v in f.get("plan", {}).get("duplicates_inside", []):
+                lines.append("дубликат в файле [%s]: %s" % (f.get("category_name"), v))
+        if not lines:
+            lines = ["Изменений нет."]
+        t.insert("1.0", "\n".join(lines))
+        t.configure(state="disabled")
+        return win
+
+    def _apply_sync_report(self, report, only_new=False, scope="all"):
+        """Применить изменения по подтверждённому отчёту. Файлы пользователя
+        не удаляются и не переписываются; меняется только служебный индекс,
+        в базу добавляются только новые фрагменты."""
+        result = {"texts_indexed": 0, "fragments_added": 0, "training": False,
+                  "duplicates_cleaned": 0, "messages": []}
+        if scope in ("all", "texts") and self.mb_dataset is not None:
+            try:
+                result["texts_indexed"] = mb.apply_dataset_scan(
+                    self.mb_dataset, report.get("texts", {}))
+            except Exception as exc:
+                result["messages"].append("индекс текстов: %s" % exc)
+        if scope in ("all", "fragments") and self.mb_base is not None:
+            for f in (report.get("fragments", {}) or {}).get("files", []):
+                plan = f.get("plan") or {}
+                if not plan.get("ok") or not plan.get("new"):
+                    continue
+                try:
+                    r = mb.apply_fragment_plan(self.mb_base, f["category_id"],
+                                               plan, source="sync")
+                    result["fragments_added"] += r.get("added", 0)
+                except Exception as exc:
+                    result["messages"].append("фрагменты: %s" % exc)
+            if result["fragments_added"]:
+                self._mb_after_fragment_saved()
+        if scope == "all":
+            try:
+                mb.apply_training_scan(report.get("training", {}))
+                result["training"] = True
+            except Exception:
+                pass
+        # индекс вхождений: автоматическая переиндексация — только по настройке
+        try:
+            if self.var_auto_reindex.get() and self.mb_base is not None:
+                self._mb_rebuild_index()
+            elif result["fragments_added"]:
+                self._mb_mark_index_dirty()
+        except Exception:
+            pass
+        try:
+            self._mb_fill_datasets()
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
+            self._mb_src_fill()
+        except Exception:
+            pass
+        self._data_refresh()
+        self._update_counters()
+        self._data_set_status("Синхронизация завершена: фрагментов добавлено %d."
+                              % result["fragments_added"])
+        self._flash_status("Синхронизация завершена: фрагментов добавлено %d."
+                           % result["fragments_added"])
+        return result
+
+    # --- уведомления об изменениях (старт программы и вкладка «База»)
+
+    def _sync_notice_text(self, report):
+        lines = ["В подключённых источниках найдены изменения:", ""]
+        for s in (report.get("texts", {}) or {}).get("sources", []):
+            n_new = len(s.get("new", []))
+            n_mod = len(s.get("modified", []))
+            if not n_new and not n_mod:
+                continue
+            lines.append("%s:" % (s.get("source_name") or s.get("source_id")))
+            if n_new:
+                lines.append("+%d новых файлов" % n_new)
+            if n_mod:
+                lines.append("~%d изменённых файлов" % n_mod)
+            lines.append("")
+        frep = report.get("fragments", {}) or {}
+        if frep.get("new") or frep.get("duplicates"):
+            name = (self.mb_base.meta.get("name") if self.mb_base else "База")
+            lines.append("База «%s»:" % name)
+            lines.append("+%d новых фрагментов" % frep.get("new", 0))
+            if frep.get("duplicates"):
+                lines.append("%d возможных дубликатов" % frep.get("duplicates"))
+            lines.append("")
+        if (report.get("texts", {}) or {}).get("duplicates"):
+            lines.append("Возможных дубликатов текстов: %d" % len(
+                report["texts"]["duplicates"]))
+            lines.append("")
+        lines.append("Синхронизировать сейчас?")
+        return "\n".join(lines)
+
+    def _sync_notice_signature(self, report):
+        """Подпись состояния изменений: одно и то же уведомление не
+        показывается повторно, пока не появятся новые изменения."""
+        t = report.get("texts", {}) or {}
+        f = report.get("fragments", {}) or {}
+        tr = report.get("training", {}) or {}
+        parts = [str(t.get("new", 0)), str(t.get("modified", 0)),
+                 str(t.get("missing", 0)), str(len(t.get("duplicates", []))),
+                 str(f.get("new", 0)), str(f.get("duplicates", 0)),
+                 str(len(tr.get("new", [])))]
+        return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def _sync_check(self, trigger="start"):
+        """Проверка изменений при старте/открытии вкладки «База». Возвращает
+        (report, окно уведомления или None)."""
+        rep = self._data_build_report("all")
+        self._sync_report = rep
+        if not rep.get("has_changes"):
+            return rep, None
+        sig = self._sync_notice_signature(rep)
+        if trigger == "base" and sig == getattr(self, "_sync_notice_seen", ""):
+            return rep, None
+        win = self._sync_notice_window(rep, trigger)
+        return rep, win
+
+    def _sync_notice_window(self, report, trigger="start"):
+        win = tk.Toplevel(self.root)
+        win.title("Изменения в подключённых источниках")
+        win.geometry("560x360")
+        self.sync_notice_win = win
+        activate_window(win, self.root)
+        txt = tk.Text(win, wrap="word", height=12)
+        txt.pack(fill="both", expand=True, padx=8, pady=(8, 4))
+        txt.insert("1.0", self._sync_notice_text(report))
+        txt.configure(state="disabled")
+
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=(0, 8))
+
+        def _sync_now():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._data_sync("all")
+
+        def _later():
+            self._sync_notice_seen = self._sync_notice_signature(report)
+            self._save_settings()
+            win.destroy()
+
+        def _show_changes():
+            self._data_show_list_window(report)
+
+        def _mute():
+            self._sync_notice_seen = self._sync_notice_signature(report)
+            self._save_settings()
+            win.destroy()
+
+        for label, cb in (
+            ("Синхронизировать", _sync_now),
+            ("Позже", _later),
+            ("Показать изменения", _show_changes),
+            ("Не показывать до следующего запуска", _mute),
+        ):
+            b = tk.Button(row, text=label, command=cb)
+            b.pack(side="left", padx=2)
+        return win
+
+    def _sync_check_on_start(self):
+        """Проверка изменений при запуске программы (настройка
+        «Проверять изменения при запуске», по умолчанию включена)."""
+        try:
+            if not self.var_check_changes_on_start.get():
+                return None
+            # окно скрыто/свёрнуто — не показываем уведомление поверх
+            if not self.root.winfo_viewable():
+                return None
+        except Exception:
+            return None
+        try:
+            rep, win = self._sync_check("start")
+            if win is not None:
+                self._flash_status("Найдены изменения в подключённых источниках.")
+            return rep
+        except Exception:
+            return None
+
+    def _sync_check_on_base_open(self):
+        """Проверка изменений при открытии вкладки «База»: не блокирует
+        интерфейс, статус «Проверка источников...»."""
+        self._data_set_status("Проверка источников...")
+
+        def _run():
+            try:
+                rep, win = self._sync_check("base")
+                n = self._sync_changes_count(rep) if rep else 0
+                self._data_refresh()
+                self._data_set_status(
+                    ("Найдено изменений: %d · Готово к синхронизации." % n)
+                    if n else "Изменений не найдено.")
+            except Exception:
+                pass
+
+        try:
+            self.root.after(120, _run)
+        except Exception:
+            _run()
+
+    # --- кнопки блока «Датасеты текстов»
+
+    def _data_create_dataset(self):
+        self._mb_create_dataset()
+        self._data_refresh()
+
+    def _data_connect_dataset(self):
+        self._import_dataset()
+        self._data_refresh()
+
+    def _data_add_text_folder(self):
+        self._mb_src_add_folder()
+        self._data_refresh()
+
+    def _data_add_files(self):
+        self._mb_src_add_files()
+        self._data_refresh()
+
+    def _data_toggle_source(self, enabled):
+        if self.mb_dataset is None:
+            messagebox.showinfo("Источники", "Сначала выберите датасет.",
+                                parent=self.root)
+            return None
+        src = self._mb_src_by_sel()
+        if src is None:
+            srcs = self.mb_dataset.sources()
+            src = srcs[0] if srcs else None
+        if src is None:
+            return None
+        try:
+            self.mb_dataset.set_source_enabled(src.get("id"), bool(enabled))
+            self._mb_mark_index_dirty()
+            self._mb_src_fill()
+            self._data_refresh()
+            self._flash_status("Источник %s: %s" % (
+                src.get("name"),
+                "включён" if enabled else "отключён (файлы на диске сохранены)"))
+            return True
+        except Exception as exc:
+            messagebox.showerror("Источник", str(exc), parent=self.root)
+            return False
+
+    def _data_open_source_folder(self):
+        self._mb_src_open_folder()
+
+    def _data_remove_source(self):
+        self._mb_src_remove()
+        self._data_refresh()
+
+    def _data_hard_delete_selected(self):
+        """Физическое удаление папки выбранного источника: двойное
+        подтверждение + слово УДАЛИТЬ НАВСЕГДА + резервная копия."""
+        src = self._mb_src_by_sel()
+        if src is None:
+            messagebox.showinfo("Удаление", "Выберите источник в списке.",
+                                parent=self.root)
+            return {"deleted": False, "reason": "no_selection"}
+        path = str(src.get("path") or "")
+        res = self._confirm_hard_delete(path)
+        if res.get("deleted") and self.mb_dataset is not None:
+            self.mb_dataset.remove_source(src.get("id"))
+            self._data_refresh()
+        return res
+
+    def _confirm_hard_delete(self, path):
+        """Двойное подтверждение физического удаления пользовательских
+        данных (ТЗ раздел 11). Без ввода слова «УДАЛИТЬ НАВСЕГДА» ничего не
+        удаляется."""
+        info = mb.delete_target_info(path)
+        if not info.get("exists"):
+            messagebox.showinfo("Удаление", "Путь не найден:\n%s" % path,
+                                parent=self.root)
+            return {"deleted": False, "reason": "not_found", "path": path}
+        text = ("Удалить с диска окончательно?\n\n"
+                "Категория операции: физическое удаление (%s)\n"
+                "Путь: %s\nФайлов: %d\nРазмер: %d байт\n\n"
+                "Данные будут удалены безвозвратно." % (
+                    info.get("kind"), info.get("path"), info.get("files", 0),
+                    info.get("size", 0)))
+        if not messagebox.askyesno("Удалить с диска окончательно", text,
+                                   parent=self.root):
+            return {"deleted": False, "reason": "cancelled", "path": path}
+        # резервная копия перед удалением
+        backup_dir = ""
+        if messagebox.askyesno(
+                "Резервная копия",
+                "Создать резервную копию перед удалением?", parent=self.root):
+            try:
+                bk = mb.make_backup(BACKUPS_DIR, "physical_delete", [path],
+                                    note="перед физическим удалением")
+                backup_dir = bk.get("dir", "")
+            except Exception:
+                backup_dir = ""
+        word = simpledialog.askstring(
+            "Подтверждение удаления",
+            "Введите УДАЛИТЬ НАВСЕГДА для окончательного удаления:",
+            parent=self.root)
+        res = mb.physical_delete(path, word or "", True, True)
+        res["backup"] = backup_dir
+        if res.get("deleted"):
+            self._flash_status("Удалено с диска: %s" % path)
+        return res
+
+    # --- кнопки блока «Базы фрагментов»
+
+    def _data_create_base(self):
+        name = simpledialog.askstring("Новая база фрагментов", "Название:",
+                                      parent=self.root)
+        if not name or not name.strip():
+            return None
+        try:
+            slug = mb.slugify(name.strip(), prefix="base")
+            d = MARKER_BASES_DIR / slug
+            n = 2
+            while d.exists():
+                d = MARKER_BASES_DIR / ("%s-%d" % (slug, n))
+                n += 1
+            base = mb.MarkerBase.create(d, name=name.strip())
+            self.mb_base = base
+            self._save_settings()
+            self._mb_fill_base_box()
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
+            self._data_refresh()
+            self._flash_status("База фрагментов создана: %s" % name.strip())
+            return base
+        except Exception as exc:
+            messagebox.showerror("База фрагментов", str(exc), parent=self.root)
+            return None
+
+    def _data_connect_base(self):
+        self._mb_connect_base()
+        self._data_refresh()
+
+    def _data_add_category(self):
+        self._mb_new_category_base()
+        self._data_refresh()
+
+    def _data_toggle_base(self, enabled):
+        self.var_base_enabled.set(bool(enabled))
+        self._save_settings()
+        self._data_refresh()
+        self._flash_status("База фрагментов %s." % (
+            "включена" if enabled else "отключена (файлы сохранены)"))
+        return bool(enabled)
+
+    def _data_open_base_folder(self):
+        if self.mb_base is None:
+            messagebox.showinfo("База фрагментов", "База не подключена.",
+                                parent=self.root)
+            return None
+        try:
+            os.startfile(str(self.mb_base.root_dir))
+        except Exception as exc:
+            messagebox.showerror("База фрагментов", str(exc), parent=self.root)
+        return str(self.mb_base.root_dir)
+
+    def _data_export_base(self):
+        if self.mb_base is None:
+            return None
+        path = filedialog.asksaveasfilename(
+            title="Экспорт базы фрагментов", defaultextension=".jsonl",
+            initialdir=str(TRAINING_DIR / "exports"),
+            filetypes=[("JSONL", "*.jsonl"), ("Все файлы", "*.*")],
+            parent=self.root)
+        if not path:
+            return None
+        try:
+            n = self.mb_base.export_jsonl(path)
+            self._flash_status("База экспортирована: %d фрагментов." % n)
+            return n
+        except Exception as exc:
+            messagebox.showerror("База фрагментов", str(exc), parent=self.root)
+            return None
+
+    def _data_import_fragment_file(self):
+        """Импорт файла фрагментов: предпросмотр дубликатов, подтверждение,
+        очистка исходного файла только по отдельному согласию + бэкап."""
+        if self.mb_base is None:
+            messagebox.showinfo("Фрагменты", "Сначала подключите базу фрагментов.",
+                                parent=self.root)
+            return None
+        cats = [c for c in self.mb_base.categories() if not c.get("archived")]
+        if not cats:
+            messagebox.showinfo("Фрагменты", "В базе нет категорий.",
+                                parent=self.root)
+            return None
+        path = filedialog.askopenfilename(
+            title="Файл фрагментов",
+            filetypes=[("Фрагменты", "*.txt *.csv *.jsonl"),
+                       ("Все файлы", "*.*")], parent=self.root)
+        if not path:
+            return None
+        cat = cats[0]
+        return self._import_fragment_file_into(path, cat["id"])
+
+    def _import_fragment_file_into(self, path, cat_id):
+        plan = mb.fragment_plan(self.mb_base, cat_id, path)
+        if not plan.get("ok"):
+            messagebox.showerror("Фрагменты", plan.get("error", "Ошибка"),
+                                 parent=self.root)
+            return plan
+        cat = self.mb_base.get_category(cat_id) or {}
+        summary = ("Файл содержит: %d значений\n"
+                   "Новых фрагментов: %d\n"
+                   "Уже существующих: %d\n"
+                   "Дубликатов внутри файла: %d\n"
+                   "Пустых значений: %d\n"
+                   "Разделитель: %s" % (
+                       plan["total"], len(plan["new"]), len(plan["existing"]),
+                       len(plan["duplicates_inside"]), plan["empty"],
+                       plan["separator"]))
+        if plan.get("other_categories"):
+            lines = ["Фрагмент уже есть в другой категории:"]
+            for item in plan["other_categories"][:10]:
+                lines.append("«%s» — %s" % (item["text"],
+                                            ", ".join(item["categories"])))
+            lines.append("")
+            lines.append("Межкакатегорийные совпадения допустимы и не удаляются "
+                         "автоматически.")
+            summary += "\n\n" + "\n".join(lines)
+        if not messagebox.askyesno(
+                "Импорт фрагментов",
+                "%s\n\nДобавить новые фрагменты в категорию «%s»?" % (
+                    summary, cat.get("name", "?")), parent=self.root):
+            return {"added": 0, "skipped": 0, "cancelled": True,
+                    "duplicates": plan["duplicates_inside"]}
+        res = mb.apply_fragment_plan(self.mb_base, cat_id, plan, source="file")
+        self._mb_after_fragment_saved()
+        self._mb_fill_categories()
+        self._mb_fill_fragments()
+        self._data_refresh()
+        self._flash_status("Фрагменты импортированы: +%d (категория «%s»)." % (
+            res.get("added", 0), cat.get("name", "?")))
+        # дубликаты внутри файла — предложить очистку (только по согласию)
+        if plan.get("duplicates_inside"):
+            self._offer_fragment_file_cleanup(path, plan)
+        return res
+
+    def _offer_fragment_file_cleanup(self, path, plan):
+        """«Найдены дубликаты. Очистить исходный файл?» — только по
+        подтверждению, перед изменением создаётся резервная копия."""
+        choice = messagebox.askyesno(
+            "Дубликаты в файле",
+            "Найдены дубликаты. Очистить исходный файл?\n"
+            "Перед изменением будет создана резервная копия.\n\n"
+            "Файл: %s\nДубликатов: %d" % (path, len(plan["duplicates_inside"])),
+            parent=self.root)
+        if not choice:
+            return {"cleaned": False}
+        res = mb.cleanup_fragment_file(path, BACKUPS_DIR,
+                                       keep_values=plan["values"],
+                                       operation="cleanup_duplicates")
+        self._flash_status("Файл очищен от дубликатов, резервная копия: %s"
+                           % res.get("backup", ""))
+        self._data_refresh()
+        return res
+
+    # --- кнопки блока «Обучающие данные»
+
+    def _data_open_training_folder(self):
+        mb.ensure_training_dirs(TRAINING_DIR)
+        try:
+            os.startfile(str(TRAINING_DIR / "exports"))
+        except Exception as exc:
+            messagebox.showerror("Обучающие данные", str(exc), parent=self.root)
+        return str(TRAINING_DIR / "exports")
+
+    def _data_create_training_export(self):
+        """Обучающий экспорт в data/training/exports (отдельно от датасетов
+        и базы фрагментов)."""
+        if self.mb_dataset is None or self.mb_base is None:
+            messagebox.showinfo("Обучающий экспорт",
+                                "Нужны активный датасет и база фрагментов.",
+                                parent=self.root)
+            return None
+        mb.ensure_training_dirs(TRAINING_DIR)
+        records, report = mb.build_training_export(self.mb_dataset, self.mb_base)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d")
+        out_dir = TRAINING_DIR / "exports"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        jl = out_dir / ("export_%s.jsonl" % stamp)
+        cv = out_dir / ("export_%s.csv" % stamp)
+        try:
+            mb.export_training_jsonl(records, jl)
+            mb.export_training_csv(records, cv)
+        except Exception as exc:
+            messagebox.showerror("Обучающий экспорт", str(exc), parent=self.root)
+            return None
+        self._data_refresh()
+        self._flash_status("Обучающий экспорт создан: %s" % jl.name)
+        return {"jsonl": str(jl), "csv": str(cv), "report": report}
+
+    def _data_import_prepared(self):
+        paths = filedialog.askopenfilenames(
+            title="Подготовленные данные (JSONL/CSV)",
+            filetypes=[("JSONL/CSV", "*.jsonl *.csv"), ("Все файлы", "*.*")],
+            parent=self.root)
+        if not paths:
+            return None
+        if self.mb_dataset is None:
+            messagebox.showinfo("Обучающие данные", "Сначала выберите датасет.",
+                                parent=self.root)
+            return None
+        out = []
+        for p in paths:
+            kind = "jsonl" if p.lower().endswith(".jsonl") else "csv"
+            try:
+                src = self.mb_dataset.add_source(Path(p).name, p, kind=kind)
+                out.append(src)
+            except Exception as exc:
+                messagebox.showerror("Обучающие данные", str(exc),
+                                     parent=self.root)
+        self._data_refresh()
+        return out
+
+    def _data_show_last_export(self):
+        exps = mb.training_exports(TRAINING_DIR)
+        if not exps:
+            messagebox.showinfo("Обучающий экспорт", "Экспортов пока нет.",
+                                parent=self.root)
+            return None
+        last = exps[-1]
+        messagebox.showinfo(
+            "Последний обучающий экспорт",
+            "Файл: %s\nПуть: %s\nРазмер: %d байт" % (
+                last["name"], last["path"], last["size"]), parent=self.root)
+        return last
+
+    def _data_open_training_report(self):
+        mb.ensure_training_dirs(TRAINING_DIR)
+        try:
+            os.startfile(str(TRAINING_DIR / "reports"))
+        except Exception as exc:
+            messagebox.showerror("Обучающие данные", str(exc), parent=self.root)
+        return str(TRAINING_DIR / "reports")
+
+    # --- мини-инструкция и папки
+
+    def _data_show_instruction(self):
+        messagebox.showinfo("Как подключить данные", self.DATA_HELP_TEXT,
+                            parent=self.root)
+        return self.DATA_HELP_TEXT
+
+    def _data_open_datasets_folder(self):
+        DATASETS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(DATASETS_DIR))
+        except Exception as exc:
+            messagebox.showerror("Датасеты", str(exc), parent=self.root)
+        return str(DATASETS_DIR)
+
+    def _data_open_bases_folder(self):
+        MARKER_BASES_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(MARKER_BASES_DIR))
+        except Exception as exc:
+            messagebox.showerror("Базы фрагментов", str(exc), parent=self.root)
+        return str(MARKER_BASES_DIR)
+
+    # --- резервные копии
+
+    def _data_backup_now(self):
+        try:
+            bk = mb.make_backup(BACKUPS_DIR, "manual",
+                                [str(DATASETS_DIR), str(MARKER_BASES_DIR),
+                                 str(TRAINING_DIR)], note="ручная копия")
+            self._data_refresh()
+            self._flash_status("Резервная копия создана: %s" % bk.get("dir", ""))
+            return bk
+        except Exception as exc:
+            messagebox.showerror("Резервные копии", str(exc), parent=self.root)
+            return None
+
+    def _data_open_backups(self):
+        BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(BACKUPS_DIR))
+        except Exception as exc:
+            messagebox.showerror("Резервные копии", str(exc), parent=self.root)
+        return str(BACKUPS_DIR)
+
+    def _data_restore_backup(self):
+        backups = mb.list_backups(BACKUPS_DIR)
+        if not backups:
+            messagebox.showinfo("Резервные копии", "Резервных копий нет.",
+                                parent=self.root)
+            return None
+        win = tk.Toplevel(self.root)
+        win.title("Восстановить из резервной копии")
+        win.geometry("520x360")
+        self.backup_win = win
+        activate_window(win, self.root)
+        lb = tk.Listbox(win, exportselection=False)
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        for b in backups:
+            lb.insert("end", "%s — %s (%d файлов)" % (
+                b["name"], b.get("operation", ""), b.get("files", 0)))
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=(0, 8))
+
+        def _restore():
+            sel = lb.curselection()
+            if not sel:
+                return
+            b = backups[sel[0]]
+            if not messagebox.askyesno(
+                    "Восстановление",
+                    "Восстановить файлы из %s?\nСуществующие файлы будут "
+                    "перезаписаны." % b["name"], parent=self.root):
+                return
+            res = mb.restore_backup(b["dir"])
+            self._flash_status("Восстановлено файлов: %d" % res.get("restored", 0))
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        tk.Button(row, text="Восстановить", command=_restore).pack(side="left")
+        tk.Button(row, text="Отмена", command=win.destroy).pack(side="left", padx=4)
+        return win
 
 
 def main():

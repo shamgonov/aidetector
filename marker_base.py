@@ -1879,3 +1879,942 @@ def list_marker_bases(bases_dir):
             meta["_dir"] = str(d)
             out.append(meta)
     return out
+
+
+# ============================================ РАЗДЕЛЕНИЕ ДАННЫХ И СИНХРОНИЗАЦИЯ
+#
+# Три независимых типа данных (ТЗ «Разделение датасетов, баз фрагментов и
+# обучающих данных»):
+#   A. Датасеты текстов      — data/datasets/<id>/      (произведения)
+#   B. Базы фрагментов       — data/marker_bases/<id>/  (слова и фразы)
+#   C. Обучающие экспорты    — data/training/<exports|prepared|reports>/
+# Резервные копии             — data/backups/<дата-время>/
+#
+# Ни одна операция синхронизации не меняет данные до подтверждения:
+# сначала scan_* (предпросмотр), потом apply_* (по подтверждению).
+
+TRAINING_SUBDIRS = ("exports", "prepared", "reports")
+BACKUP_KINDS = ("datasets", "marker_bases", "training")
+DELETE_CONFIRM_WORD = "УДАЛИТЬ НАВСЕГДА"
+
+# Статусы источника (текстовая подпись обязательна — цвет не единственный
+# носитель смысла, ТЗ раздел 4).
+SOURCE_STATUS = {
+    "enabled": {"icon": "🟢", "label": "Включён", "text": "🟢 Включён",
+                "tooltip": "Источник включён: файлы участвуют в статистике и "
+                           "автоанализе."},
+    "disabled": {"icon": "🔴", "label": "Отключён", "text": "🔴 Отключён",
+                 "tooltip": "Источник отключён: файлы на диске остаются, но не "
+                            "участвуют в статистике и автоанализе."},
+    "changes": {"icon": "🟡", "label": "Есть изменения",
+                "text": "🟡 Есть изменения",
+                "tooltip": "В папке источника есть новые или изменённые файлы. "
+                           "Нажмите «Синхронизировать»."},
+    "unavailable": {"icon": "⚪", "label": "Папка недоступна",
+                    "text": "⚪ Папка недоступна",
+                    "tooltip": "Папка источника недоступна (диск отключён или "
+                               "путь изменился). Индекс сохранён, файлы не "
+                               "удаляются."},
+}
+SOURCE_STATUS_TIPS = {
+    "enabled": "Источник включён: файлы участвуют в статистике и автоанализе.",
+    "disabled": "Источник отключён: файлы на диске остаются, но не участвуют "
+                "в статистике и автоанализе. Можно включить обратно.",
+    "changes": "В папке источника есть новые или изменённые файлы. "
+               "Нажмите «Синхронизировать».",
+    "unavailable": "Папка источника недоступна (диск отключён или путь "
+                   "изменился). Индекс сохранён, файлы не удаляются.",
+}
+
+
+def source_status(src, has_changes=False):
+    """Индикатор источника: код, иконка, текстовая подпись, tooltip.
+    Цвет — не единственный носитель смысла (ТЗ раздел 4)."""
+    if not src.get("enabled", True):
+        st = dict(SOURCE_STATUS["disabled"])
+        st["code"] = "disabled"
+        st["tooltip"] = SOURCE_STATUS_TIPS["disabled"]
+        return st
+    path = Path(str(src.get("path") or ""))
+    if src.get("kind") not in FILE_SOURCE_KINDS and not path.exists():
+        st = dict(SOURCE_STATUS["unavailable"])
+        st["code"] = "unavailable"
+        st["tooltip"] = SOURCE_STATUS_TIPS["unavailable"]
+        return st
+    if src.get("kind") in FILE_SOURCE_KINDS and not path.exists():
+        st = dict(SOURCE_STATUS["unavailable"])
+        st["code"] = "unavailable"
+        st["tooltip"] = SOURCE_STATUS_TIPS["unavailable"]
+        return st
+    code = "changes" if has_changes else "enabled"
+    st = dict(SOURCE_STATUS[code])
+    st["code"] = code
+    st["tooltip"] = SOURCE_STATUS_TIPS[code]
+    return st
+
+
+# ---------------------------------------------------------------- обучение
+
+def ensure_training_dirs(training_dir):
+    """Создать структуру data/training/{exports,prepared,reports}."""
+    root = Path(training_dir)
+    for sub in TRAINING_SUBDIRS:
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def training_exports(training_dir):
+    """Список обучающих экспортов (JSONL/CSV) из training/exports."""
+    root = Path(training_dir) / "exports"
+    out = []
+    if not root.is_dir():
+        return out
+    for p in sorted(root.iterdir()):
+        if not p.is_file() or p.suffix.lower() not in (".jsonl", ".csv", ".json"):
+            continue
+        try:
+            st = p.stat()
+        except Exception:
+            continue
+        out.append({"name": p.name, "path": str(p), "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns, "ext": p.suffix.lower()})
+    return out
+
+
+def scan_training(training_dir):
+    """Предпросмотр обучающей папки: новые/изменённые/удалённые файлы."""
+    root = Path(training_dir)
+    idx_file = root / "exports" / ".training_index.json"
+    old = _read_json(idx_file, {}).get("files", {}) if idx_file.exists() else {}
+    cur = {}
+    for rec in training_exports(training_dir):
+        cur[rec["path"]] = rec
+    new, modified, unchanged, missing = [], [], 0, []
+    for path, rec in cur.items():
+        prev = old.get(path)
+        if not prev:
+            new.append(rec)
+        elif prev.get("size") != rec["size"] or prev.get("mtime_ns") != rec["mtime_ns"]:
+            modified.append(rec)
+        else:
+            unchanged += 1
+    for path, prev in old.items():
+        if path not in cur:
+            missing.append({"path": path, "name": prev.get("name", "")})
+    return {"available": root.exists(), "new": new, "modified": modified,
+            "unchanged": unchanged, "missing": missing, "total": len(cur),
+            "has_changes": bool(new or modified or missing),
+            "index_file": str(idx_file)}
+
+
+def apply_training_scan(report):
+    """Записать индекс обучающих файлов (служебный файл, данные не меняются)."""
+    idx_file = Path(report.get("index_file") or "")
+    if not str(idx_file):
+        return False
+    files = {}
+    for key in ("new", "modified"):
+        for rec in report.get(key, []):
+            files[rec["path"]] = rec
+    for path in list(files):
+        pass
+    # неизменённые записи переносим из старого индекса
+    old = _read_json(idx_file, {}).get("files", {}) if idx_file.exists() else {}
+    for path, rec in old.items():
+        if path not in files and Path(path).exists():
+            files[path] = rec
+    idx_file.parent.mkdir(parents=True, exist_ok=True)
+    idx_file.write_text(json.dumps({"updated_at": now_iso(), "files": files},
+                                   ensure_ascii=False, indent=1),
+                        encoding="utf-8")
+    return True
+
+
+# ------------------------------------------------------------ метаданные
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_text_any(path):
+    """Чтение текста: utf-8-sig -> utf-8 -> cp1251 -> latin-1."""
+    p = Path(path)
+    for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+        try:
+            return p.read_text(encoding=enc)
+        except Exception:
+            continue
+    return ""
+
+
+def file_meta(path, root=None, with_hash=True):
+    """Метаданные файла для индекса синхронизации (ТЗ раздел 7)."""
+    p = Path(path)
+    rel = p.name
+    if root is not None:
+        try:
+            rel = p.resolve().relative_to(Path(root).resolve()).as_posix()
+        except Exception:
+            rel = str(p)
+    try:
+        st = p.stat()
+    except Exception:
+        return {"path": str(p), "relative_path": rel, "size": 0,
+                "mtime_ns": 0, "sha256": "", "status": "unavailable",
+                "last_seen": now_iso()}
+    return {"path": str(p), "relative_path": rel, "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "sha256": sha256_file(p) if with_hash else "",
+            "status": "active", "last_seen": now_iso()}
+
+
+def _norm_text_hash(text):
+    """Хеш нормализованного текста (без пунктуации, регистр и пробелы не
+    важны) — для поиска дубликатов, различающихся пробелами/переносами."""
+    return DatasetStore._text_hash(text)
+
+
+# ------------------------------------------------- сканирование текстов
+
+def _scan_index_file(dataset):
+    return dataset.root_dir / "index" / "scan.json"
+
+
+def _load_scan_index(dataset):
+    f = _scan_index_file(dataset)
+    if not f.exists():
+        return {"files": {}, "updated_at": ""}
+    return _read_json(f, {"files": {}, "updated_at": ""})
+
+
+def scan_text_source(dataset, source_id=None, with_hash=True):
+    """Предпросмотр изменений источника текстов БЕЗ изменения данных.
+    Возвращает new / modified / missing / unchanged и дубликаты текстов."""
+    src = (dataset.get_source(source_id) if source_id
+           else (dataset.sources() or [None])[0])
+    if src is None:
+        return {"available": False, "source_id": "", "source_name": "",
+                "new": [], "modified": [], "missing": [], "unchanged": 0,
+                "duplicates": [], "total": 0, "has_changes": False,
+                "status": "unavailable"}
+    path = Path(str(src.get("path") or ""))
+    available = path.exists()
+    idx = _load_scan_index(dataset)
+    old = (idx.get("files") or {}).get(str(src.get("id")), {})
+    if not available:
+        # недоступный источник: файлы НЕ удаляются, индекс сохраняется
+        return {"available": False, "source_id": src.get("id"),
+                "source_name": src.get("name"), "path": str(path),
+                "new": [], "modified": [], "missing": [], "unchanged": 0,
+                "duplicates": [], "total": 0, "has_changes": False,
+                "status": "unavailable",
+                "status_info": source_status(src, False)}
+    try:
+        texts = dataset._source_texts(src, dataset._labels_map())
+    except Exception:
+        texts = []
+    cur = {}
+    new, modified, unchanged = [], [], 0
+    hashes = {}
+    norm_hashes = {}
+    for t in texts:
+        p = t["path"]
+        key = str(p)
+        try:
+            st = p.stat()
+        except Exception:
+            continue
+        prev = old.get(key)
+        rec = {"path": key, "relative_path": t.get("rel") or p.name,
+               "file": p.name, "verdict": t.get("verdict"),
+               "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+               "sha256": "", "status": "active", "last_seen": now_iso()}
+        changed = True
+        if prev is not None:
+            same_size = prev.get("size") == st.st_size
+            same_mtime = prev.get("mtime_ns") == st.st_mtime_ns
+            if same_size and same_mtime:
+                rec["sha256"] = prev.get("sha256", "")
+                changed = False
+        if changed and with_hash:
+            try:
+                rec["sha256"] = sha256_file(p)
+            except Exception:
+                rec["sha256"] = ""
+            if prev is not None and prev.get("sha256") and \
+                    prev.get("sha256") == rec["sha256"]:
+                changed = False
+        if prev is None:
+            rec["status"] = "new"
+            new.append(rec)
+        elif changed:
+            rec["status"] = "modified"
+            modified.append(rec)
+        else:
+            rec["status"] = "unchanged"
+            unchanged += 1
+        cur[key] = rec
+        if rec.get("sha256"):
+            hashes.setdefault(rec["sha256"], []).append(rec)
+        try:
+            txt = read_text_any(p)
+        except Exception:
+            txt = ""
+        nh = _norm_text_hash(txt)
+        if nh:
+            norm_hashes.setdefault(nh, []).append(rec)
+    missing = []
+    for key, prev in old.items():
+        if key not in cur:
+            rec = dict(prev)
+            rec["status"] = "missing"
+            missing.append(rec)
+    duplicates = _text_duplicates(hashes, norm_hashes)
+    return {"available": True, "source_id": src.get("id"),
+            "source_name": src.get("name"), "path": str(path),
+            "new": new, "modified": modified, "missing": missing,
+            "unchanged": unchanged, "duplicates": duplicates,
+            "total": len(cur), "has_changes": bool(new or modified or missing),
+            "status": "changes" if (new or modified or missing) else "enabled",
+            "status_info": source_status(src, bool(new or modified or missing)),
+            "files": cur}
+
+
+def _text_duplicates(hashes, norm_hashes):
+    """Пары дубликатов: 1) полное совпадение SHA-256 файла; 2) совпадение
+    нормализованного текста (пробелы/переносы/пунктуация не важны)."""
+    out = []
+    seen_pairs = set()
+    for sha, recs in (hashes or {}).items():
+        if len(recs) < 2:
+            continue
+        for i in range(len(recs)):
+            for j in range(i + 1, len(recs)):
+                a, b = recs[i], recs[j]
+                key = tuple(sorted((a["path"], b["path"])))
+                if key in seen_pairs:
+                    continue
+                seen_pairs.add(key)
+                out.append({"kind": "sha256", "match": 100,
+                            "a": a.get("relative_path") or a.get("file"),
+                            "b": b.get("relative_path") or b.get("file"),
+                            "a_path": a["path"], "b_path": b["path"]})
+    for nh, recs in (norm_hashes or {}).items():
+        if len(recs) < 2:
+            continue
+        for i in range(len(recs)):
+            for j in range(i + 1, len(recs)):
+                a, b = recs[i], recs[j]
+                key = tuple(sorted((a["path"], b["path"])))
+                if key in seen_pairs:
+                    continue
+                seen_pairs.add(key)
+                out.append({"kind": "normalized", "match": 100,
+                            "a": a.get("relative_path") or a.get("file"),
+                            "b": b.get("relative_path") or b.get("file"),
+                            "a_path": a["path"], "b_path": b["path"]})
+    return out
+
+
+def find_text_duplicates(dataset, source_id=None):
+    """Дубликаты текстов по всем включённым источникам датасета
+    (или по указанному источнику). Ничего не удаляет и не меняет."""
+    rep = scan_text_source(dataset, source_id)
+    return rep.get("duplicates", [])
+
+
+def apply_text_scan(dataset, report):
+    """Записать индекс сканирования источника (служебный файл; тексты и
+    файлы пользователя не меняются). Возвращает число файлов в индексе."""
+    src_id = report.get("source_id")
+    if not src_id:
+        return 0
+    idx = _load_scan_index(dataset)
+    files = idx.setdefault("files", {})
+    old = files.get(src_id) or {}
+    merged = {}
+    # ранее известные файлы сохраняем (в т.ч. временно недоступные/missing)
+    for key, rec in old.items():
+        merged[key] = rec
+    for key, rec in (report.get("files") or {}).items():
+        rec = dict(rec)
+        rec["status"] = "active"
+        merged[key] = rec
+    for rec in report.get("missing", []):
+        r = dict(rec)
+        r["status"] = "missing"
+        merged.setdefault(r.get("path"), r)
+    files[src_id] = merged
+    idx["updated_at"] = now_iso()
+    f = _scan_index_file(dataset)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
+    return len(merged)
+
+
+def scan_dataset_sources(dataset, source_ids=None):
+    """Предпросмотр по всем источникам датасета (включённые и отключённые)."""
+    reports = []
+    for src in dataset.sources():
+        if source_ids is not None and src.get("id") not in source_ids:
+            continue
+        rep = scan_text_source(dataset, src.get("id"))
+        rep["enabled"] = bool(src.get("enabled", True))
+        reports.append(rep)
+    total_new = sum(len(r.get("new", [])) for r in reports)
+    total_mod = sum(len(r.get("modified", [])) for r in reports)
+    total_del = sum(len(r.get("missing", [])) for r in reports)
+    dups = []
+    for r in reports:
+        dups.extend(r.get("duplicates", []))
+    return {"sources": reports, "new": total_new, "modified": total_mod,
+            "missing": total_del, "duplicates": dups,
+            "has_changes": bool(total_new or total_mod or total_del or dups)}
+
+
+def apply_dataset_scan(dataset, report):
+    """Применить индекс сканирования ко всем источникам отчёта."""
+    n = 0
+    for rep in report.get("sources", []):
+        n += apply_text_scan(dataset, rep)
+    return n
+
+
+def sync_text_source(dataset, source_id=None):
+    """Синхронизация источника: импорт файловых источников (jsonl/csv/...),
+    обновление индекса сканирования. Тексты пользователя НЕ изменяются и
+    НЕ удаляются. Возвращает {"report", "texts", "by_verdict"}."""
+    rep = scan_text_source(dataset, source_id)
+    src_id = rep.get("source_id")
+    if src_id:
+        src = dataset.get_source(src_id)
+        if src and src.get("kind") in FILE_SOURCE_KINDS:
+            try:
+                dataset.scan_source(src_id)
+            except Exception:
+                pass
+            rep = scan_text_source(dataset, source_id)
+    apply_text_scan(dataset, rep)
+    src = dataset.get_source(rep.get("source_id")) if rep.get("source_id") else None
+    texts = dataset._source_texts(src, dataset._labels_map()) if src else []
+    per = {}
+    for t in texts:
+        per[t["verdict"]] = per.get(t["verdict"], 0) + 1
+    return {"report": rep, "texts": len(texts), "by_verdict": per}
+
+
+# ------------------------------------------- фрагменты: разбор и дубликаты
+
+FRAG_SEPARATORS = {"comma": ",", "semicolon": ";", "tab": "\t",
+                   "newline": "\n", "mixed": "смешанный"}
+
+
+def parse_fragment_text(blob):
+    """Разбор файла фрагментов. Поддерживаются запятая, точка с запятой,
+    перенос строки, табуляция и смешанный формат. Возвращает уникальные
+    значения, дубликаты внутри файла и число пустых значений."""
+    text = str(blob or "")
+    raw_lines = text.splitlines()
+    seps = set()
+    parts = []
+    empty = 0
+    for line in raw_lines:
+        if not line.strip():
+            empty += 1
+            continue
+        if "\t" in line:
+            seps.add("tab")
+            chunks = line.split("\t")
+        elif ";" in line:
+            seps.add("semicolon")
+            chunks = line.split(";")
+        elif "," in line:
+            seps.add("comma")
+            chunks = line.split(",")
+        else:
+            seps.add("newline")
+            chunks = [line]
+        parts.extend(c.strip() for c in chunks)
+    if len(seps) > 1:
+        separator = "mixed"
+    elif seps:
+        separator = next(iter(seps))
+    else:
+        separator = "none"
+    values, dupes = [], []
+    seen = {}
+    for p in parts:
+        if not p:
+            empty += 1
+            continue
+        norm = normalize_fragment(p)
+        if not norm:
+            empty += 1
+            continue
+        if norm in seen:
+            dupes.append(p)
+            continue
+        seen[norm] = p
+        values.append(p)
+    return {"separator": separator, "values": values,
+            "duplicates_inside": dupes, "empty": empty,
+            "lines": len(raw_lines), "total": len(parts)}
+
+
+def fragment_plan(base, cat_id, path):
+    """Предпросмотр импорта файла фрагментов в категорию: новые, уже
+    существующие, дубликаты внутри файла, межкатегорийные совпадения.
+    База НЕ изменяется."""
+    p = Path(str(path or ""))
+    if not p.exists() or not p.is_file():
+        return {"ok": False, "error": "Файл не найден", "path": str(p),
+                "category_id": cat_id, "new": [], "existing": [],
+                "duplicates_inside": [], "empty": 0, "total": 0,
+                "other_categories": [], "separator": "none", "lines": 0}
+    ext = p.suffix.lower()
+    if ext == ".jsonl":
+        vals, dupes = [], []
+        seen_v = {}
+        for line in read_text_any(p).splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(rec, dict):
+                v = str(rec.get("text") or "").strip()
+            elif isinstance(rec, str):
+                v = rec.strip()
+            else:
+                v = ""
+            if not v:
+                continue
+            norm = normalize_fragment(v)
+            if norm in seen_v:
+                dupes.append(v)
+                continue
+            seen_v[norm] = v
+            vals.append(v)
+        parsed = {"separator": "jsonl", "values": vals,
+                  "duplicates_inside": dupes, "empty": 0,
+                  "lines": len(vals), "total": len(vals)}
+    elif ext == ".csv":
+        vals, dupes = [], []
+        seen_v = {}
+        with p.open(encoding="utf-8-sig", newline="") as fh:
+            for i, row in enumerate(csv.reader(fh)):
+                if not row:
+                    continue
+                v = str(row[0] or "").strip()
+                if i == 0 and v.lower() in ("text", "phrase", "fragment",
+                                            "фрагмент", "текст"):
+                    continue
+                if not v:
+                    continue
+                norm = normalize_fragment(v)
+                if norm in seen_v:
+                    dupes.append(v)
+                    continue
+                seen_v[norm] = v
+                vals.append(v)
+        parsed = {"separator": "csv", "values": vals,
+                  "duplicates_inside": dupes, "empty": 0,
+                  "lines": len(vals), "total": len(vals)}
+    else:
+        parsed = parse_fragment_text(read_text_any(p))
+    existing_norms = {f.get("normalized") for f in base.fragments(cat_id)}
+    new, existing = [], []
+    for v in parsed["values"]:
+        if normalize_fragment(v) in existing_norms:
+            existing.append(v)
+        else:
+            new.append(v)
+    other = []
+    for v in parsed["values"]:
+        found = [c.get("name") for c, f in base.find_fragment_anywhere(v)
+                 if c.get("id") != cat_id]
+        if found:
+            other.append({"text": v, "categories": found})
+    return {"ok": True, "path": str(p), "category_id": cat_id,
+            "values": parsed["values"],
+            "separator": parsed["separator"], "lines": parsed["lines"],
+            "total": parsed["total"], "new": new, "existing": existing,
+            "duplicates_inside": parsed["duplicates_inside"],
+            "empty": parsed["empty"], "other_categories": other,
+            "has_changes": bool(new)}
+
+
+def apply_fragment_plan(base, cat_id, plan, source="file", note=""):
+    """Записать в категорию ТОЛЬКО новые значения из плана. Исходный файл
+    пользователя не изменяется. Возвращает {"added", "skipped"}."""
+    if not plan or not plan.get("ok"):
+        return {"added": 0, "skipped": 0}
+    added = skipped = 0
+    src = source or ("file:%s" % Path(plan.get("path", "")).name)
+    for v in plan.get("new", []):
+        rec = base.add_fragment(cat_id, v, source=src, note=note)
+        if rec:
+            added += 1
+        else:
+            skipped += 1
+    return {"added": added, "skipped": skipped}
+
+
+def cross_category_matches(base, text):
+    """Категории, в которых фрагмент уже есть (по normalized), кроме
+    указанной. Межкатегорийная связь — допустимое состояние, не ошибка."""
+    norm = normalize_fragment(text)
+    out = []
+    if not norm:
+        return out
+    for cat, f in base.find_fragment_anywhere(text):
+        out.append({"category_id": cat.get("id"), "category_name": cat.get("name"),
+                    "fragment_id": f.get("id")})
+    return out
+
+
+def cleanup_fragment_file(path, backups_root, keep_values=None,
+                          operation="cleanup_duplicates", session=""):
+    """Очистить исходный файл фрагментов от дубликатов. ПЕРЕД изменением
+    создаётся резервная копия в data/backups/<дата-время>/."""
+    p = Path(str(path or ""))
+    if not p.exists():
+        return {"ok": False, "error": "Файл не найден", "removed": 0,
+                "backup": ""}
+    blob = read_text_any(p)
+    parsed = parse_fragment_text(blob)
+    values = list(keep_values) if keep_values is not None else parsed["values"]
+    before = parsed["total"]
+    backup = make_backup(backups_root, operation,
+                         [str(p)], note="перед очисткой дубликатов",
+                         session=session)
+    p.write_text("\n".join(values) + ("\n" if values else ""),
+                 encoding="utf-8")
+    return {"ok": True, "path": str(p), "kept": len(values),
+            "removed": max(0, before - len(values)),
+            "duplicates_inside": parsed["duplicates_inside"],
+            "backup": backup.get("dir", ""),
+            "backup_manifest": backup.get("manifest_path", "")}
+
+
+def scan_fragment_folder(base, folder, cat_id=None):
+    """Предпросмотр всех файлов фрагментов в папке (по категориям базы:
+    <base>/categories/<slug>/phrases.txt, phrases.jsonl и любые *.txt/csv
+    внутри папки категории)."""
+    folder = Path(str(folder or ""))
+    out = {"folder": str(folder), "available": folder.exists(),
+           "files": [], "new": 0, "existing": 0, "duplicates": 0,
+           "has_changes": False}
+    if not folder.is_dir():
+        return out
+    cats = base.categories()
+    for cat in cats:
+        cdir = Path(cat.get("_dir") or base._cat_dir(cat))
+        if not cdir.is_dir():
+            continue
+        if folder != cdir and cdir != folder and folder not in cdir.parents \
+                and cdir not in folder.parents:
+            continue
+        for p in sorted(cdir.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in (".txt", ".csv", ".jsonl"):
+                continue
+            plan = fragment_plan(base, cat["id"], p)
+            if not plan.get("ok"):
+                continue
+            out["files"].append({"path": str(p), "category_id": cat["id"],
+                                 "category_name": cat.get("name"),
+                                 "new": len(plan["new"]),
+                                 "existing": len(plan["existing"]),
+                                 "duplicates": len(plan["duplicates_inside"]),
+                                 "empty": plan["empty"],
+                                 "other_categories": plan["other_categories"],
+                                 "plan": plan})
+            out["new"] += len(plan["new"])
+            out["existing"] += len(plan["existing"])
+            out["duplicates"] += len(plan["duplicates_inside"])
+    out["has_changes"] = bool(out["new"])
+    return out
+
+
+# ----------------------------------------------------------- резервные копии
+
+def _backup_kind_for(path):
+    parts = [p.lower() for p in Path(path).parts]
+    for kind in BACKUP_KINDS:
+        if kind in parts:
+            return kind
+    return "files"
+
+
+def make_backup(backups_root, operation, paths=(), note="", session="",
+                result="ok"):
+    """Резервная копия перед опасным действием.
+    Структура: data/backups/<YYYY-MM-DD_HH-MM-SS>/manifest.json +
+    datasets/ | marker_bases/ | training/ | files/."""
+    root = Path(str(backups_root or ""))
+    if not str(root):
+        return {"ok": False, "error": "не задана папка резервных копий"}
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    bdir = root / stamp
+    n = 2
+    while bdir.exists():
+        bdir = root / ("%s_%d" % (stamp, n))
+        n += 1
+    bdir.mkdir(parents=True, exist_ok=True)
+    manifest = {"created_at": now_iso(), "operation": operation, "note": note,
+                "session": session, "result": result, "files": [],
+                "backup_dir": str(bdir)}
+    for src in (paths or []):
+        sp = Path(str(src or ""))
+        if not str(sp) or not sp.exists():
+            continue
+        kind = _backup_kind_for(sp)
+        dest_dir = bdir / kind
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if sp.is_dir():
+                dest = dest_dir / sp.name
+                k = 2
+                while dest.exists():
+                    dest = dest_dir / ("%s_%d" % (sp.name, k))
+                    k += 1
+                shutil.copytree(sp, dest)
+                files = []
+                for f in dest.rglob("*"):
+                    if f.is_file():
+                        files.append({"path": str(f),
+                                      "sha256": sha256_file(f)})
+                manifest["files"].append({"original": str(sp),
+                                          "backup": str(dest),
+                                          "kind": kind, "is_dir": True,
+                                          "entries": files})
+            else:
+                dest = dest_dir / sp.name
+                k = 2
+                while dest.exists():
+                    dest = dest_dir / ("%s_%d%s" % (sp.stem, k, sp.suffix))
+                    k += 1
+                shutil.copy2(sp, dest)
+                manifest["files"].append({"original": str(sp),
+                                          "backup": str(dest), "kind": kind,
+                                          "is_dir": False,
+                                          "sha256": sha256_file(dest)})
+        except Exception as exc:
+            manifest["files"].append({"original": str(sp), "error": str(exc),
+                                      "kind": kind})
+    mpath = bdir / "manifest.json"
+    mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                     encoding="utf-8")
+    return {"ok": True, "dir": str(bdir), "manifest": manifest,
+            "manifest_path": str(mpath)}
+
+
+def list_backups(backups_root):
+    """Список резервных копий (новые сверху)."""
+    root = Path(str(backups_root or ""))
+    out = []
+    if not root.is_dir():
+        return out
+    for d in sorted(root.iterdir(), reverse=True):
+        if not d.is_dir():
+            continue
+        mp = d / "manifest.json"
+        if not mp.exists():
+            continue
+        man = _read_json(mp, {})
+        out.append({"dir": str(d), "name": d.name,
+                    "operation": man.get("operation", ""),
+                    "created_at": man.get("created_at", ""),
+                    "files": len(man.get("files", [])),
+                    "result": man.get("result", "")})
+    return out
+
+
+def restore_backup(backup_dir, overwrite=True):
+    """Восстановить файлы из резервной копии по manifest.json. По умолчанию
+    существующие файлы перезаписываются (перед восстановлением вызывающий
+    код может сделать ещё одну копию). Возвращает {"restored", "errors"}."""
+    bdir = Path(str(backup_dir or ""))
+    mp = bdir / "manifest.json"
+    if not mp.exists():
+        return {"restored": 0, "errors": ["manifest.json не найден"]}
+    man = _read_json(mp, {})
+    restored, errors = 0, []
+    for rec in man.get("files", []):
+        orig = Path(str(rec.get("original") or ""))
+        src = Path(str(rec.get("backup") or ""))
+        if not str(orig) or not str(src) or not src.exists():
+            continue
+        try:
+            if rec.get("is_dir"):
+                if orig.exists() and not overwrite:
+                    errors.append("существует: %s" % orig)
+                    continue
+                if orig.exists():
+                    shutil.rmtree(orig, ignore_errors=True)
+                shutil.copytree(src, orig)
+                restored += 1
+            else:
+                orig.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, orig)
+                restored += 1
+        except Exception as exc:
+            errors.append("%s: %s" % (orig, exc))
+    return {"restored": restored, "errors": errors}
+
+
+# ------------------------------------------------- защита от удаления
+
+def physical_delete(path, confirm_word="", confirm1=False, confirm2=False):
+    """Физическое удаление пользовательских данных — ТОЛЬКО при двойном
+    подтверждении и вводе слова DELETE_CONFIRM_WORD («УДАЛИТЬ НАВСЕГДА»).
+    Во всех остальных случаях ничего не делает и возвращает причину."""
+    word = str(confirm_word or "").strip().upper()
+    if not (confirm1 and confirm2):
+        return {"deleted": False, "reason": "double_confirmation_required",
+                "path": str(path)}
+    if word != DELETE_CONFIRM_WORD.upper():
+        return {"deleted": False, "reason": "confirm_word_required",
+                "path": str(path)}
+    p = Path(str(path or ""))
+    if not str(p) or not p.exists():
+        return {"deleted": False, "reason": "not_found", "path": str(p)}
+    try:
+        if p.is_dir():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+    except Exception as exc:
+        return {"deleted": False, "reason": "error: %s" % exc, "path": str(p)}
+    return {"deleted": not p.exists(), "reason": "ok", "path": str(p)}
+
+
+def delete_target_info(path):
+    """Сводка для окна подтверждения физического удаления: точный путь,
+    число файлов, размер, категория операции."""
+    p = Path(str(path or ""))
+    info = {"path": str(p), "exists": p.exists(), "is_dir": False,
+            "files": 0, "size": 0, "kind": "файл"}
+    if not p.exists():
+        return info
+    if p.is_dir():
+        info["is_dir"] = True
+        info["kind"] = "папка"
+        try:
+            for f in p.rglob("*"):
+                if f.is_file():
+                    info["files"] += 1
+                    try:
+                        info["size"] += f.stat().st_size
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    else:
+        info["files"] = 1
+        try:
+            info["size"] = p.stat().st_size
+        except Exception:
+            pass
+    return info
+
+
+def archive_path(path, archive_root):
+    """Архивировать (переместить) файл/папку вместо удаления. Возвращает
+    новый путь."""
+    p = Path(str(path or ""))
+    root = Path(str(archive_root or ""))
+    if not p.exists():
+        return ""
+    root.mkdir(parents=True, exist_ok=True)
+    dest = root / p.name
+    n = 2
+    while dest.exists():
+        dest = root / ("%s_%d" % (p.name, n))
+        n += 1
+    shutil.move(str(p), str(dest))
+    return str(dest)
+
+
+# ------------------------------------------------- сводный отчёт синхронизации
+
+def build_sync_report(dataset=None, base=None, training_dir=None,
+                      with_hash=True):
+    """Полный предпросмотр синхронизации: тексты + фрагменты + обучение.
+    Ничего не изменяет — только читает и считает."""
+    rep = {"texts": {"sources": [], "new": 0, "modified": 0, "missing": 0,
+                     "duplicates": [], "has_changes": False},
+           "fragments": {"categories": 0, "fragments": 0, "files": [],
+                         "new": 0, "existing": 0, "duplicates": 0,
+                         "other_categories": [], "has_changes": False},
+           "training": {"new": [], "modified": [], "missing": [],
+                        "unchanged": 0, "has_changes": False},
+           "has_changes": False}
+    if dataset is not None:
+        trep = scan_dataset_sources(dataset)
+        rep["texts"] = trep
+    if base is not None:
+        cats = base.categories()
+        n_frag = 0
+        for c in cats:
+            n_frag += len(base.fragments(c["id"]))
+        frep = {"categories": len(cats), "fragments": n_frag, "files": [],
+                "new": 0, "existing": 0, "duplicates": 0,
+                "other_categories": [], "has_changes": False}
+        for c in cats:
+            cdir = Path(c.get("_dir") or base._cat_dir(c))
+            for name in ("phrases.txt", "phrases.csv"):
+                p = cdir / name
+                if not p.exists():
+                    continue
+                plan = fragment_plan(base, c["id"], p)
+                if not plan.get("ok"):
+                    continue
+                frep["files"].append({
+                    "path": str(p), "category_id": c["id"],
+                    "category_name": c.get("name"),
+                    "new": len(plan["new"]),
+                    "existing": len(plan["existing"]),
+                    "duplicates": len(plan["duplicates_inside"]),
+                    "other_categories": plan["other_categories"],
+                    "plan": plan})
+                frep["new"] += len(plan["new"])
+                frep["existing"] += len(plan["existing"])
+                frep["duplicates"] += len(plan["duplicates_inside"])
+                frep["other_categories"].extend(plan["other_categories"])
+        frep["has_changes"] = bool(frep["new"])
+        rep["fragments"] = frep
+    if training_dir:
+        rep["training"] = scan_training(training_dir)
+    rep["has_changes"] = bool(rep["texts"].get("has_changes")
+                              or rep["fragments"].get("has_changes")
+                              or rep["training"].get("has_changes"))
+    return rep
+
+
+def format_sync_report(rep):
+    """Текст предпросмотра синхронизации (для окна подтверждения)."""
+    t = rep.get("texts", {})
+    f = rep.get("fragments", {})
+    tr = rep.get("training", {})
+    lines = ["Найдены изменения:", "", "Тексты:"]
+    lines.append("Новых файлов: %d" % t.get("new", 0))
+    lines.append("Изменённых файлов: %d" % t.get("modified", 0))
+    lines.append("Удалённых файлов: %d" % t.get("missing", 0))
+    lines.append("Возможных дубликатов: %d" % len(t.get("duplicates", [])))
+    lines += ["", "Фрагменты:"]
+    lines.append("Новых строк: %d" % f.get("new", 0))
+    lines.append("Уже существующих: %d" % f.get("existing", 0))
+    lines.append("Дубликатов: %d" % f.get("duplicates", 0))
+    lines.append("Конфликтов: %d" % len(f.get("other_categories", [])))
+    lines += ["", "Обучающие файлы:"]
+    lines.append("Новых файлов: %d" % len(tr.get("new", [])))
+    if not rep.get("has_changes"):
+        lines = ["Изменений не найдено."]
+    return "\n".join(lines)

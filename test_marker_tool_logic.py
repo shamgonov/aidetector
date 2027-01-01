@@ -63,6 +63,8 @@ def make_workspace():
     mt.VERDICT_DIRS = {v: mt.LABELED_DIR / v for v in mt.VERDICTS}
     mt.DATASETS_DIR = tmp / "datasets"
     mt.MARKER_BASES_DIR = tmp / "marker_bases"
+    mt.TRAINING_DIR = tmp / "training"
+    mt.BACKUPS_DIR = tmp / "backups"
     mt.ensure_dirs()
     return tmp
 
@@ -3580,6 +3582,610 @@ def gui_autoanalysis(tmp):
         pass
 
 
+def _menu_labels_from_win(win):
+    """Подписи кнопок внутри окна Toplevel (рекурсивно)."""
+    out = []
+    try:
+        stack = list(win.winfo_children())
+    except Exception:
+        return out
+    while stack:
+        w = stack.pop()
+        try:
+            if w.winfo_class() == "Button":
+                out.append(w.cget("text"))
+        except Exception:
+            pass
+        try:
+            stack.extend(w.winfo_children())
+        except Exception:
+            pass
+    return out
+
+
+def test_data_separation_and_sync(tmp):
+    """Тесты A–AF задачи «Разделение датасетов, баз фрагментов и безопасная
+    синхронизация»: логика без GUI."""
+    print("\n[20] Разделение данных, синхронизация, дубликаты (A–AF)")
+    import marker_base as mb
+
+    root = tmp / "task11"
+    root.mkdir(parents=True, exist_ok=True)
+    datasets_dir = root / "datasets"
+    bases_dir = root / "marker_bases"
+    training_dir = root / "training"
+    backups_dir = root / "backups"
+
+    # --- A: датасет текстов и база фрагментов хранятся раздельно
+    ds = mb.DatasetStore.create(datasets_dir / "ds1", name="Мой корпус")
+    base = mb.MarkerBase.create(bases_dir / "b1", name="Моя база")
+    mb.ensure_training_dirs(training_dir)
+    check("A: датасет и база фрагментов — разные папки",
+          ds.root_dir != base.root_dir and ds.root_dir.exists()
+          and base.root_dir.exists())
+    check("A: в папке датасета нет категорий базы фрагментов",
+          not (ds.root_dir / "categories").exists())
+    check("A: в папке базы фрагментов нет текстов произведений",
+          not (base.root_dir / "texts").exists())
+    check("A: структура датасета (texts/reports/index/metadata)",
+          all((ds.root_dir / s).exists() for s in
+              ("texts", "reports", "index", "metadata")))
+
+    # --- B: обучающий экспорт хранится отдельно
+    cat = base.add_category("Клише", "#FFAA00")
+    base.add_fragment(cat["id"], "бетон")
+    (ds.root_dir / "texts" / "human").mkdir(parents=True, exist_ok=True)
+    (ds.root_dir / "texts" / "human" / "song1.txt").write_text(
+        "бетон и неон в тишине\n", encoding="utf-8")
+    records, trep = mb.build_training_export(ds, base)
+    exp_path = training_dir / "exports" / "export_test.jsonl"
+    mb.export_training_jsonl(records, exp_path)
+    check("B: обучающий экспорт лежит в data/training/exports",
+          exp_path.exists() and exp_path.parent == training_dir / "exports")
+    check("B: экспорт не попадает в датасет и в базу фрагментов",
+          not (ds.root_dir / "export_test.jsonl").exists()
+          and not (base.root_dir / "export_test.jsonl").exists())
+    check("B: папки обучения exports/prepared/reports созданы",
+          all((training_dir / s).is_dir()
+              for s in ("exports", "prepared", "reports")))
+    check("B: список обучающих экспортов видит файл",
+          any(e["name"] == "export_test.jsonl"
+              for e in mb.training_exports(training_dir)))
+
+    # --- C: подключение папки текстов не добавляет содержимое в базу
+    human_dir = root / "corpus_human"
+    (human_dir / "человек").mkdir(parents=True, exist_ok=True)
+    (human_dir / "человек" / "h1.txt").write_text(
+        "неон и бетон в городе\n", encoding="utf-8")
+    n_frag_before = len(base.fragments(cat["id"]))
+    src_h = ds.add_source("Человеческие тексты", human_dir, kind="folder")
+    check("C: папка текстов подключена как источник",
+          any(s["id"] == src_h["id"] for s in ds.sources()))
+    check("C: подключение папки текстов не добавило фрагментов в базу",
+          len(base.fragments(cat["id"])) == n_frag_before)
+
+    # --- D: подключение папки фрагментов не добавляет их как произведения
+    frag_file = root / "frag_drop.txt"
+    frag_file.write_text("бетон\nнеон\nмоветон\nбетон\n", encoding="utf-8")
+    texts_before = len(ds.texts())
+    plan = mb.fragment_plan(base, cat["id"], frag_file)
+    mb.apply_fragment_plan(base, cat["id"], plan)
+    check("D: фрагменты из файла не стали произведениями",
+          len(ds.texts()) == texts_before)
+    check("D: фрагменты добавлены в категорию (неон, моветон)",
+          len(base.fragments(cat["id"])) == n_frag_before + 2)
+
+    # --- E: несколько источников текстов
+    ai_dir = root / "corpus_ai"
+    (ai_dir / "ИИ").mkdir(parents=True, exist_ok=True)
+    (ai_dir / "ИИ" / "a1.txt").write_text(
+        "бетон бетон и снова бетон\n", encoding="utf-8")
+    src_a = ds.add_source("ИИ-тексты", ai_dir, kind="folder")
+    check("E: подключены оба источника текстов",
+          {src_h["id"], src_a["id"]} <= {s["id"] for s in ds.sources()})
+    check("E: texts() видит произведения обоих источников",
+          len(ds.texts()) >= 3, str(len(ds.texts())))
+
+    # --- F/G/H: отключение источника
+    ds.build_index(base)
+    cu_on = ds.category_usage(base)[cat["id"]]
+    ds.set_source_enabled(src_a["id"], False)
+    check("F: источник выключен", not ds.get_source(src_a["id"])["enabled"])
+    check("F: выключенный источник не отдаёт тексты",
+          all(t["source_id"] != src_a["id"] for t in ds.texts()))
+    cu_off = ds.category_usage(base)[cat["id"]]
+    check("G: выключенный источник не участвует в статистике",
+          cu_off["occurrence_count"] < cu_on["occurrence_count"],
+          "%s vs %s" % (cu_off["occurrence_count"], cu_on["occurrence_count"]))
+    check("G: счётчики базы (fragment_count) не изменились",
+          cu_off["fragment_count"] == cu_on["fragment_count"])
+    ds.set_source_enabled(src_a["id"], True)
+    cu_back = ds.category_usage(base)[cat["id"]]
+    check("H: после включения статистика восстановлена",
+          cu_back["occurrence_count"] == cu_on["occurrence_count"])
+
+    # --- I: новые текстовые файлы обнаруживаются при scan
+    rep0 = mb.scan_text_source(ds, src_h["id"])
+    check("I: первый scan источника — все файлы новые",
+          len(rep0["new"]) == 1 and rep0["has_changes"])
+    mb.apply_text_scan(ds, rep0)
+    rep1 = mb.scan_text_source(ds, src_h["id"])
+    check("I: после записи индекса изменений нет",
+          not rep1["has_changes"] and rep1["unchanged"] == 1)
+    (human_dir / "человек" / "h2.txt").write_text(
+        "человеческий текст про неон\n", encoding="utf-8")
+    rep2 = mb.scan_text_source(ds, src_h["id"])
+    check("I: новый файл обнаружен при scan",
+          len(rep2["new"]) == 1 and rep2["new"][0]["file"] == "h2.txt")
+
+    # --- K: изменённый файл обнаруживается
+    (human_dir / "человек" / "h1.txt").write_text(
+        "неон и бетон в городе и ещё строка\n", encoding="utf-8")
+    rep3 = mb.scan_text_source(ds, src_h["id"])
+    check("K: изменённый файл обнаружен",
+          any(r["file"] == "h1.txt" for r in rep3["modified"]), str(
+              [r["file"] for r in rep3["modified"]]))
+    mb.apply_text_scan(ds, rep3)
+    rep3b = mb.scan_text_source(ds, src_h["id"])
+    check("K: после применения изменений файл снова unchanged",
+          not rep3b["has_changes"], str(rep3b["has_changes"]))
+
+    # --- L: недоступный файл не удаляется автоматически
+    (human_dir / "человек" / "h2.txt").unlink()
+    rep4 = mb.scan_text_source(ds, src_h["id"])
+    check("L: пропавший файл помечен missing, а не удалён молча",
+          any(r["file"] == "h2.txt" for r in rep4["missing"]))
+    mb.apply_text_scan(ds, rep4)
+    idx_after = mb._load_scan_index(ds)["files"].get(src_h["id"], {})
+    check("L: запись о пропавшем файле сохранена в индексе",
+          any(k.endswith("h2.txt") for k in idx_after))
+    human_dir.rename(root / "corpus_human_off")
+    rep5 = mb.scan_text_source(ds, src_h["id"])
+    check("L: недоступная папка — статус unavailable, без изменений данных",
+          not rep5["available"] and rep5["status"] == "unavailable")
+    check("L: файлы недоступной папки на диске целы",
+          (root / "corpus_human_off" / "человек" / "h1.txt").exists())
+    (root / "corpus_human_off").rename(human_dir)
+
+    # --- M/N: дубликаты текстов
+    dup_dir = root / "corpus_dup"
+    (dup_dir / "human").mkdir(parents=True, exist_ok=True)
+    body = "Серые здания и бетон, неон!\n"
+    (dup_dir / "human" / "d1.txt").write_text(body, encoding="utf-8")
+    (dup_dir / "human" / "d2.txt").write_text(body, encoding="utf-8")
+    (dup_dir / "human" / "d3.txt").write_text(
+        "  серые   здания и бетон неон  \n", encoding="utf-8")
+    src_d = ds.add_source("Дубликаты", dup_dir, kind="folder")
+    rep_d = mb.scan_text_source(ds, src_d["id"])
+    kinds = {d["kind"] for d in rep_d["duplicates"]}
+    check("M: полные дубликаты текстов найдены по SHA-256",
+          "sha256" in kinds, str(rep_d["duplicates"]))
+    check("N: дубликаты нормализованного текста найдены",
+          "normalized" in kinds, str(kinds))
+    check("N: дубликаты не удаляются автоматически",
+          len(list((dup_dir / "human").glob("*.txt"))) == 3)
+
+    # --- O/P/R/S/T: дубликаты фрагментов
+    parsed_comma = mb.parse_fragment_text("бетон, неон, моветон")
+    check("R: фрагменты через запятую разбираются корректно",
+          parsed_comma["values"] == ["бетон", "неон", "моветон"]
+          and parsed_comma["separator"] == "comma", str(parsed_comma))
+    parsed_lines = mb.parse_fragment_text("бетон\nнеон\n\nмоветон\n")
+    check("S: фрагменты построчно разбираются корректно",
+          parsed_lines["values"] == ["бетон", "неон", "моветон"]
+          and parsed_lines["separator"] == "newline"
+          and parsed_lines["empty"] == 1, str(parsed_lines))
+    parsed_tab = mb.parse_fragment_text("бетон\tнеон\tмоветон")
+    check("R2: фрагменты через табуляцию разбираются",
+          parsed_tab["values"] == ["бетон", "неон", "моветон"]
+          and parsed_tab["separator"] == "tab")
+    parsed_mix = mb.parse_fragment_text("бетон, неон\nмоветон")
+    check("R3: смешанный формат определяется как mixed",
+          parsed_mix["separator"] == "mixed"
+          and parsed_mix["values"] == ["бетон", "неон", "моветон"])
+
+    cat2 = base.add_category("ИИ-маркеры", "#00AAFF")
+    base.add_fragment(cat2["id"], "неон")
+    dup_file = root / "dup_frag.txt"
+    dup_file.write_text("бетон, неон, бетон\n", encoding="utf-8")
+    plan_o = mb.fragment_plan(base, cat["id"], dup_file)
+    check("O: дубликат внутри файла обнаружен",
+          plan_o["duplicates_inside"] == ["бетон"],
+          str(plan_o["duplicates_inside"]))
+    check("O: уже существующие фрагменты отделены от новых",
+          plan_o["existing"] == ["бетон", "неон"] and not plan_o["new"],
+          str(plan_o))
+    check("P: межкатегорийное совпадение показано, но не удалено",
+          any(x["text"] == "неон" and "ИИ-маркеры" in x["categories"]
+              for x in plan_o["other_categories"]),
+          str(plan_o["other_categories"]))
+    check("P: фрагмент в другой категории остался",
+          any(f.get("normalized") == "неон" for f in base.fragments(cat2["id"])))
+
+    # --- T/U: предпросмотр и неизменность файла
+    fresh_file = root / "fresh.txt"
+    fresh_body = "моветон\nнеоновый\nбетон\n"
+    fresh_file.write_text(fresh_body, encoding="utf-8")
+    n_before = sum(len(base.fragments(c["id"])) for c in base.categories())
+    plan_t = mb.fragment_plan(base, cat["id"], fresh_file)
+    n_after = sum(len(base.fragments(c["id"])) for c in base.categories())
+    check("T: предпросмотр показывает новые фрагменты до применения",
+          plan_t["new"] == ["неоновый"] and n_after == n_before,
+          str(plan_t["new"]))
+    check("U: исходный файл не изменён после предпросмотра",
+          fresh_file.read_text(encoding="utf-8") == fresh_body)
+    res_u = mb.apply_fragment_plan(base, cat["id"], plan_t)
+    check("U: применение добавляет только новые",
+          res_u["added"] == 1 and res_u["skipped"] == 0)
+    check("U: исходный файл не изменён и после применения",
+          fresh_file.read_text(encoding="utf-8") == fresh_body)
+
+    # --- V: резервная копия перед очисткой
+    dup_clean = root / "clean_me.txt"
+    dup_clean.write_text("бетон\nнеон\nбетон\nмоветон\nнеон\n", encoding="utf-8")
+    res_v = mb.cleanup_fragment_file(dup_clean, backups_dir,
+                                     operation="cleanup_duplicates")
+    check("V: перед очисткой создана резервная копия",
+          bool(res_v.get("backup")) and Path(res_v["backup"]).is_dir()
+          and (Path(res_v["backup"]) / "manifest.json").exists(), str(res_v))
+    check("V: резервная копия содержит исходный файл",
+          (Path(res_v["backup"]) / "files" / "clean_me.txt").exists())
+    check("V: файл очищен от дубликатов (осталось 3 значения)",
+          dup_clean.read_text(encoding="utf-8").split() ==
+          ["бетон", "неон", "моветон"], dup_clean.read_text(encoding="utf-8"))
+    man = json.loads((Path(res_v["backup"]) / "manifest.json").read_text(
+        encoding="utf-8"))
+    check("V: manifest.json содержит операцию, пути и хеши",
+          man.get("operation") == "cleanup_duplicates"
+          and man.get("files") and man["files"][0].get("sha256"))
+
+    # --- Q: CSV/JSONL/TXT импортируются как фрагменты
+    f_csv = root / "frags.csv"
+    f_csv.write_text("text\nбетон\nтолько-из-csv\n", encoding="utf-8")
+    f_jsonl = root / "frags.jsonl"
+    f_jsonl.write_text("\n".join(json.dumps({"text": t}, ensure_ascii=False)
+                                 for t in ["только-из-jsonl", "бетон"]),
+                       encoding="utf-8")
+    p_csv = mb.fragment_plan(base, cat["id"], f_csv)
+    p_jsonl = mb.fragment_plan(base, cat["id"], f_jsonl)
+    check("Q: CSV разобран (новый фрагмент найден)",
+          "только-из-csv" in p_csv["new"], str(p_csv["new"]))
+    check("Q: JSONL разобран (новый фрагмент найден)",
+          "только-из-jsonl" in p_jsonl["new"], str(p_jsonl["new"]))
+
+    # --- W/X: отключение и удаление подключения не удаляют файлы
+    ds.set_source_enabled(src_h["id"], False)
+    check("W: отключение источника не удаляет файлы",
+          (human_dir / "человек" / "h1.txt").exists())
+    ds.set_source_enabled(src_h["id"], True)
+    ds.remove_source(src_a["id"])
+    check("X: удаление подключения не удаляет файлы",
+          (ai_dir / "ИИ" / "a1.txt").exists()
+          and all(s["id"] != src_a["id"] for s in ds.sources()))
+
+    # --- Y: физическое удаление требует двойного подтверждения
+    victim = root / "victim.txt"
+    victim.write_text("данные", encoding="utf-8")
+    r1 = mb.physical_delete(victim, "УДАЛИТЬ НАВСЕГДА", True, False)
+    check("Y: одного подтверждения недостаточно",
+          not r1["deleted"] and victim.exists(), str(r1))
+    r2 = mb.physical_delete(victim, "", True, True)
+    check("Y: без слова УДАЛИТЬ НАВСЕГДА удаления нет",
+          not r2["deleted"] and victim.exists(), str(r2))
+    r3 = mb.physical_delete(victim, "удалить навсегда", True, True)
+    check("Y: слово введено верно — файл удалён",
+          r3["deleted"] and not victim.exists(), str(r3))
+
+    # --- Z: синхронизация обновляет счётчики
+    ds.set_source_enabled(src_d["id"], True)
+    sync_res = mb.sync_text_source(ds, src_d["id"])
+    check("Z: sync_text_source возвращает число текстов источника",
+          sync_res["texts"] == 3, str(sync_res["texts"]))
+    check("Z: индекс сканирования обновлён",
+          bool(mb._load_scan_index(ds)["files"].get(src_d["id"])))
+
+    # --- AA: после добавления фрагментов индекс устаревает
+    ds.build_index(base)
+    check("AA: сразу после пересборки индекс актуален",
+          not ds.index_is_stale(base))
+    new_frag_file = root / "add_one.txt"
+    new_frag_file.write_text("совершенно-новый-фрагмент\n", encoding="utf-8")
+    plan_aa = mb.fragment_plan(base, cat["id"], new_frag_file)
+    mb.apply_fragment_plan(base, cat["id"], plan_aa)
+    check("AA: после добавления фрагментов индекс стал устаревшим",
+          ds.index_is_stale(base))
+
+    # --- статусы источника (ТЗ раздел 4): цвет + текстовая подпись + tooltip
+    st_on = mb.source_status({"enabled": True, "path": str(human_dir),
+                              "kind": "folder"}, False)
+    st_off = mb.source_status({"enabled": False, "path": str(human_dir),
+                               "kind": "folder"}, False)
+    st_ch = mb.source_status({"enabled": True, "path": str(human_dir),
+                              "kind": "folder"}, True)
+    st_un = mb.source_status({"enabled": True, "path": str(root / "nope"),
+                              "kind": "folder"}, False)
+    check("статус включён: зелёный + подпись",
+          st_on["icon"] == "🟢" and st_on["label"] == "Включён"
+          and st_on.get("tooltip"))
+    check("статус отключён: красный + подпись",
+          st_off["icon"] == "🔴" and st_off["label"] == "Отключён")
+    check("статус есть изменения: жёлтый + подпись",
+          st_ch["icon"] == "🟡" and st_ch["label"] == "Есть изменения")
+    check("статус недоступна: серый + подпись",
+          st_un["icon"] == "⚪" and st_un["label"] == "Папка недоступна")
+
+    # --- сводный отчёт синхронизации
+    (human_dir / "человек" / "h3.txt").write_text("ещё текст\n",
+                                                  encoding="utf-8")
+    rep_all = mb.build_sync_report(ds, base, training_dir)
+    check("сводный отчёт содержит блоки тексты/фрагменты/обучение",
+          all(k in rep_all for k in ("texts", "fragments", "training")))
+    check("сводный отчёт: новые тексты посчитаны",
+          rep_all["texts"]["new"] >= 1, str(rep_all["texts"]["new"]))
+    txt_report = mb.format_sync_report(rep_all)
+    check("формат отчёта содержит разделы Тексты/Фрагменты/Обучающие",
+          "Тексты:" in txt_report and "Фрагменты:" in txt_report
+          and "Обучающие файлы:" in txt_report)
+
+    # --- резервные копии: список и восстановление
+    bk = mb.make_backup(backups_dir, "migration", [str(datasets_dir / "ds1")],
+                        note="тест")
+    check("бэкап: manifest.json и папка datasets",
+          Path(bk["dir"], "manifest.json").exists()
+          and (Path(bk["dir"]) / "datasets").is_dir())
+    bks = mb.list_backups(backups_dir)
+    check("бэкап: list_backups видит копию",
+          any(b["operation"] == "migration" for b in bks))
+    orig = datasets_dir / "ds1" / "dataset.json"
+    orig_backup_text = orig.read_text(encoding="utf-8")
+    orig.write_text("{}", encoding="utf-8")
+    res_r = mb.restore_backup(bk["dir"])
+    check("бэкап: восстановление возвращает файл",
+          res_r["restored"] >= 1
+          and orig.read_text(encoding="utf-8") == orig_backup_text, str(res_r))
+
+    # --- AE/AF: изоляция
+    check("AE: реальные папки датасетов и баз фрагментов не тронуты",
+          sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+          == _REAL_DS_SNAPSHOT if _REAL_DATASETS_DIR.exists() else True)
+    check("AF: рабочая область теста — во временной папке",
+          "mt_test_" in str(datasets_dir) and "mt_test_" in str(training_dir))
+
+
+def gui_data_sync(tmp):
+    """GUI-часть тестов A–AF: вкладка «Данные», индикаторы, мини-инструкция,
+    окно предпросмотра, уведомление при запуске, защита от удаления."""
+    print("\n[21] Вкладка «Данные»: подключение источников и синхронизация (GUI)")
+    import tkinter as tk
+    import marker_base as mb
+
+    make_workspace()
+    real_ds_snapshot = sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) \
+        if _REAL_DATASETS_DIR.exists() else []
+
+    root = tk.Tk()
+    root.geometry("1200x800")
+    box = _AutoBox()
+    mt.messagebox.showinfo = box.showinfo
+    mt.messagebox.askyesno = box.askyesno
+    mt.messagebox.showerror = box.showerror
+    mt.simpledialog.askstring = lambda *a, **k: None
+    mt.filedialog.askdirectory = lambda *a, **k: ""
+    mt.filedialog.askopenfilename = lambda *a, **k: ""
+    mt.filedialog.askopenfilenames = lambda *a, **k: ()
+    mt.filedialog.asksaveasfilename = lambda *a, **k: ""
+
+    app = mt.App(root)
+    root.update()
+    app._open_base()
+    root.update()
+
+    # --- AC: вкладка «Данные» и мини-инструкция
+    tabs = [app.base_nb.tab(i, "text") for i in range(app.base_nb.index("end"))]
+    check("AC: в окне «База» есть вкладка «Данные»", "Данные" in tabs, str(tabs))
+    check("AC: раздел «Подключённые данные» и три блока",
+          hasattr(app, "data_src_text") and hasattr(app, "data_base_text")
+          and hasattr(app, "data_train_text"))
+    check("AC: мини-инструкция «Как подключить данные» на месте",
+          "Датасеты текстов" in app.DATA_HELP_TEXT
+          and "Базы фрагментов" in app.DATA_HELP_TEXT
+          and "Обучающие данные" in app.DATA_HELP_TEXT)
+    check("AC: в мини-инструкции 5 шагов",
+          all(("%d." % i) in app.DATA_HELP_TEXT for i in range(1, 6)))
+    check("AC: кнопки инструкции и папок присутствуют",
+          all(b in app._all_data_button_labels()
+              for b in ("Показать инструкцию", "Открыть FAQ",
+                        "Открыть папку датасетов",
+                        "Открыть папку баз фрагментов",
+                        "Открыть папку обучающих экспортов")),
+          str(app._all_data_button_labels()))
+
+    # --- AD: индикаторы имеют текстовую подпись и tooltip
+    check("AD: статусы источника — текст и tooltip (не только цвет)",
+          all(st.get("label") and st.get("tooltip")
+              for st in mb.SOURCE_STATUS.values()))
+
+    # --- источники: добавляем папку с текстами и смотрим отображение
+    human_dir = mt.DATASETS_DIR.parent / "ext_human"
+    (human_dir / "человек").mkdir(parents=True, exist_ok=True)
+    (human_dir / "человек" / "s1.txt").write_text(
+        "неон и бетон в тишине\n", encoding="utf-8")
+    src = app.mb_dataset.add_source("Человеческие тексты", human_dir,
+                                    kind="folder")
+    app._data_refresh()
+    root.update()
+    txt = app.data_src_text.get("1.0", "end")
+    check("AD: блок датасетов показывает путь и число файлов",
+          "Человеческие тексты" in txt and str(human_dir) in txt
+          and "Файлов: 1" in txt, txt[:200])
+    check("AD: индикатор включённого источника — 🟢 Включён",
+          "🟢 Включён" in txt, txt[:200])
+
+    app._data_toggle_source(False)
+    root.update()
+    txt = app.data_src_text.get("1.0", "end")
+    check("AD: отключённый источник — 🔴 Отключён",
+          "🔴 Отключён" in txt, txt[:200])
+    check("AD: файлы отключённого источника остались на диске",
+          (human_dir / "человек" / "s1.txt").exists())
+    app._data_toggle_source(True)
+    root.update()
+
+    # --- проверка изменений и предпросмотр синхронизации
+    (human_dir / "человек" / "s2.txt").write_text(
+        "новый текст с бетоном\n", encoding="utf-8")
+    rep = app._data_check_now()
+    root.update()
+    check("I(GUI): «Проверить изменения сейчас» находит новый файл",
+          rep["texts"]["new"] >= 1, str(rep["texts"]["new"]))
+    check("I(GUI): статус показывает число изменений",
+          "Найдено изменений" in app.data_status.cget("text"),
+          app.data_status.cget("text"))
+
+    win = app._show_sync_preview(rep, "all")
+    root.update()
+    labels = _menu_labels_from_win(win)
+    check("T(GUI): окно предпросмотра содержит кнопки подтверждения",
+          all(l in labels for l in ("Применить все изменения",
+                                    "Применить только новые",
+                                    "Пропустить", "Отмена")), str(labels))
+    try:
+        win.destroy()
+    except Exception:
+        pass
+    idx_before = mb._load_scan_index(app.mb_dataset)["files"].get(src["id"], {})
+    check("T(GUI): до подтверждения индекс не изменён", not idx_before)
+    res_apply = app._apply_sync_report(rep, only_new=False, scope="all")
+    check("Z(GUI): применение синхронизации записывает индекс",
+          res_apply["texts_indexed"] >= 1)
+    idx_after = mb._load_scan_index(app.mb_dataset)["files"].get(src["id"], {})
+    check("Z(GUI): после применения индекс содержит файлы",
+          len(idx_after) == 2, str(len(idx_after)))
+
+    # --- фрагменты: импорт файла с дубликатами и очистка с бэкапом
+    base = app.mb_base
+    cat = base.categories()[0] if base.categories() else base.add_category("Клише")
+    frag_file = mt.DATA_DIR.parent / "fragments_drop.txt"
+    frag_file.write_text("бетон\nнеон\nмоветон\nбетон\n", encoding="utf-8")
+    plan = mb.fragment_plan(base, cat["id"], frag_file)
+    check("J(GUI): файл фрагментов — новые строки найдены",
+          len(plan["new"]) == 3, str(plan["new"]))
+    check("O(GUI): дубликат внутри файла показан",
+          plan["duplicates_inside"] == ["бетон"])
+    _AutoBox.asks = []
+    _AutoBox.answer = True
+    res_imp = app._import_fragment_file_into(str(frag_file), cat["id"])
+    root.update()
+    check("Q(GUI): импорт добавил 3 фрагмента",
+          res_imp.get("added") == 3, str(res_imp))
+    check("V(GUI): очистка файла создала резервную копию",
+          mt.BACKUPS_DIR.exists() and any(
+              (mt.BACKUPS_DIR / d).is_dir()
+              for d in os.listdir(mt.BACKUPS_DIR)))
+    check("V(GUI): исходный файл очищен от дубликатов после согласия",
+          frag_file.read_text(encoding="utf-8").split() ==
+          ["бетон", "неон", "моветон"], frag_file.read_text(encoding="utf-8"))
+
+    # --- AA(GUI): после добавления фрагментов индекс помечен устаревшим
+    app._mb_rebuild_index()
+    root.update()
+    check("AA(GUI): после пересборки индекс актуален",
+          not app.mb_dataset.index_is_stale(base))
+    frag2 = mt.DATA_DIR.parent / "fragments_drop2.txt"
+    frag2.write_text("ещё-один-фрагмент\n", encoding="utf-8")
+    plan2 = mb.fragment_plan(base, cat["id"], frag2)
+    mb.apply_fragment_plan(base, cat["id"], plan2)
+    check("AA(GUI): новый фрагмент делает индекс устаревшим",
+          app.mb_dataset.index_is_stale(base))
+
+    # --- AB: уведомление о новых файлах при запуске
+    (human_dir / "человек" / "s3.txt").write_text("третий текст\n",
+                                                  encoding="utf-8")
+    app._sync_notice_seen = ""
+    rep_n, win_n = app._sync_check("start")
+    root.update()
+    check("AB: уведомление о новых файлах создаётся при запуске",
+          win_n is not None and rep_n["texts"]["new"] >= 1)
+    notice_text = app._sync_notice_text(rep_n)
+    check("AB: текст уведомления содержит источник и вопрос о синхронизации",
+          "Человеческие тексты" in notice_text
+          and "Синхронизировать сейчас?" in notice_text, notice_text)
+    if win_n is not None:
+        check("AB: кнопки уведомления — Синхронизировать/Позже/Показать/Не показывать",
+              all(l in _menu_labels_from_win(win_n) for l in
+                  ("Синхронизировать", "Позже", "Показать изменения",
+                   "Не показывать до следующего запуска")),
+              str(_menu_labels_from_win(win_n)))
+        try:
+            win_n.destroy()
+        except Exception:
+            pass
+    app._sync_notice_seen = app._sync_notice_signature(rep_n)
+    rep_n2, win_n2 = app._sync_check("base")
+    check("AB: то же уведомление повторно не показывается",
+          win_n2 is None, str(win_n2))
+    if win_n2 is not None:
+        win_n2.destroy()
+
+    # --- W/X (GUI): отключение/удаление подключения не удаляет файлы
+    app._data_toggle_source(False)
+    check("W(GUI): отключение источника не удаляет файлы",
+          (human_dir / "человек" / "s1.txt").exists())
+    app._data_toggle_source(True)
+    app.mb_dataset.remove_source(src["id"])
+    app._data_refresh()
+    check("X(GUI): удаление подключения не удаляет файлы",
+          (human_dir / "человек" / "s1.txt").exists()
+          and all(s["id"] != src["id"] for s in app.mb_dataset.sources()))
+
+    # --- Y (GUI): физическое удаление — двойное подтверждение
+    victim = mt.DATA_DIR.parent / "victim_gui.txt"
+    victim.write_text("данные", encoding="utf-8")
+    _AutoBox.asks = []
+    _AutoBox.answer = False
+    res_cancel = app._confirm_hard_delete(str(victim))
+    check("Y(GUI): отказ в первом подтверждении — файл цел",
+          not res_cancel["deleted"] and victim.exists())
+    _AutoBox.asks = []
+    _AutoBox.answer = True
+    mt.simpledialog.askstring = lambda *a, **k: "нет"
+    res_bad = app._confirm_hard_delete(str(victim))
+    check("Y(GUI): неверное слово подтверждения — файл цел",
+          not res_bad["deleted"] and victim.exists(), str(res_bad))
+    mt.simpledialog.askstring = lambda *a, **k: "УДАЛИТЬ НАВСЕГДА"
+    _AutoBox.asks = []
+    _AutoBox.answer = True
+    res_ok = app._confirm_hard_delete(str(victim))
+    check("Y(GUI): двойное подтверждение + слово — файл удалён",
+          res_ok.get("deleted") and not victim.exists(), str(res_ok))
+
+    # --- резервные копии через интерфейс
+    bk = app._data_backup_now()
+    check("бэкап (GUI): «Создать резервную копию сейчас» создаёт копию",
+          bool(bk and Path(bk["dir"]).exists()))
+    check("бэкап (GUI): панель показывает число копий",
+          "Резервных копий" in app.data_backup_text.cget("text"))
+
+    # --- AE/AF: реальные data/ не изменялись, всё во временной папке
+    check("AE: реальная data/datasets не изменена тестами",
+          sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+          == real_ds_snapshot if _REAL_DATASETS_DIR.exists() else True)
+    check("AF: TRAINING_DIR/BACKUPS_DIR — во временной папке",
+          "mt_test_" in str(mt.TRAINING_DIR)
+          and "mt_test_" in str(mt.BACKUPS_DIR))
+
+    for w in list(root.winfo_children()):
+        try:
+            if isinstance(w, tk.Toplevel):
+                w.destroy()
+        except Exception:
+            pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -3610,6 +4216,8 @@ def main():
         gui_layout_theme_tray(tmp)
         gui_tooltips_activation(tmp)
         gui_autoanalysis(tmp)
+        test_data_separation_and_sync(tmp)
+        gui_data_sync(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
