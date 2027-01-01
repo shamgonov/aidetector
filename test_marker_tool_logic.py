@@ -28,6 +28,14 @@ import marker_tool as mt  # noqa: E402
 PASS = 0
 FAIL = 0
 
+# Снимок РЕАЛЬНЫХ data/ до подмены путей (тест W: изоляция во временной папке)
+_REAL_DATASETS_DIR = mt.DATASETS_DIR
+_REAL_MARKER_BASES_DIR = mt.MARKER_BASES_DIR
+_REAL_DS_SNAPSHOT = (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+                     if _REAL_DATASETS_DIR.exists() else [])
+_REAL_MB_SNAPSHOT = (sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir())
+                     if _REAL_MARKER_BASES_DIR.exists() else [])
+
 
 def check(name, cond, extra=""):
     global PASS, FAIL
@@ -52,6 +60,8 @@ def make_workspace():
     mt.REPORTS_DIR = tmp / "reports"
     mt.CUSTOM_VERDICTS_FILE = mt.MARKERS_DIR / "custom_verdicts.json"
     mt.VERDICT_DIRS = {v: mt.LABELED_DIR / v for v in mt.VERDICTS}
+    mt.DATASETS_DIR = tmp / "datasets"
+    mt.MARKER_BASES_DIR = tmp / "marker_bases"
     mt.ensure_dirs()
     return tmp
 
@@ -827,6 +837,9 @@ class FakeBox:
         FakeBox.last = (title, msg)
 
     def showerror(self, title, msg="", *a, **k):
+        FakeBox.last = (title, msg)
+
+    def showwarning(self, title, msg="", *a, **k):
         FakeBox.last = (title, msg)
 
     def askyesno(self, *a, **k):
@@ -2023,6 +2036,323 @@ def gui_layout_theme_tray(tmp):
     check("деградация без pystray: закрытие без падения", not alive)
 
 
+def test_marker_base(tmp):
+    """Тесты A–U, V задачи «БАЗА»: датасеты, категории со stable ID,
+    фрагменты, дедупликация, переименования, архив, индекс вхождений,
+    статистика, слияние баз, экспорт, миграция, изоляция."""
+    print("\n[13] База маркеров: датасеты, категории, фрагменты, индекс (A–U, V)")
+    import marker_base as mb
+
+    # --- A: создание датасета
+    ds_dir = tmp / "datasets" / "ds1"
+    ds = mb.DatasetStore.create(ds_dir, name="Тестовый датасет", author="Тестер")
+    check("A: dataset.json создан", (ds_dir / "dataset.json").exists())
+    check("A: структура texts/{human,ai,review,skipped}",
+          all((ds_dir / "texts" / sub).is_dir()
+              for sub in ("human", "ai", "review", "skipped")))
+    check("A: index/ и metadata/", (ds_dir / "index").is_dir()
+          and (ds_dir / "metadata").is_dir())
+    check("A: texts() пуст", ds.texts() == [])
+
+    # --- B: подключение существующей папки (linked, данные не копируются)
+    # изолированная исходная папка (LABELED_DIR занят ранними тестами)
+    link_src = tmp / "linked_src"
+    (link_src / "ИИ").mkdir(parents=True, exist_ok=True)
+    (link_src / "ИИ" / "linked_song.txt").write_text(
+        "бетон вокруг нас\n", encoding="utf-8")
+    ds_link = mb.DatasetStore.link(tmp / "datasets" / "ds_link", link_src,
+                                   name="Linked")
+    texts = ds_link.texts()
+    check("B: linked-датасет видит тексты", len(texts) == 1)
+    check("B: вердикт по папке", bool(texts) and texts[0]["verdict"] == "ИИ")
+    check("B: linked-режим не копирует данные",
+          not (ds_link.root_dir / "texts").exists())
+
+    # --- C: создание базы маркеров
+    base_dir = tmp / "marker_bases" / "base1"
+    base = mb.MarkerBase.create(base_dir, name="Тестовая база")
+    check("C: base.json создан", (base_dir / "base.json").exists())
+
+    # --- D: пользовательская категория со stable ID
+    cat = base.add_category("Моветон", "#FF5555")
+    check("D: категория получила стабильный ID",
+          str(cat.get("id", "")).startswith("cat-"))
+    cat_dir = base._cat_dir(cat)
+    check("D: category.json на диске", (cat_dir / "category.json").exists())
+    check("D: имя пользовательское", cat["name"] == "Моветон")
+    check("D: цвет сохранён", cat["color"] == "#FF5555")
+
+    # --- E: слово и фраза вручную
+    w = base.add_fragment(cat["id"], "бетон")
+    p = base.add_fragment(cat["id"], "как обычно")
+    check("E: слово распознано как word", bool(w) and w["kind"] == "word")
+    check("E: фраза распознана как phrase", bool(p) and p["kind"] == "phrase")
+    check("E: фрагменты читаются", len(base.fragments(cat["id"])) == 2)
+    check("E: phrases.txt — человекочитаемая копия",
+          "бетон" in (cat_dir / "phrases.txt").read_text(encoding="utf-8"))
+
+    # --- F: импорт списка «бетон, неон, моветон» и по строкам
+    cat2 = base.add_category("Клише")
+    res = base.add_lines(cat2["id"], "бетон, неон, моветон")
+    check("F: список через запятую → 3 фрагмента", res["added"] == 3)
+    res2 = base.add_lines(cat2["id"], "серых\nзданий\nмеж")
+    check("F: импорт по строкам", res2["added"] == 3)
+
+    # --- G: дедупликация (нормализация, регистр, алиасы)
+    res3 = base.add_lines(cat2["id"], "бетон, неон, моветон")
+    check("G: повтор пропускается", res3["added"] == 0 and res3["skipped"] == 3)
+    check("G: регистр не важен", base.add_fragment(cat2["id"], "Бетон") is None)
+    check("G: всего фрагментов в категории", len(base.fragments(cat2["id"])) == 6)
+
+    # --- H: переименование категории через программу (ID сохраняется)
+    old_id = cat["id"]
+    base.rename_category(old_id, "Моветон (новое)")
+    cat_after = base.get_category(old_id)
+    check("H: ID сохранён после переименования",
+          bool(cat_after) and cat_after["id"] == old_id)
+    check("H: имя обновлено", cat_after["name"] == "Моветон (новое)")
+    check("H: фрагменты не потеряны", len(base.fragments(old_id)) == 2)
+    check("H: дубликатов категорий нет",
+          len([c for c in base.categories() if c["id"] == old_id]) == 1)
+
+    # --- I: переименование папки категории НА ДИСКЕ вручную
+    old_dir = Path(cat_after["_dir"])
+    old_dir.rename(old_dir.parent / "kak-to-nazval-papku")
+    rep = base.sync_from_disk()
+    check("I: программа обнаружила переименование", rep["renamed"] >= 1)
+    cat_i = base.get_category(old_id)
+    check("I: ID прежний, имя из category.json",
+          bool(cat_i) and cat_i["id"] == old_id
+          and cat_i["name"] == "Моветон (новое)")
+    check("I: фрагменты целы", len(base.fragments(old_id)) == 2)
+    check("I: дубликат не создан",
+          len([c for c in base.categories() if c["id"] == old_id]) == 1)
+
+    # --- J: мягкое удаление (архив) — данные на диске целы
+    cat3 = base.add_category("Временная")
+    base.add_fragment(cat3["id"], "тестовое слово")
+    base.archive_category(cat3["id"])
+    cat_j = base.get_category(cat3["id"])
+    check("J: категория архивирована",
+          cat_j["active"] is False and cat_j["archived"] is True)
+    check("J: папка на диске цела", Path(cat_j["_dir"]).exists())
+    check("J: фрагменты целы", len(base.fragments(cat3["id"])) == 1)
+    check("J: скрыта из активного списка",
+          all(c["id"] != cat3["id"] for c in base.categories(include_archived=False)))
+
+    # --- K: восстановление архивной категории
+    base.restore_category(cat3["id"])
+    cat_k = base.get_category(cat3["id"])
+    check("K: восстановлена с прежним ID",
+          cat_k["id"] == cat3["id"] and cat_k["active"] is True
+          and cat_k["archived"] is False)
+    check("K: фрагменты целы", len(base.fragments(cat3["id"])) == 1)
+
+    # --- M: поиск по фрагменту (нормализация, регистр)
+    f_found = base.find_fragment(cat2["id"], "БЕТОН")
+    check("M: поиск без учёта регистра",
+          f_found is not None and f_found["text"] == "бетон")
+    check("M: похожее слово не находится",
+          base.find_fragment(cat2["id"], "бетончик") is None)
+
+    # --- N: подсчёт повторов одного фрагмента в ОДНОМ тексте
+    ds_dir2 = tmp / "datasets" / "ds_stats"
+    ds2 = mb.DatasetStore.create(ds_dir2, name="Статистика")
+    (ds_dir2 / "texts" / "human" / "three.txt").write_text(
+        "Бетон и неон\nбетон снова\nБЕТОН!\n", encoding="utf-8")
+    ds2.build_index(base)
+    beton = base.find_fragment(cat2["id"], "бетон")
+    stats = ds2.fragment_stats(base, beton["id"])
+    check("N: total = 3 (слово встречается 3 раза)", stats["total"] == 3)
+    check("N: works_count = 1 (одно произведение)", stats["works_count"] == 1)
+    check("N: все 3 позиции доступны",
+          len(stats["works"][0]["matches"]) == 3)
+
+    # --- O: разделение статистики по вердиктам
+    (ds_dir2 / "texts" / "ai" / "ai_song.txt").write_text(
+        "бетон везде\n", encoding="utf-8")
+    ds2.build_index(base)
+    stats_o = ds2.fragment_stats(base, beton["id"])
+    check("O: вердикт «человек» посчитан",
+          stats_o["by_verdict"].get("человек", 0) == 3)
+    check("O: вердикт «ИИ» посчитан", stats_o["by_verdict"].get("ИИ", 0) == 1)
+    check("O: произведений = 2", stats_o["works_count"] == 2)
+
+    # --- L: объединение двух баз (конфликт имён → merge)
+    base2 = mb.MarkerBase.create(tmp / "marker_bases" / "base2", name="База2")
+    c_src = base2.add_category("Клише")  # то же имя, ДРУГОЙ ID
+    base2.add_fragment(c_src["id"], "неон")        # дубликат
+    base2.add_fragment(c_src["id"], "банальность")  # новый
+    rep_l = mb.merge_bases(base, base2, conflict="merge")
+    check("L: конфликт имён → слияние", rep_l["categories_merged"] == 1)
+    check("L: дубликат пропущен", rep_l["fragments_skipped"] == 1)
+    check("L: новый фрагмент добавлен", rep_l["fragments_added"] == 1)
+    merged_cat = base.find_category_by_name("Клише")
+    texts_l = [f["text"] for f in base.fragments(merged_cat["id"])]
+    check("L: фрагменты в той же категории", "банальность" in texts_l)
+    check("L: источник импорта сохранён",
+          any(str(f.get("source", "")).startswith("import:")
+              for f in base.fragments(merged_cat["id"])))
+    check("L: одинаковый текст в РАЗНЫХ категориях не объединяется",
+          base.find_fragment(cat["id"], "банальность") is None)
+
+    # --- S: экспорт базы в JSONL/CSV
+    out_jsonl = tmp / "export.jsonl"
+    n_s = base.export_jsonl(out_jsonl)
+    check("S: экспорт JSONL", out_jsonl.exists() and n_s > 0)
+    line = json.loads(out_jsonl.read_text(encoding="utf-8").splitlines()[0])
+    check("S: формат записи JSONL (все поля ТЗ)",
+          all(k in line for k in ("id", "category_id", "category_name", "text",
+                                  "normalized", "kind", "source", "active",
+                                  "created_at", "updated_at")))
+    out_csv = tmp / "export.csv"
+    n_csv = base.export_csv(out_csv)
+    check("S: экспорт CSV", out_csv.exists() and n_csv == n_s)
+
+    # --- T: экспорт обучающего датасета (подготовка, НЕ обучение)
+    records, report = mb.build_training_export(ds2, base)
+    check("T: структура записи для ML",
+          all(("text" in r and "verdict" in r and "dataset" in r
+               and "annotations" in r) for r in records))
+    check("T: отчёт о количестве примеров",
+          report["texts"] == 2 and report["annotations"] >= 4)
+    ann = records[0]["annotations"][0]
+    check("T: аннотация {start, end, text, categories}",
+          all(k in ann for k in ("start", "end", "text", "categories")))
+    n_t = mb.export_training_jsonl(records, tmp / "train.jsonl")
+    check("T: обучающий JSONL", (tmp / "train.jsonl").exists() and n_t == 2)
+    n_t2 = mb.export_training_csv(records, tmp / "train.csv")
+    check("T: обучающий CSV", (tmp / "train.csv").exists() and n_t2 >= 4)
+    _rec_ai, rep_ai = mb.build_training_export(ds2, base, verdicts=["ИИ"])
+    check("T: фильтр по вердикту", rep_ai["texts"] == 1)
+    _rec_b, rep_b = mb.build_training_export(ds2, base, balance=True)
+    check("T: балансировка классов", rep_b["texts"] == 2)
+
+    # --- U: обратная совместимость (миграция со старой модели)
+    base3 = mb.MarkerBase.create(tmp / "marker_bases" / "legacy", name="Legacy")
+    old_cats = [{"name": "Клише", "color": "#fff000"}, "Старая категория"]
+    old_lib = ["фраза один", "фраза два"]
+    lib_file = tmp / "markers" / "library.json"
+    lib_file.write_text(json.dumps(old_lib, ensure_ascii=False), encoding="utf-8")
+    rep_u = mb.migrate_legacy(old_cats, old_lib, base3, backup_paths=[lib_file])
+    check("U: старые категории мигрировали", rep_u["categories_created"] == 2)
+    check("U: library.json импортирован в «Библиотека»",
+          rep_u["library_imported"] == 2)
+    lib_cat = base3.find_category_by_name("Библиотека")
+    check("U: library.json НЕ удалён", lib_file.exists())
+    check("U: фразы в категории",
+          bool(lib_cat) and len(base3.fragments(lib_cat["id"])) == 2)
+    rep_u2 = mb.migrate_legacy(old_cats, old_lib, base3)
+    check("U: миграция идемпотентна (без дублей)",
+          rep_u2["categories_created"] == 0
+          and len(base3.fragments(lib_cat["id"])) == 2)
+
+    # --- V: изоляция во временной папке
+    check("V: DATASETS_DIR подменён на tmp",
+          str(mt.DATASETS_DIR).startswith(str(tmp)))
+    check("V: MARKER_BASES_DIR подменён на tmp",
+          str(mt.MARKER_BASES_DIR).startswith(str(tmp)))
+
+
+def test_real_data_untouched():
+    """Тест W: реальные data/ не изменяются во время тестов."""
+    print("\n[14] W: реальные data/ не изменяются")
+    check("W: DATASETS_DIR подменён (не реальный путь)",
+          mt.DATASETS_DIR != _REAL_DATASETS_DIR)
+    check("W: MARKER_BASES_DIR подменён (не реальный путь)",
+          mt.MARKER_BASES_DIR != _REAL_MARKER_BASES_DIR)
+    cur = (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+           if _REAL_DATASETS_DIR.exists() else [])
+    check("W: в реальных data/datasets нет новых папок", cur == _REAL_DS_SNAPSHOT)
+    cur_mb = (sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir())
+              if _REAL_MARKER_BASES_DIR.exists() else [])
+    check("W: в реальных data/marker_bases нет новых папок",
+          cur_mb == _REAL_MB_SNAPSHOT)
+
+
+def gui_marker_base(tmp):
+    """Тесты P–R: открытие произведения из результата поиска, подсветка
+    ВСЕХ повторных совпадений тегом search_hit, навигация
+    «Предыдущее»/«Следующее»."""
+    print("\n[15] GUI: открытие произведения, подсветка, навигация (P–R)")
+    import tkinter as tk
+
+    mt.messagebox = FakeBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    root.update()
+
+    # категория + фрагмент в активной базе приложения
+    cat = app.mb_base.add_category("Поисковая", "#123456")
+    frag = app.mb_base.add_fragment(cat["id"], "бетон")
+
+    # произведение с ТРЕМЯ повторами в linked-датасете
+    f = mt.LABELED_DIR / "ИИ" / "for_search.txt"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("бетон вокруг\nбетон снова\nБЕТОН!\n", encoding="utf-8")
+    app.mb_dataset.build_index(app.mb_base)
+    root.update()
+
+    # --- P: открытие произведения из результата поиска
+    app._mb_open_work(str(f), "ИИ", frag)
+    root.update()
+    check("P: текст открыт в редакторе", "бетон" in app.text.get("1.0", "end"))
+    check("P: вердикт восстановлен", app.current_verdict == "ИИ")
+    check("P: файл НЕ перенесён (вердикт — атрибут)", f.exists())
+
+    # --- Q: подсветка ВСЕХ повторных совпадений
+    ranges = app.text.tag_ranges("search_hit")
+    check("Q: 3 совпадения найдены", len(app.search_hits) == 3)
+    check("Q: 3 диапазона подсветки search_hit", len(ranges) == 6)  # 3 пары
+    check("Q: пользовательские метки не тронуты", not app.marks)
+
+    # старый поисковой подсветки после нового поиска не остаётся
+    app._mb_open_work(str(f), "ИИ", frag)
+    root.update()
+    check("Q: повторный поиск не удваивает подсветку",
+          len(app.text.tag_ranges("search_hit")) == 6)
+
+    # --- R: навигация между совпадениями
+    check("R: панель навигации показана", app.search_nav is not None)
+    app._mb_search_nav_go(1)
+    check("R: «Следующее» → второе совпадение", app.search_hit_idx == 1)
+    app._mb_search_nav_go(1)
+    check("R: третье совпадение", app.search_hit_idx == 2)
+    app._mb_search_nav_go(1)
+    check("R: замыкание на первое", app.search_hit_idx == 0)
+    app._mb_search_nav_go(-1)
+    check("R: «Предыдущее» → последнее", app.search_hit_idx == 2)
+    check("R: счётчик «3 из 3»",
+          app._mb_nav_label.cget("text") == "3 из 3")
+    app._mb_clear_search_nav()
+    check("R: «Закрыть подсветку» снимает теги",
+          not app.text.tag_ranges("search_hit"))
+    check("R: панель закрыта", app.search_nav is None)
+
+    # фраза из нескольких слов: ищется по нормализованному тексту (через
+    # пунктуацию); похожее, но НЕ совпадающее написание НЕ подсвечивается
+    frag2 = app.mb_base.add_fragment(cat["id"], "бетон вокруг")
+    f2 = mt.LABELED_DIR / "ИИ" / "phrase_search.txt"
+    f2.write_text("Бетон, вокруг! и бетончик вокруг нас\n", encoding="utf-8")
+    app._mb_open_work(str(f2), "ИИ", frag2)
+    root.update()
+    check("R: фраза через пунктуацию найдена (1 точное совпадение)",
+          len(app.search_hits) == 1)
+    if app.search_hits:
+        s, e = app.search_hits[0]
+        matched = app.text.get(app._to_linecol(s), app._to_linecol(e))
+        check("R: подсвечены ТОЧНЫЕ символы оригинала (фраза через пунктуацию)",
+              mt.mb.compact_form(matched) == "бетон вокруг")
+        check("R: похожее «бетончик» НЕ подсвечено",
+              "бетончик" not in matched.lower())
+
+    root.destroy()
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -2041,13 +2371,17 @@ def main():
         test_comment_and_quotes()
         test_textmarks_brand_preview()
         test_grouped_multicat(tmp)
+        test_marker_base(tmp)
         gui_smoke(tmp)
         gui_comment_and_panel(tmp)
         gui_textmarks_brand_preview(tmp)
         gui_grouped_marks(tmp)
+        gui_marker_base(tmp)
         gui_layout_theme_tray(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+    test_real_data_untouched()
 
     print("\n" + "=" * 60)
     print("ИТОГ: PASSED=%d  FAILED=%d" % (PASS, FAIL))

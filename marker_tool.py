@@ -36,6 +36,8 @@ except Exception:
     _PILImage = None
     _TRAY_OK = False
 
+import marker_base as mb  # база маркеров, датасеты, индекс вхождений (чистая логика)
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 QUEUE_DIR = DATA_DIR / "texts"
@@ -47,6 +49,10 @@ LIBRARY_FILE = MARKERS_DIR / "library.json"
 LABELS_CSV = DATA_DIR / "labels.csv"
 REPORTS_DIR = DATA_DIR / "reports"
 CUSTOM_VERDICTS_FILE = MARKERS_DIR / "custom_verdicts.json"
+# Новые сущности (задача «база фрагментов»): датасеты и базы маркеров.
+# Пути относительные (внутри data/), активные ID хранятся в settings.json.
+DATASETS_DIR = DATA_DIR / "datasets"
+MARKER_BASES_DIR = DATA_DIR / "marker_bases"
 
 DEFAULT_DATASET_DIR = r"C:\dev\datasets"
 
@@ -166,7 +172,12 @@ def normalize_categories(raw):
         if isinstance(item, dict):
             name = str(item.get("name") or "").strip() or "Без имени"
             color = item.get("color") or PALETTE[len(out) % len(PALETTE)]
-            out.append({"name": name, "color": color})
+            cat = {"name": name, "color": color}
+            # стабильный технический ID категории (база маркеров): если был —
+            # сохраняем, переименование не ломает связи
+            if item.get("id"):
+                cat["id"] = str(item["id"])
+            out.append(cat)
         elif isinstance(item, (list, tuple)) and item:
             name = str(item[0])
             color = str(item[1]) if len(item) > 1 else PALETTE[len(out) % len(PALETTE)]
@@ -1624,6 +1635,66 @@ class App:
         self.tray_icon = None
         self.tray_available = bool(_TRAY_OK)
 
+        # --- база маркеров и датасеты (задача «база фрагментов») ------------
+        # self.mb_base — активная база маркеров (MarkerBase),
+        # self.mb_dataset — активный датасет (DatasetStore).
+        # Ошибки инициализации не должны ронять станок — деградируем тихо.
+        self.mb_base = None
+        self.mb_dataset = None
+        self._mb_init_error = None
+        self._mb_migration_report = {}
+        try:
+            self.mb_base = self._ensure_marker_base(st)
+            self.mb_dataset = self._ensure_dataset(st)
+        except Exception as exc:  # noqa: BLE001
+            self._mb_init_error = str(exc)
+        # состояние вкладок «Датасеты» и «База маркеров» окна «База»
+        self.mb_cat_sel = None        # id выбранной категории базы
+        self.mb_frag_sel = None       # id выбранного фрагмента
+        self.mb_cat_filter = "активные"   # активные/архивные/все
+        self.mb_search_var = None     # поиск по произведениям (вкладка «Файлы»)
+        self.mb_frag_search_var = None  # поиск по фрагментам
+        self.mb_verdict_filter = "все"   # фильтр вхождений по вердикту
+        self.mb_exact_var = None      # точное совпадение при поиске фрагментов
+        self.mb_sort_var = "alpha"    # alpha/uses/works/updated
+        self.mb_stats_win = None      # окно статистики фрагмента
+        self.search_hits = []         # [(start, end)] текущей подсветки поиска
+        self.search_hit_idx = -1      # индекс текущего совпадения
+        self.search_nav = None        # панель навигации (счётчик + кнопки)
+        # виджеты вкладок «Датасеты»/«База маркеров» (создаются в _open_base)
+        self.mb_ds_list = None
+        self.mb_ds_view = None
+        self.mb_ds_entries = []
+        self.mb_ds_info = None
+        self.mb_tr_fmt = None
+        self.mb_tr_verdict = None
+        self.mb_tr_cat = None
+        self.mb_tr_cat_box = None
+        self.mb_tr_balance = None
+        self.mb_tr_info = None
+        self.mb_base_box = None
+        self.mb_base_var = None
+        self.mb_cat_list = None
+        self.mb_cat_entries = []
+        self.mb_cat_filter_var = None
+        self.mb_cat_search_var = None
+        self.mb_frag_list = None
+        self.mb_frag_entries = []
+        self.mb_frag_search_var = None
+        self.mb_exact_var = None
+        self.mb_verdict_var = None
+        self.mb_sort_combo = None
+        self.mb_frag_count_label = None
+        self.mb_frag_text = None
+        self.mb_kind_var = None
+        self.mb_source_entry = None
+        self.mb_note = None
+        self.mb_stats_label = None
+        self._mb_stats_tabs = {}
+        self._mb_nav_label = None
+        self._mb_index_dirty = False
+        self._mb_last_export_report = None
+
         self._build()
         self._apply_alpha()
         self._apply_accent()
@@ -1635,6 +1706,37 @@ class App:
         if self.tray_available and self.var_tray.get():
             self._setup_tray()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # --- база маркеров и датасеты: инициализация -------------------------
+
+    def _ensure_marker_base(self, st):
+        """Активная база маркеров: создать при отсутствии, мигрировать
+        категории settings.json и library.json (идемпотентно; при ошибке —
+        резервные копии файлов). Пути относительные: data/marker_bases/<id>."""
+        base_id = str(st.get("active_marker_base") or "default").strip() or "default"
+        root = MARKER_BASES_DIR / base_id
+        if (root / "base.json").exists():
+            base = mb.MarkerBase(root)
+        else:
+            base = mb.MarkerBase.create(root, name=base_id)
+        self._mb_migration_report = mb.migrate_legacy(
+            self.cats, self.library, base,
+            backup_paths=[SETTINGS_FILE, LIBRARY_FILE])
+        try:
+            base.sync_from_disk()  # переименования папок и drop-файлы на диске
+        except Exception:
+            pass
+        return base
+
+    def _ensure_dataset(self, st):
+        """Активный датасет: «default» связывается с data/labeled (данные НЕ
+        копируются — индекс строится по существующим вердикт-папкам);
+        остальные — по dataset.json в data/datasets/<id>."""
+        ds_id = str(st.get("active_dataset") or "default").strip() or "default"
+        root = DATASETS_DIR / ds_id
+        if (root / "dataset.json").exists():
+            return mb.DatasetStore(root)
+        return mb.DatasetStore.link(root, LABELED_DIR, name=ds_id)
 
     # --- настройки -----------------------------------------------------
 
@@ -1669,6 +1771,11 @@ class App:
             "last_author": self.last_author,
             "last_comment": self.last_comment,
             "reviewer_comments": self.reviewer_comments,
+            # активные датасет и база маркеров (ID, не абсолютные пути)
+            "active_dataset": (self.mb_dataset.meta.get("id")
+                               if self.mb_dataset else "default"),
+            "active_marker_base": (self.mb_base.meta.get("id")
+                                   if self.mb_base else "default"),
         })
         SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -2296,15 +2403,73 @@ class App:
         name = simpledialog.askstring("Новая категория", "Название:", parent=self.root)
         if not name or not name.strip():
             return
-        self.cats.append({"name": name.strip(), "color": PALETTE[len(self.cats) % len(PALETTE)]})
+        cat = {"name": name.strip(),
+               "color": PALETTE[len(self.cats) % len(PALETTE)],
+               # стабильный ID — связь со базой маркеров переживает переименования
+               "id": mb.new_id("cat")}
+        self.cats.append(cat)
+        self._mb_mirror_new_category(cat)
         self._save_settings()
         self._refresh_categories()
 
+    def _mb_mirror_new_category(self, cat):
+        """Создать категорию в активной базе маркеров с тем же ID."""
+        if self.mb_base is None:
+            return
+        try:
+            self.mb_base.add_category(cat["name"], cat.get("color", "#CCCCCC"),
+                                      cat_id=cat.get("id"))
+        except Exception:
+            pass
+
+    def _mb_mirror_rename_category(self, old_name, new_name):
+        """Переименование категории в базе маркеров: находим по стабильному ID
+        (или по старому имени), переименовываем — ID и фрагменты сохраняются."""
+        if self.mb_base is None:
+            return
+        try:
+            cat = None
+            for c in self.cats:
+                if c.get("name") == new_name and c.get("id"):
+                    cat = self.mb_base.get_category(c["id"])
+                    break
+            if cat is None:
+                cat = self.mb_base.find_category_by_name(old_name)
+            if cat is not None:
+                self.mb_base.rename_category(cat["id"], new_name)
+        except Exception:
+            pass
+
+    def _mb_mirror_category_color(self, name, color):
+        if self.mb_base is None:
+            return
+        try:
+            cat = self.mb_base.find_category_by_name(name)
+            if cat is not None:
+                cat["color"] = color
+                self.mb_base._write_category(cat)
+        except Exception:
+            pass
+
+    def _mb_archive_category(self, name):
+        """Мягкое удаление в базе: active=false, данные на диске целы."""
+        if self.mb_base is None:
+            return
+        try:
+            cat = self.mb_base.find_category_by_name(name)
+            if cat is not None:
+                self.mb_base.archive_category(cat["id"])
+        except Exception:
+            pass
+
     def _rename_category(self, k):
+        old_name = self.cats[k]["name"]
         name = simpledialog.askstring("Переименовать", "Новое название:",
-                                      initialvalue=self.cats[k]["name"], parent=self.root)
+                                      initialvalue=old_name, parent=self.root)
         if name and name.strip():
-            self.cats[k]["name"] = name.strip()
+            new_name = name.strip()
+            self.cats[k]["name"] = new_name
+            self._mb_mirror_rename_category(old_name, new_name)
             self._save_settings()
             self._refresh_categories()
 
@@ -2318,7 +2483,9 @@ class App:
             # Невалидный цвет уронил бы tag_configure при отрисовке меток.
             messagebox.showerror("Цвет", "Нужен HEX-код вида #RRGGBB.", parent=self.root)
             return
+        old_name = self.cats[k]["name"]
         self.cats[k]["color"] = color
+        self._mb_mirror_category_color(old_name, color)
         self._save_settings()
         self._refresh_categories()
 
@@ -2341,6 +2508,8 @@ class App:
             if cs2:
                 new_marks[i] = [ci if ci < k else ci - 1 for ci in cs2]
         self.marks = new_marks
+        # в базе маркеров — мягкое удаление (архив): папка и фрагменты целы
+        self._mb_archive_category(name)
         del self.cats[k]
         if self.active_cat >= len(self.cats):
             self.active_cat = max(0, len(self.cats) - 1)
@@ -2983,6 +3152,10 @@ class App:
             self.base_win.lift()
             self._base_fill_list()
             self._reports_fill()
+            try:
+                self._mb_refresh_all()
+            except Exception:
+                pass
             return
         self.base_win = None
         win = tk.Toplevel(self.root)
@@ -2992,10 +3165,24 @@ class App:
 
         self.base_nb = ttk.Notebook(win)
         self.base_nb.pack(fill="both", expand=True, padx=4, pady=4)
+        datasets_tab = tk.Frame(self.base_nb)
+        self.base_nb.add(datasets_tab, text="Датасеты")
+        markers_tab = tk.Frame(self.base_nb)
+        self.base_nb.add(markers_tab, text="База маркеров")
         files_tab = tk.Frame(self.base_nb)
         self.base_nb.add(files_tab, text="Файлы")
         reports_tab = tk.Frame(self.base_nb)
         self.base_nb.add(reports_tab, text="Отчёты")
+        try:
+            self._build_tab_datasets(datasets_tab)
+            self._build_tab_markers(markers_tab)
+            self._mb_fill_datasets()
+            self._mb_fill_base_box()
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
+        except Exception as exc:
+            if not getattr(self, "_mb_init_error", None):
+                self._mb_init_error = "вкладки Базы: %s" % exc
 
         # --- строка поиска (подстрока в тексте файла, регистронезависимо)
         srow = tk.Frame(files_tab)
@@ -3414,6 +3601,1319 @@ class App:
             messagebox.showinfo("Импорт папки", "Импортировано файлов: %d → %s" % (n, verdict),
                                 parent=self.base_win)
         tk.Button(ask, text="Импортировать", command=go).pack(pady=6)
+
+    # ================================================================
+    # Вкладка «БАЗА»: датасеты и база маркеров
+    # ================================================================
+
+    def _mb_plural_uses(self, total, works):
+        """«12 использований в 5 произведениях» — согласование числа."""
+        if total % 10 == 1 and total % 100 != 11:
+            u = "использование"
+        elif total % 10 in (2, 3, 4) and total % 100 not in (12, 13, 14):
+            u = "использования"
+        else:
+            u = "использований"
+        w = "произведении" if (works % 10 == 1 and works % 100 != 11) \
+            else "произведениях"
+        return "%d %s в %d %s" % (total, u, works, w)
+
+    def _mb_mark_index_dirty(self):
+        """Индекс вхождений устарел — пересобрать при следующем показе."""
+        self._mb_index_dirty = True
+
+    def _mb_index_ensure_fresh(self):
+        if self.mb_dataset is None or self.mb_base is None:
+            return
+        try:
+            if getattr(self, "_mb_index_dirty", False) \
+                    or self.mb_dataset.index_is_stale(self.mb_base):
+                self.mb_dataset.build_index(self.mb_base)
+                self._mb_index_dirty = False
+        except Exception:
+            pass
+
+    def _mb_index_counts(self):
+        """fragment_id -> (total, works_count) из индекса (кэш на показ)."""
+        counts = {}
+        if self.mb_dataset is None:
+            return counts
+        try:
+            for r in self.mb_dataset.index_records():
+                fid = r.get("fragment_id")
+                t, w = counts.get(fid, (0, 0))
+                counts[fid] = (t + int(r.get("count") or 0), w + 1)
+        except Exception:
+            pass
+        return counts
+
+    # --- вкладка «Датасеты» ------------------------------------------
+
+    def _build_tab_datasets(self, parent):
+        top = tk.Frame(parent)
+        top.pack(fill="x", padx=6, pady=4)
+        self.mb_ds_info = tk.Label(top, text="", anchor="w", justify="left")
+        self.mb_ds_info.pack(side="left", fill="x", expand=True)
+
+        row = tk.Frame(parent)
+        row.pack(fill="x", padx=6, pady=2)
+        tk.Button(row, text="Создать новый датасет…",
+                  command=self._mb_create_dataset).pack(side="left", padx=2)
+        tk.Button(row, text="Подключить датасет…",
+                  command=self._import_dataset).pack(side="left", padx=2)
+        tk.Button(row, text="Открыть папку датасета",
+                  command=self._mb_open_dataset_folder).pack(side="left", padx=2)
+        tk.Button(row, text="Обновить индекс",
+                  command=self._mb_rebuild_index).pack(side="left", padx=2)
+        tk.Button(row, text="Настройки датасета…",
+                  command=self._mb_dataset_settings).pack(side="left", padx=2)
+        tk.Button(row, text="Импортировать в датасет…",
+                  command=self._mb_import_to_dataset).pack(side="left", padx=2)
+
+        mid = tk.Frame(parent)
+        mid.pack(fill="both", expand=True, padx=6)
+        self.mb_ds_list = tk.Listbox(mid, width=40, exportselection=False,
+                                     font=self._list_font())
+        self.mb_ds_list.pack(side="left", fill="y")
+        self.mb_ds_list.bind("<<ListboxSelect>>", lambda e: self._mb_select_dataset())
+        self.mb_ds_view = tk.Text(mid, wrap="word", font=self._text_font())
+        self.mb_ds_view.pack(side="left", fill="both", expand=True, padx=6)
+
+        # --- раздел «Обучение/Экспорт»
+        exp = tk.LabelFrame(parent, text="Обучение / Экспорт")
+        exp.pack(fill="x", padx=6, pady=4)
+        frow = tk.Frame(exp)
+        frow.pack(fill="x", padx=4, pady=2)
+        tk.Label(frow, text="Формат:").pack(side="left")
+        self.mb_tr_fmt = tk.StringVar(value="JSONL")
+        ttk.Combobox(frow, textvariable=self.mb_tr_fmt, width=8, state="readonly",
+                     values=["JSONL", "CSV"]).pack(side="left", padx=4)
+        tk.Label(frow, text="Вердикт:").pack(side="left", padx=(8, 0))
+        self.mb_tr_verdict = tk.StringVar(value="все")
+        ttk.Combobox(frow, textvariable=self.mb_tr_verdict, width=12, state="readonly",
+                     values=["все"] + VERDICTS).pack(side="left", padx=4)
+        tk.Label(frow, text="Категории:").pack(side="left", padx=(8, 0))
+        self.mb_tr_cat = tk.StringVar(value="все")
+        self.mb_tr_cat_box = ttk.Combobox(frow, textvariable=self.mb_tr_cat,
+                                          width=18, state="readonly")
+        self.mb_tr_cat_box.pack(side="left", padx=4)
+        self.mb_tr_balance = tk.BooleanVar(value=False)
+        tk.Checkbutton(frow, text="балансировка классов",
+                       variable=self.mb_tr_balance).pack(side="left", padx=8)
+        brow = tk.Frame(exp)
+        brow.pack(fill="x", padx=4, pady=(2, 4))
+        tk.Button(brow, text="Экспортировать датасет…",
+                  command=self._mb_export_dataset).pack(side="left", padx=2)
+        tk.Button(brow, text="Отчёт о примерах",
+                  command=self._mb_export_report).pack(side="left", padx=2)
+        self.mb_tr_info = tk.Label(brow, text="", anchor="w")
+        self.mb_tr_info.pack(side="left", padx=8)
+
+        self._mb_fill_datasets()
+
+    def _mb_fill_datasets(self):
+        if self.mb_ds_list is None:
+            return
+        try:
+            if not self.mb_ds_list.winfo_exists():
+                return
+        except Exception:
+            return
+        self.mb_ds_list.delete(0, "end")
+        self.mb_ds_entries = mb.list_datasets(DATASETS_DIR)
+        active = (self.mb_dataset.meta.get("id") if self.mb_dataset else None)
+        for meta in self.mb_ds_entries:
+            mark = "→ " if meta.get("id") == active else "   "
+            kind = "linked" if meta.get("linked") else (
+                "external" if meta.get("external") else "свой")
+            self.mb_ds_list.insert("end", "%s%s [%s]" % (mark, meta.get("name"), kind))
+        if self.mb_ds_view is not None:
+            try:
+                self.mb_ds_view.delete("1.0", "end")
+                if self.mb_dataset is not None:
+                    texts = self.mb_dataset.texts()
+                    per = {}
+                    for t in texts:
+                        per[t["verdict"]] = per.get(t["verdict"], 0) + 1
+                    if self.mb_base is not None:
+                        stale = (" (индекс устарел)"
+                                 if self.mb_dataset.index_is_stale(self.mb_base) else "")
+                    else:
+                        stale = ""
+                    self.mb_ds_view.insert("1.0", (
+                        "Активный датасет: %s\n"
+                        "Путь: %s\n"
+                        "Произведений: %d%s\n\n"
+                        "По вердиктам: %s\n\n"
+                        "Категории базы маркеров и фрагменты — на вкладке «База маркеров».\n"
+                        "Индекс вхождений: %s" % (
+                            self.mb_dataset.meta.get("name"),
+                            self.mb_dataset.root_dir,
+                            len(texts), stale,
+                            ", ".join("%s: %d" % (v, per.get(v, 0)) for v in VERDICTS),
+                            self.mb_dataset.index_file)))
+            except Exception:
+                pass
+        # счётчики текстов и индекс вcombobox категорий экспорта
+        if self.mb_base is not None:
+            try:
+                names = ["все"] + [c["name"] for c in self.mb_base.categories()
+                                   if c.get("active", True) and not c.get("archived")]
+                if self.mb_tr_cat_box is not None:
+                    self.mb_tr_cat_box["values"] = names
+                    if self.mb_tr_cat.get() not in names:
+                        self.mb_tr_cat.set("все")
+            except Exception:
+                pass
+
+    def _mb_select_dataset(self):
+        if self.mb_ds_list is None:
+            return
+        pos = self.mb_ds_list.curselection()
+        if not pos or pos[0] >= len(getattr(self, "mb_ds_entries", [])):
+            return
+        meta = self.mb_ds_entries[pos[0]]
+        root = Path(meta.get("_dir") or (DATASETS_DIR / meta.get("id", "")))
+        try:
+            self.mb_dataset = mb.DatasetStore(root)
+            self._save_settings()
+            self._mb_fill_datasets()
+            self._flash_status("Активный датасет: %s" % meta.get("name"))
+        except Exception as exc:
+            self._flash_status("Ошибка выбора датасета: %s" % exc)
+
+    def _mb_create_dataset(self):
+        """Диалог создания датасета: имя, папка, описание, автор/проект, тип,
+        использовать ли текущую базу маркеров, создавать ли категории."""
+        parent = self.base_win if self._base_alive() else self.root
+        ask = tk.Toplevel(parent)
+        ask.title("Новый датасет")
+        ask.attributes("-topmost", True)
+        form = tk.Frame(ask)
+        form.pack(padx=12, pady=8)
+        tk.Label(form, text="Имя:").grid(row=0, column=0, sticky="w")
+        name_var = tk.StringVar(value="my_dataset")
+        tk.Entry(form, textvariable=name_var, width=36).grid(row=0, column=1, pady=2)
+        tk.Label(form, text="Папка хранения:").grid(row=1, column=0, sticky="w")
+        dir_var = tk.StringVar(value=str(DATASETS_DIR / "my_dataset"))
+        tk.Entry(form, textvariable=dir_var, width=36).grid(row=1, column=1, pady=2)
+
+        def pick_dir():
+            d = filedialog.askdirectory(initialdir=str(DATASETS_DIR), parent=ask)
+            if d:
+                dir_var.set(d)
+        tk.Button(form, text="Обзор…", command=pick_dir).grid(row=1, column=2)
+
+        tk.Label(form, text="Описание:").grid(row=2, column=0, sticky="w")
+        desc_var = tk.StringVar(value="")
+        tk.Entry(form, textvariable=desc_var, width=36).grid(row=2, column=1, pady=2)
+        tk.Label(form, text="Автор / проект:").grid(row=3, column=0, sticky="w")
+        author_var = tk.StringVar(value="")
+        tk.Entry(form, textvariable=author_var, width=36).grid(row=3, column=1, pady=2)
+        tk.Label(form, text="Категория / тип:").grid(row=4, column=0, sticky="w")
+        type_var = tk.StringVar(value="")
+        tk.Entry(form, textvariable=type_var, width=36).grid(row=4, column=1, pady=2)
+        use_base = tk.BooleanVar(value=True)
+        tk.Checkbutton(form, text="использовать текущую базу маркеров",
+                       variable=use_base).grid(row=5, column=0, columnspan=2, sticky="w")
+        make_cats = tk.BooleanVar(value=False)
+        tk.Checkbutton(form, text="создать категории по умолчанию (из станка)",
+                       variable=make_cats).grid(row=6, column=0, columnspan=2, sticky="w")
+
+        def go():
+            name = name_var.get().strip()
+            if not name:
+                messagebox.showwarning("Датасет", "Укажите имя.", parent=ask)
+                return
+            folder = Path(dir_var.get().strip() or (DATASETS_DIR / name))
+            if (folder / "dataset.json").exists():
+                messagebox.showwarning("Датасет",
+                                       "В папке уже есть датасет: %s" % folder,
+                                       parent=ask)
+                return
+            try:
+                ds = mb.DatasetStore.create(
+                    folder, name=name, description=desc_var.get().strip(),
+                    author=author_var.get().strip(), type_=type_var.get().strip(),
+                    marker_base=(self.mb_base.meta.get("id")
+                                 if (use_base.get() and self.mb_base) else ""),
+                    create_default_categories=make_cats.get())
+                if make_cats.get() and self.mb_base is not None:
+                    for c in self.cats:
+                        try:
+                            self.mb_base.add_category(c["name"],
+                                                      c.get("color", "#CCCCCC"),
+                                                      cat_id=c.get("id"))
+                        except Exception:
+                            pass
+                self.mb_dataset = ds
+                self._save_settings()
+                ask.destroy()
+                self._mb_fill_datasets()
+                self._flash_status("Датасет создан: %s" % name)
+            except Exception as exc:
+                messagebox.showerror("Датасет", "Не удалось создать: %s" % exc,
+                                     parent=ask)
+        tk.Button(ask, text="Создать", command=go).pack(pady=6)
+
+    def _mb_open_dataset_folder(self):
+        if self.mb_dataset is None:
+            return
+        folder = self.mb_dataset.root_dir
+        try:
+            if os.name == "nt":
+                os.startfile(str(folder))  # noqa: S606 — Windows
+            elif sys.platform == "darwin":
+                os.system('open "%s"' % folder)
+            else:
+                os.system('xdg-open "%s"' % folder)
+        except Exception as exc:
+            self._flash_status("Не удалось открыть папку: %s" % exc)
+
+    def _mb_rebuild_index(self):
+        if self.mb_dataset is None or self.mb_base is None:
+            self._flash_status("Индекс: датасет или база не выбраны")
+            return
+        try:
+            rep = self.mb_dataset.build_index(self.mb_base)
+            self._mb_index_dirty = False
+            self._flash_status("Индекс: записей %d, произведений %d"
+                               % (rep["records"], rep["texts"]))
+            self._mb_fill_datasets()
+            self._mb_fill_fragments()
+        except Exception as exc:
+            messagebox.showerror("Индекс", "Ошибка пересборки: %s" % exc,
+                                 parent=self.base_win)
+
+    def _mb_dataset_settings(self):
+        if self.mb_dataset is None:
+            return
+        meta = self.mb_dataset.meta
+        ask = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        ask.title("Настройки датасета")
+        ask.attributes("-topmost", True)
+        form = tk.Frame(ask)
+        form.pack(padx=12, pady=8)
+        tk.Label(form, text="Описание:").grid(row=0, column=0, sticky="w")
+        desc = tk.StringVar(value=str(meta.get("description") or ""))
+        tk.Entry(form, textvariable=desc, width=40).grid(row=0, column=1)
+        tk.Label(form, text="Автор / проект:").grid(row=1, column=0, sticky="w")
+        author = tk.StringVar(value=str(meta.get("author") or ""))
+        tk.Entry(form, textvariable=author, width=40).grid(row=1, column=1)
+        tk.Label(form, text="Тип:").grid(row=2, column=0, sticky="w")
+        type_ = tk.StringVar(value=str(meta.get("type") or ""))
+        tk.Entry(form, textvariable=type_, width=40).grid(row=2, column=1)
+
+        def go():
+            meta["description"] = desc.get().strip()
+            meta["author"] = author.get().strip()
+            meta["type"] = type_.get().strip()
+            try:
+                self.mb_dataset.save()
+                ask.destroy()
+                self._mb_fill_datasets()
+                self._flash_status("Настройки датасета сохранены")
+            except Exception as exc:
+                messagebox.showerror("Датасет", str(exc), parent=ask)
+        tk.Button(ask, text="Сохранить", command=go).pack(pady=6)
+
+    def _mb_import_to_dataset(self):
+        """Импорт папки .txt в датасет (texts/<вердикт>/), дедуп по хэшу."""
+        if self.mb_dataset is None:
+            self._flash_status("Сначала выберите датасет")
+            return
+        src = filedialog.askdirectory(title="Папка с .txt",
+                                      parent=self.base_win)
+        if not src:
+            return
+        ask = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        ask.title("Импорт в датасет")
+        ask.attributes("-topmost", True)
+        var = tk.StringVar(value="на разбор")
+        tk.Label(ask, text="Вердикт импортируемых файлов:").pack(padx=12, pady=4)
+        for v in VERDICTS:
+            tk.Radiobutton(ask, text=v, value=v, variable=var).pack(anchor="w", padx=20)
+
+        def go():
+            try:
+                rep = self.mb_dataset.import_files(src, var.get())
+                self._mb_mark_index_dirty()
+                ask.destroy()
+                self._mb_fill_datasets()
+                messagebox.showinfo(
+                    "Импорт в датасет",
+                    "Скопировано: %d\nПропущено дублей: %d" % (rep["copied"], rep["skipped"]),
+                    parent=self.base_win)
+                self._flash_status("В датасет: +%d, дублей %d"
+                                   % (rep["copied"], rep["skipped"]))
+            except Exception as exc:
+                messagebox.showerror("Импорт", str(exc), parent=ask)
+        tk.Button(ask, text="Импортировать", command=go).pack(pady=6)
+
+    def _mb_export_dataset(self):
+        """Экспорт обучающей разметки: JSONL/CSV, фильтр вердикта/категорий,
+        балансировка. Обучение модели НЕ выполняется — только подготовка."""
+        if self.mb_dataset is None or self.mb_base is None:
+            messagebox.showinfo("Экспорт", "Выберите датасет и базу маркеров.",
+                                parent=self.base_win)
+            return
+        verdicts = [] if self.mb_tr_verdict.get() == "все" else [self.mb_tr_verdict.get()]
+        cat_ids = None
+        if self.mb_tr_cat.get() != "все":
+            cat = self.mb_base.find_category_by_name(self.mb_tr_cat.get())
+            cat_ids = [cat["id"]] if cat else []
+        try:
+            records, report = mb.build_training_export(
+                self.mb_dataset, self.mb_base, verdicts=verdicts,
+                category_ids=cat_ids, balance=self.mb_tr_balance.get())
+        except Exception as exc:
+            messagebox.showerror("Экспорт", "Ошибка подготовки: %s" % exc,
+                                 parent=self.base_win)
+            return
+        if not records:
+            messagebox.showinfo("Экспорт", "Нет произведений под фильтр.",
+                                parent=self.base_win)
+            return
+        fmt = self.mb_tr_fmt.get()
+        ext = ".jsonl" if fmt == "JSONL" else ".csv"
+        path = filedialog.asksaveasfilename(
+            defaultextension=ext,
+            initialfile="training_%s%s" % (self.mb_dataset.meta.get("id", "dataset"), ext),
+            filetypes=[("JSONL", "*.jsonl"), ("CSV", "*.csv")],
+            parent=self.base_win)
+        if not path:
+            return
+        try:
+            if fmt == "JSONL":
+                mb.export_training_jsonl(records, path)
+            else:
+                mb.export_training_csv(records, path)
+        except Exception as exc:
+            messagebox.showerror("Экспорт", "Ошибка записи: %s" % exc,
+                                 parent=self.base_win)
+            return
+        self._mb_last_export_report = report
+        if self.mb_tr_info is not None:
+            self.mb_tr_info.config(text="Экспорт: %d произведений, %d аннотаций"
+                                   % (report["texts"], report["annotations"]))
+        messagebox.showinfo(
+            "Экспорт обучения",
+            "Файл: %s\nПроизведений: %d\nАннотаций: %d\n\n%s" % (
+                path, report["texts"], report["annotations"],
+                ", ".join("%s: %d" % (v, n) for v, n in report["by_verdict"].items())),
+            parent=self.base_win)
+        self._flash_status("Экспорт обучения: %s" % Path(path).name)
+
+    def _mb_export_report(self):
+        """Отчёт о количестве примеров по категориям (по текущему индексу)."""
+        if self.mb_dataset is None or self.mb_base is None:
+            return
+        self._mb_index_ensure_fresh()
+        counts = self._mb_index_counts()
+        lines = ["Отчёт о примерах (индекс вхождений)", ""]
+        total_ann = 0
+        for cat in self.mb_base.categories():
+            if cat.get("archived") or not cat.get("active", True):
+                continue
+            frags = self.mb_base.fragments(cat["id"])
+            act = [f for f in frags if f.get("active", True)]
+            used = [(f, counts.get(f.get("id"), (0, 0))) for f in act]
+            hits = sum(t for _, (t, _) in used)
+            total_ann += hits
+            lines.append("%s: фрагментов %d, совпадений в датасете %d"
+                         % (cat["name"], len(act), hits))
+        lines.append("")
+        lines.append("Всего совпадений: %d" % total_ann)
+        lines.append("Произведений в датасете: %d" % len(self.mb_dataset.texts()))
+        text = "\n".join(lines)
+        if self.mb_ds_view is not None:
+            try:
+                self.mb_ds_view.delete("1.0", "end")
+                self.mb_ds_view.insert("1.0", text)
+            except Exception:
+                pass
+        messagebox.showinfo("Отчёт о примерах", text, parent=self.base_win)
+
+    # --- вкладка «База маркеров» ---------------------------------------
+
+    def _build_tab_markers(self, parent):
+        # --- левая панель: базы и категории
+        left = tk.Frame(parent)
+        left.pack(side="left", fill="y", padx=4, pady=4)
+        tk.Label(left, text="База маркеров:").pack(anchor="w")
+        self.mb_base_var = tk.StringVar(value="")
+        self.mb_base_box = ttk.Combobox(left, textvariable=self.mb_base_var,
+                                        width=24, state="readonly")
+        self.mb_base_box.pack(fill="x")
+        self.mb_base_box.bind("<<ComboboxSelected>>", lambda e: self._mb_switch_base())
+        brow = tk.Frame(left)
+        brow.pack(fill="x", pady=2)
+        tk.Button(brow, text="Подключить базу…", command=self._mb_connect_base).pack(side="left")
+        tk.Button(brow, text="Объединить с базой…", command=self._mb_merge_base).pack(side="left", padx=2)
+
+        tk.Label(left, text="Категории:").pack(anchor="w", pady=(6, 0))
+        frow = tk.Frame(left)
+        frow.pack(fill="x")
+        self.mb_cat_filter_var = tk.StringVar(value=self.mb_cat_filter)
+        for v in ("активные", "архивные", "все"):
+            tk.Radiobutton(frow, text=v, value=v, variable=self.mb_cat_filter_var,
+                           command=self._mb_fill_categories).pack(side="left")
+        srow = tk.Frame(left)
+        srow.pack(fill="x", pady=2)
+        self.mb_cat_search_var = tk.StringVar(value="")
+        tk.Entry(srow, textvariable=self.mb_cat_search_var, width=20).pack(side="left")
+        tk.Button(srow, text="Найти", command=self._mb_fill_categories).pack(side="left", padx=2)
+
+        self.mb_cat_list = tk.Listbox(left, width=30, exportselection=False,
+                                      font=self._list_font())
+        self.mb_cat_list.pack(fill="y", expand=True, pady=2)
+        self.mb_cat_list.bind("<<ListboxSelect>>", lambda e: self._mb_select_cat())
+        crow = tk.Frame(left)
+        crow.pack(fill="x")
+        tk.Button(crow, text="Новая…", command=self._mb_new_category_base).pack(side="left")
+        tk.Button(crow, text="Переименовать", command=self._mb_rename_category_base).pack(side="left", padx=2)
+        crow2 = tk.Frame(left)
+        crow2.pack(fill="x", pady=2)
+        tk.Button(crow2, text="Архивировать", command=self._mb_archive_cat_base).pack(side="left")
+        tk.Button(crow2, text="Восстановить", command=self._mb_restore_cat_base).pack(side="left", padx=2)
+        crow3 = tk.Frame(left)
+        crow3.pack(fill="x")
+        tk.Button(crow3, text="Удалить из интерфейса",
+                  command=self._mb_remove_from_ui_cat).pack(side="left")
+        tk.Button(crow3, text="Удалить с диска…",
+                  command=self._mb_purge_cat_base).pack(side="left", padx=2)
+        crow4 = tk.Frame(left)
+        crow4.pack(fill="x", pady=2)
+        tk.Button(crow4, text="Экспорт категории…",
+                  command=self._mb_export_cat).pack(side="left")
+        tk.Button(crow4, text="Импорт в категорию…",
+                  command=self._mb_import_to_cat).pack(side="left", padx=2)
+
+        # --- центральная панель: фрагменты
+        mid = tk.Frame(parent)
+        mid.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        tk.Label(mid, text="Фрагменты категории:").pack(anchor="w")
+        srow2 = tk.Frame(mid)
+        srow2.pack(fill="x")
+        self.mb_frag_search_var = tk.StringVar(value="")
+        tk.Entry(srow2, textvariable=self.mb_frag_search_var, width=24).pack(side="left")
+        tk.Button(srow2, text="Поиск", command=self._mb_fill_fragments).pack(side="left", padx=2)
+        self.mb_exact_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(srow2, text="точное", variable=self.mb_exact_var,
+                       command=self._mb_fill_fragments).pack(side="left")
+        tk.Label(srow2, text="вердикт:").pack(side="left", padx=(6, 0))
+        self.mb_verdict_var = tk.StringVar(value=self.mb_verdict_filter)
+        ttk.Combobox(srow2, textvariable=self.mb_verdict_var, width=11, state="readonly",
+                     values=["все"] + VERDICTS,
+                     command=lambda e: self._mb_fill_fragments()).pack(side="left", padx=2)
+        tk.Label(srow2, text="сортировка:").pack(side="left", padx=(6, 0))
+        self.mb_sort_combo = ttk.Combobox(srow2, width=12, state="readonly",
+                                          values=["алфавит", "использования",
+                                                  "произведения", "дата правки"])
+        self.mb_sort_combo.set("алфавит")
+        self.mb_sort_combo.pack(side="left", padx=2)
+        self.mb_sort_combo.bind("<<ComboboxSelected>>", lambda e: self._mb_fill_fragments())
+        self.mb_frag_count_label = tk.Label(mid, text="", anchor="w")
+        self.mb_frag_count_label.pack(fill="x")
+
+        self.mb_frag_list = tk.Listbox(mid, exportselection=False,
+                                       font=self._list_font())
+        self.mb_frag_list.pack(fill="both", expand=True, pady=2)
+        self.mb_frag_list.bind("<<ListboxSelect>>", lambda e: self._mb_select_frag())
+        self.mb_frag_list.bind("<Double-Button-1>", lambda e: self._mb_open_frag_stats())
+        frow2 = tk.Frame(mid)
+        frow2.pack(fill="x")
+        tk.Button(frow2, text="Добавить…", command=self._mb_add_fragment).pack(side="left")
+        tk.Button(frow2, text="Изменить…", command=self._mb_edit_fragment).pack(side="left", padx=2)
+        tk.Button(frow2, text="Удалить из категории",
+                  command=self._mb_remove_fragment).pack(side="left", padx=2)
+        frow3 = tk.Frame(mid)
+        frow3.pack(fill="x", pady=2)
+        tk.Button(frow3, text="Переместить в…", command=self._mb_move_fragment).pack(side="left")
+        tk.Button(frow3, text="Объединить с…", command=self._mb_merge_fragment).pack(side="left", padx=2)
+        tk.Button(frow3, text="Найти в датасете",
+                  command=self._mb_find_in_dataset).pack(side="left", padx=2)
+
+        # --- правая панель: карточка фрагмента
+        right = tk.Frame(parent)
+        right.pack(side="left", fill="y", padx=4, pady=4)
+        tk.Label(right, text="Фрагмент:").pack(anchor="w")
+        self.mb_frag_text = tk.Entry(right, width=30)
+        self.mb_frag_text.pack(fill="x")
+        tk.Label(right, text="Тип:").pack(anchor="w", pady=(4, 0))
+        self.mb_kind_var = tk.StringVar(value="слово")
+        ttk.Combobox(right, textvariable=self.mb_kind_var, width=12, state="readonly",
+                     values=["слово", "фраза"]).pack(anchor="w")
+        tk.Label(right, text="Источник:").pack(anchor="w", pady=(4, 0))
+        self.mb_source_entry = tk.Entry(right, width=30)
+        self.mb_source_entry.pack(fill="x")
+        tk.Label(right, text="Заметка:").pack(anchor="w", pady=(4, 0))
+        self.mb_note = tk.Text(right, width=30, height=4, wrap="word")
+        self.mb_note.pack(fill="x")
+        self.mb_stats_label = tk.Label(right, text="", anchor="w", justify="left")
+        self.mb_stats_label.pack(fill="x", pady=4)
+        tk.Button(right, text="Добавить / Изменить",
+                  command=self._mb_save_fragment).pack(fill="x", pady=2)
+        tk.Button(right, text="Статистика…",
+                  command=self._mb_open_frag_stats).pack(fill="x", pady=2)
+
+        self._mb_fill_base_box()
+        self._mb_fill_categories()
+
+    def _mb_fill_base_box(self):
+        if self.mb_base_box is None:
+            return
+        bases = mb.list_marker_bases(MARKER_BASES_DIR)
+        names = [b.get("name") or b.get("id") for b in bases]
+        self.mb_base_box["values"] = names
+        if self.mb_base is not None:
+            cur = self.mb_base.meta.get("name") or self.mb_base.meta.get("id")
+            if cur in names:
+                self.mb_base_var.set(cur)
+            else:
+                self.mb_base_var.set("")
+        elif names:
+            self.mb_base_var.set(names[0])
+
+    def _mb_switch_base(self):
+        name = self.mb_base_var.get()
+        if not name:
+            return
+        root = None
+        for b in mb.list_marker_bases(MARKER_BASES_DIR):
+            if (b.get("name") or b.get("id")) == name:
+                root = Path(b.get("_dir"))
+                break
+        if root is None:
+            return
+        try:
+            self.mb_base = mb.MarkerBase(root)
+            self.mb_cat_sel = None
+            self.mb_frag_sel = None
+            self._save_settings()
+            self._mb_fill_categories()
+            self._mb_fill_fragments()
+            self._flash_status("База маркеров: %s" % name)
+        except Exception as exc:
+            self._flash_status("Ошибка базы: %s" % exc)
+
+    def _mb_connect_base(self):
+        """Подключить существующую базу (папка с base.json) или создать новую."""
+        src = filedialog.askdirectory(title="Папка базы маркеров",
+                                      parent=self.base_win)
+        if not src:
+            return
+        root = Path(src)
+        try:
+            if (root / "base.json").exists():
+                self.mb_base = mb.MarkerBase(root)
+            else:
+                self.mb_base = mb.MarkerBase.create(root, name=root.name)
+            self._save_settings()
+            self._mb_fill_base_box()
+            self._mb_fill_categories()
+            self._flash_status("База подключена: %s" % root.name)
+        except Exception as exc:
+            messagebox.showerror("База маркеров", str(exc), parent=self.base_win)
+
+    def _mb_merge_base(self):
+        """Объединить другую базу с активной: категории по stable ID или
+        нормализованному имени, фрагменты — дедуп по (category_id, normalized)."""
+        if self.mb_base is None:
+            return
+        src = filedialog.askdirectory(title="Папка базы для объединения",
+                                      parent=self.base_win)
+        if not src:
+            return
+        src_root = Path(src)
+        if not (src_root / "base.json").exists():
+            messagebox.showwarning("Объединение",
+                                   "В папке нет base.json — это не база маркеров.",
+                                   parent=self.base_win)
+            return
+        ask = tk.Toplevel(self.base_win)
+        ask.title("Объединение баз")
+        ask.attributes("-topmost", True)
+        tk.Label(ask, text="Конфликт имён категорий:").pack(padx=12, pady=4)
+        strategy = tk.StringVar(value="merge")
+        for val, label in (("merge", "объединить"), ("rename", "переименовать"),
+                           ("separate", "создать отдельную"), ("skip", "пропустить")):
+            tk.Radiobutton(ask, text=label, value=val,
+                           variable=strategy).pack(anchor="w", padx=20)
+
+        def go():
+            try:
+                source = mb.MarkerBase(src_root)
+                rep = mb.merge_bases(self.mb_base, source, conflict=strategy.get())
+                ask.destroy()
+                self._mb_mark_index_dirty()
+                self._mb_fill_categories()
+                self._mb_fill_fragments()
+                messagebox.showinfo(
+                    "Объединение баз",
+                    "Категорий создано: %d, слито: %d, пропущено: %d\n"
+                    "Фрагментов добавлено: %d, дублей пропущено: %d" % (
+                        rep["categories_created"], rep["categories_merged"],
+                        rep["categories_skipped"], rep["fragments_added"],
+                        rep["fragments_skipped"]),
+                    parent=self.base_win)
+                self._flash_status("База объединена: +%d фрагментов"
+                                   % rep["fragments_added"])
+            except Exception as exc:
+                messagebox.showerror("Объединение", str(exc), parent=ask)
+        tk.Button(ask, text="Объединить", command=go).pack(pady=6)
+
+    def _mb_cat_by_sel(self):
+        if self.mb_base is None or self.mb_cat_list is None:
+            return None
+        pos = self.mb_cat_list.curselection()
+        if not pos or pos[0] >= len(getattr(self, "mb_cat_entries", [])):
+            return None
+        cat_id = self.mb_cat_entries[pos[0]]["id"]
+        return self.mb_base.get_category(cat_id)
+
+    def _mb_fill_categories(self):
+        if self.mb_cat_list is None or self.mb_base is None:
+            return
+        try:
+            if not self.mb_cat_list.winfo_exists():
+                return
+        except Exception:
+            return
+        self.mb_cat_list.delete(0, "end")
+        filt = self.mb_cat_filter_var.get() if self.mb_cat_filter_var \
+            else self.mb_cat_filter
+        query = mb.normalize_fragment(
+            self.mb_cat_search_var.get() if self.mb_cat_search_var else "")
+        self.mb_cat_entries = []
+        counts = self._mb_index_counts()
+        for cat in self.mb_base.categories():
+            archived = bool(cat.get("archived")) or not cat.get("active", True)
+            if filt == "активные" and archived:
+                continue
+            if filt == "архивные" and not archived:
+                continue
+            if query and query not in mb.normalize_fragment(cat.get("name", "")):
+                continue
+            frags = self.mb_base.fragments(cat["id"])
+            act = [f for f in frags if f.get("active", True)]
+            used = sum(counts.get(f.get("id"), (0, 0))[0] for f in act)
+            self.mb_cat_list.insert("end", "%s [%d фрагм.%s]" % (
+                cat.get("name", "?"), len(act),
+                ", %d совп." % used if used else ""))
+            self.mb_cat_entries.append(cat)
+            try:
+                self.mb_cat_list.itemconfig("end", fg=cat.get("color") or "#000000")
+            except Exception:
+                pass
+        # выбранная категория — первая видимая (или прежняя, если видна)
+        cur = None
+        if self.mb_cat_sel:
+            for i, c in enumerate(self.mb_cat_entries):
+                if c["id"] == self.mb_cat_sel:
+                    cur = i
+                    break
+        if cur is None and self.mb_cat_entries:
+            cur = 0
+        if cur is not None:
+            self.mb_cat_list.selection_set(cur)
+            self.mb_cat_list.activate(cur)
+            self.mb_cat_sel = self.mb_cat_entries[cur]["id"]
+        else:
+            self.mb_cat_sel = None
+        self._mb_fill_fragments()
+
+    def _mb_select_cat(self):
+        cat = self._mb_cat_by_sel()
+        self.mb_cat_sel = cat["id"] if cat else None
+        self.mb_frag_sel = None
+        self._mb_fill_fragments()
+
+    def _mb_new_category_base(self):
+        if self.mb_base is None:
+            return
+        name = simpledialog.askstring("Новая категория", "Название:",
+                                      parent=self.root)
+        if not name or not name.strip():
+            return
+        try:
+            cat = self.mb_base.add_category(name.strip(),
+                                            PALETTE[len(self.mb_base.categories()) % len(PALETTE)])
+            # категория становится и категорией станка (если ещё нет)
+            if not any(c.get("name") == cat["name"] for c in self.cats):
+                self.cats.append({"name": cat["name"], "color": cat["color"],
+                                  "id": cat["id"]})
+                self._save_settings()
+                self._refresh_categories()
+            self._mb_fill_categories()
+        except Exception as exc:
+            messagebox.showerror("Категория", str(exc), parent=self.root)
+
+    def _mb_rename_category_base(self):
+        cat = self._mb_cat_by_sel()
+        if cat is None:
+            return
+        name = simpledialog.askstring("Переименовать", "Новое название:",
+                                      initialvalue=cat.get("name"),
+                                      parent=self.root)
+        if not name or not name.strip():
+            return
+        try:
+            self.mb_base.rename_category(cat["id"], name.strip())
+            # синхронизируем имя в категориях станка (по стабильному ID)
+            for c in self.cats:
+                if c.get("id") == cat["id"]:
+                    c["name"] = name.strip()
+            self._save_settings()
+            self._refresh_categories()
+            self._mb_fill_categories()
+            self._flash_status("Категория переименована: %s" % name.strip())
+        except Exception as exc:
+            messagebox.showerror("Категория", str(exc), parent=self.root)
+
+    def _mb_archive_cat_base(self):
+        cat = self._mb_cat_by_sel()
+        if cat is None:
+            return
+        try:
+            self.mb_base.archive_category(cat["id"])
+            self._mb_fill_categories()
+            self._flash_status("Категория «%s» в архиве (данные на диске)" % cat.get("name"))
+        except Exception as exc:
+            messagebox.showerror("Категория", str(exc), parent=self.root)
+
+    def _mb_restore_cat_base(self):
+        cat = self._mb_cat_by_sel()
+        if cat is None:
+            return
+        try:
+            self.mb_base.restore_category(cat["id"])
+            self._mb_fill_categories()
+            self._flash_status("Категория «%s» восстановлена" % cat.get("name"))
+        except Exception as exc:
+            messagebox.showerror("Категория", str(exc), parent=self.root)
+
+    def _mb_remove_from_ui_cat(self):
+        """Мягкое удаление из интерфейса = архивирование: папка и фрагменты
+        остаются на диске, категорию можно восстановить."""
+        self._mb_archive_cat_base()
+
+    def _mb_purge_cat_base(self):
+        """ОКОНЧАТЕЛЬНОЕ удаление с диска — двойное подтверждение."""
+        cat = self._mb_cat_by_sel()
+        if cat is None:
+            return
+        if not messagebox.askyesno(
+                "Удаление с диска",
+                "Удалить категорию «%s» ВМЕСТЕ С фрагментами с диска?\n"
+                "Это действие необратимо." % cat.get("name"),
+                parent=self.base_win):
+            return
+        if not messagebox.askyesno(
+                "Подтверждение",
+                "Ещё раз: удалить «%s» безвозвратно?" % cat.get("name"),
+                parent=self.base_win):
+            return
+        try:
+            self.mb_base.purge_category(cat["id"])
+            self._mb_fill_categories()
+            self._flash_status("Категория «%s» удалена с диска" % cat.get("name"))
+        except Exception as exc:
+            messagebox.showerror("Категория", str(exc), parent=self.base_win)
+
+    def _mb_export_cat(self):
+        cat = self._mb_cat_by_sel()
+        if cat is None or self.mb_base is None:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".jsonl",
+            initialfile="%s.jsonl" % (cat.get("slug") or "category"),
+            filetypes=[("JSONL", "*.jsonl"), ("CSV", "*.csv")],
+            parent=self.base_win)
+        if not path:
+            return
+        try:
+            if path.endswith(".csv"):
+                n = self.mb_base.export_csv(path, category_ids=[cat["id"]])
+            else:
+                n = self.mb_base.export_jsonl(path, category_ids=[cat["id"]])
+            self._flash_status("Категория экспортирована: %d фрагментов" % n)
+        except Exception as exc:
+            messagebox.showerror("Экспорт", str(exc), parent=self.base_win)
+
+    def _mb_import_to_cat(self):
+        cat = self._mb_cat_by_sel()
+        if cat is None:
+            return
+        path = filedialog.askopenfilename(
+            title="Файл с фрагментами",
+            filetypes=[("Текст/данные", "*.txt *.csv *.json *.jsonl"),
+                       ("Все файлы", "*.*")],
+            parent=self.base_win)
+        if not path:
+            return
+        as_phrases = messagebox.askyesno(
+            "Импорт в категорию",
+            "Считать строки ФРАЗАМИ?\nДа — каждая строка = фраза;\nНет — split по запятым/строкам.",
+            parent=self.base_win)
+        try:
+            res = self.mb_base.import_file(cat["id"], path,
+                                           as_phrases=as_phrases)
+            self._mb_mark_index_dirty()
+            self._mb_fill_fragments()
+            self._mb_fill_categories()
+            self._flash_status("Импорт: +%d, дублей %d"
+                               % (res.get("added", 0), res.get("skipped", 0)))
+        except Exception as exc:
+            messagebox.showerror("Импорт", str(exc), parent=self.base_win)
+
+    # --- фрагменты: список и карточка ----------------------------------
+
+    def _mb_frag_by_sel(self):
+        if self.mb_base is None or self.mb_cat_sel is None:
+            return None
+        cat = self.mb_base.get_category(self.mb_cat_sel)
+        if cat is None:
+            return None
+        for f in self.mb_base.fragments(cat["id"]):
+            if f.get("id") == self.mb_frag_sel:
+                return f
+        return None
+
+    def _mb_fill_fragments(self):
+        if self.mb_frag_list is None or self.mb_base is None:
+            return
+        try:
+            if not self.mb_frag_list.winfo_exists():
+                return
+        except Exception:
+            return
+        self.mb_frag_list.delete(0, "end")
+        self.mb_frag_entries = []
+        cat = self.mb_base.get_category(self.mb_cat_sel) if self.mb_cat_sel else None
+        if cat is None:
+            if self.mb_frag_count_label is not None:
+                self.mb_frag_count_label.config(text="")
+            return
+        self._mb_index_ensure_fresh()
+        counts = self._mb_index_counts()
+        query = mb.normalize_fragment(
+            self.mb_frag_search_var.get() if self.mb_frag_search_var else "")
+        exact = bool(self.mb_exact_var.get()) if self.mb_exact_var else False
+        frags = [f for f in self.mb_base.fragments(cat["id"])
+                 if f.get("active", True)]
+        if query:
+            if exact:
+                frags = [f for f in frags
+                         if f.get("normalized") == query
+                         or query in [mb.normalize_fragment(a)
+                                      for a in (f.get("aliases") or [])]]
+            else:
+                def matches(f):
+                    hay = [f.get("text", ""), f.get("normalized", ""),
+                           f.get("note", ""), f.get("source", "")]
+                    hay += [a for a in (f.get("aliases") or [])]
+                    return any(query in mb.normalize_fragment(h) for h in hay)
+                frags = [f for f in frags if matches(f)]
+        # сортировка
+        sort_mode = self.mb_sort_combo.get() if self.mb_sort_combo else "алфавит"
+        if sort_mode == "использования":
+            frags.sort(key=lambda f: -counts.get(f.get("id"), (0, 0))[0])
+        elif sort_mode == "произведения":
+            frags.sort(key=lambda f: -counts.get(f.get("id"), (0, 0))[1])
+        elif sort_mode == "дата правки":
+            frags.sort(key=lambda f: f.get("updated_at") or "", reverse=True)
+        else:
+            frags.sort(key=lambda f: mb.normalize_fragment(f.get("text", "")))
+        for f in frags:
+            total, works = counts.get(f.get("id"), (0, 0))
+            suffix = " — %s" % self._mb_plural_uses(total, works) if total else ""
+            kind = "ф" if f.get("kind") == "phrase" else "с"
+            self.mb_frag_list.insert("end", "[%s] %s%s" % (kind, f.get("text"), suffix))
+            self.mb_frag_entries.append(f)
+        if self.mb_frag_count_label is not None:
+            self.mb_frag_count_label.config(
+                text="Категория: %s · фрагментов: %d%s" % (
+                    cat.get("name", "?"), len(frags),
+                    " · найдено по фильтру" if query else ""))
+        cur = None
+        if self.mb_frag_sel:
+            for i, f in enumerate(self.mb_frag_entries):
+                if f.get("id") == self.mb_frag_sel:
+                    cur = i
+                    break
+        if cur is None and self.mb_frag_entries:
+            cur = 0
+        if cur is not None:
+            self.mb_frag_list.selection_set(cur)
+            self.mb_frag_list.activate(cur)
+            self.mb_frag_sel = self.mb_frag_entries[cur].get("id")
+        else:
+            self.mb_frag_sel = None
+        self._mb_fill_editor()
+
+    def _mb_select_frag(self):
+        if self.mb_frag_list is None:
+            return
+        pos = self.mb_frag_list.curselection()
+        if not pos or pos[0] >= len(getattr(self, "mb_frag_entries", [])):
+            return
+        self.mb_frag_sel = self.mb_frag_entries[pos[0]].get("id")
+        self._mb_fill_editor()
+
+    def _mb_fill_editor(self):
+        """Правая панель: карточка выбранного фрагмента + статистика."""
+        if self.mb_frag_text is None:
+            return
+        f = self._mb_frag_by_sel()
+        if f is None:
+            self.mb_frag_text.delete(0, "end")
+            self.mb_source_entry.delete(0, "end")
+            self.mb_note.delete("1.0", "end")
+            if self.mb_stats_label is not None:
+                self.mb_stats_label.config(text="")
+            return
+        self.mb_frag_text.delete(0, "end")
+        self.mb_frag_text.insert(0, f.get("text", ""))
+        self.mb_kind_var.set("фраза" if f.get("kind") == "phrase" else "слово")
+        self.mb_source_entry.delete(0, "end")
+        self.mb_source_entry.insert(0, f.get("source", "manual"))
+        self.mb_note.delete("1.0", "end")
+        self.mb_note.insert("1.0", f.get("note", ""))
+        if self.mb_stats_label is not None:
+            stats = None
+            if self.mb_dataset is not None:
+                try:
+                    stats = self.mb_dataset.fragment_stats(self.mb_base, f["id"])
+                except Exception:
+                    stats = None
+            if stats:
+                bv = stats["by_verdict"]
+                self.mb_stats_label.config(text=(
+                    "Всего: %d · произведений: %d\nИИ: %d · человек: %d\n"
+                    "на разбор: %d · пропуск: %d\nПравка: %s" % (
+                        stats["total"], stats["works_count"],
+                        bv.get("ИИ", 0), bv.get("человек", 0),
+                        bv.get("на разбор", 0), bv.get("пропуск", 0),
+                        (f.get("updated_at") or "")[:10])))
+            else:
+                self.mb_stats_label.config(text="Индекс пуст — нажмите «Обновить индекс».")
+
+    def _mb_save_fragment(self):
+        """Добавить (без выбранного) или изменить (с выбранным) фрагмент."""
+        cat = self.mb_base.get_category(self.mb_cat_sel) if self.mb_base else None
+        if cat is None:
+            messagebox.showinfo("Фрагмент", "Сначала выберите категорию.",
+                                parent=self.root)
+            return
+        text = self.mb_frag_text.get().strip() if self.mb_frag_text else ""
+        if not text:
+            return
+        kind = "phrase" if (self.mb_kind_var.get() == "фраза") else "word"
+        source = (self.mb_source_entry.get().strip()
+                  if self.mb_source_entry else "") or "manual"
+        note = self.mb_note.get("1.0", "end-1c").strip() if self.mb_note else ""
+        try:
+            if self.mb_frag_sel:
+                f = self._mb_frag_by_sel()
+                if f:
+                    self.mb_base.update_fragment(cat["id"], f["id"],
+                                                 text=text, kind=kind,
+                                                 source=source, note=note)
+            else:
+                self.mb_base.add_fragment(cat["id"], text, kind=kind,
+                                          source=source, note=note)
+            self._mb_mark_index_dirty()
+            self._mb_fill_fragments()
+            self._mb_fill_categories()
+            self._flash_status("Фрагмент сохранён: %s" % text)
+        except Exception as exc:
+            messagebox.showerror("Фрагмент", str(exc), parent=self.root)
+
+    def _mb_add_fragment(self):
+        """Быстрое добавление: поле ввода списка («бетон, неон» или по строкам)."""
+        cat = self.mb_base.get_category(self.mb_cat_sel) if self.mb_base else None
+        if cat is None:
+            return
+        blob = simpledialog.askstring(
+            "Добавить фрагменты",
+            "Введите фрагменты (через запятую или по строкам):\n"
+            "бетон, неон, моветон",
+            parent=self.root)
+        if not blob or not blob.strip():
+            return
+        as_phrases = "\n" in blob and "," not in blob.split("\n")[0]
+        res = self.mb_base.add_lines(cat["id"], blob, as_phrases=as_phrases)
+        self._mb_mark_index_dirty()
+        self._mb_fill_fragments()
+        self._mb_fill_categories()
+        self._flash_status("Добавлено: %d, дублей пропущено: %d"
+                           % (res["added"], res["skipped"]))
+
+    def _mb_edit_fragment(self):
+        """Загрузить выбранный фрагмент в правую панель для правки."""
+        self._mb_fill_editor()
+        if self.mb_frag_text is not None:
+            self.mb_frag_text.focus_set()
+
+    def _mb_remove_fragment(self):
+        f = self._mb_frag_by_sel()
+        if f is None:
+            return
+        if not messagebox.askyesno("Удаление",
+                                   "Удалить фрагмент «%s» из категории?\n"
+                                   "Запись пометится неактивной (данные не стираются)."
+                                   % f.get("text"), parent=self.base_win):
+            return
+        try:
+            self.mb_base.remove_fragment(f["category_id"], f["id"])
+            self.mb_frag_sel = None
+            self._mb_mark_index_dirty()
+            self._mb_fill_fragments()
+            self._mb_fill_categories()
+        except Exception as exc:
+            messagebox.showerror("Фрагмент", str(exc), parent=self.base_win)
+
+    def _mb_move_fragment(self):
+        f = self._mb_frag_by_sel()
+        if f is None or self.mb_base is None:
+            return
+        cats = [c for c in self.mb_base.categories()
+                if c.get("active", True) and not c.get("archived")
+                and c["id"] != f["category_id"]]
+        if not cats:
+            messagebox.showinfo("Перемещение", "Других активных категорий нет.",
+                                parent=self.base_win)
+            return
+        ask = tk.Toplevel(self.base_win)
+        ask.title("Переместить в категорию")
+        ask.attributes("-topmost", True)
+        var = tk.StringVar(value=cats[0]["id"])
+        for c in cats:
+            tk.Radiobutton(ask, text=c["name"], value=c["id"],
+                           variable=var).pack(anchor="w", padx=16)
+
+        def go():
+            try:
+                self.mb_base.move_fragment(f["category_id"], f["id"], var.get())
+                self.mb_frag_sel = None
+                ask.destroy()
+                self._mb_mark_index_dirty()
+                self._mb_fill_categories()
+                self._mb_fill_fragments()
+            except Exception as exc:
+                messagebox.showerror("Перемещение", str(exc), parent=ask)
+        tk.Button(ask, text="Переместить", command=go).pack(pady=6)
+
+    def _mb_merge_fragment(self):
+        f = self._mb_frag_by_sel()
+        if f is None:
+            return
+        other = simpledialog.askstring(
+            "Объединить с фрагментом",
+            "Вариант написания, который объединяется с «%s»:" % f.get("text"),
+            initialvalue="", parent=self.root)
+        if not other or not other.strip():
+            return
+        try:
+            self.mb_base.merge_fragment(f["category_id"], f["id"], other.strip())
+            self._mb_fill_fragments()
+            self._flash_status("Алиас добавлен: %s" % other.strip())
+        except Exception as exc:
+            messagebox.showerror("Объединение", str(exc), parent=self.root)
+
+    def _mb_find_in_dataset(self):
+        """Найти в датасете: открыть окно статистики (список произведений
+        с совпадениями и кнопкой «Открыть текст»)."""
+        self._mb_open_frag_stats()
+
+    def _mb_open_frag_stats(self):
+        f = self._mb_frag_by_sel()
+        if f is None:
+            return
+        self._mb_stats_window(f)
+
+    # --- окно статистики фрагмента ------------------------------------
+
+    def _mb_stats_window(self, f):
+        cat = self.mb_base.get_category(f.get("category_id")) if self.mb_base else None
+        stats = None
+        if self.mb_dataset is not None:
+            try:
+                self._mb_index_ensure_fresh()
+                stats = self.mb_dataset.fragment_stats(self.mb_base, f["id"])
+            except Exception:
+                stats = None
+        if stats is None:
+            stats = {"total": 0, "works_count": 0,
+                     "by_verdict": {v: 0 for v in VERDICTS}, "works": []}
+        win = tk.Toplevel(self.base_win if self._base_alive() else self.root)
+        win.title("Статистика: %s" % f.get("text"))
+        win.geometry("560x460")
+        self.mb_stats_win = win
+        head = tk.Frame(win)
+        head.pack(fill="x", padx=8, pady=4)
+        tk.Label(head, text="Фрагмент: %s" % f.get("text"),
+                 font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
+        tk.Label(head, text="Категория: %s · тип: %s · источник: %s" % (
+            cat.get("name", "?") if cat else "?",
+            "фраза" if f.get("kind") == "phrase" else "слово",
+            f.get("source", ""))).pack(anchor="w")
+        tk.Label(head, text="Всего: %d · произведений: %d" % (
+            stats["total"], stats["works_count"])).pack(anchor="w")
+        bv = stats["by_verdict"]
+        tk.Label(head, text="ИИ: %d · человек: %d · на разбор: %d · пропуск: %d" % (
+            bv.get("ИИ", 0), bv.get("человек", 0),
+            bv.get("на разбор", 0), bv.get("пропуск", 0))).pack(anchor="w")
+        if f.get("note"):
+            tk.Label(head, text="Заметка: %s" % f.get("note")).pack(anchor="w")
+
+        nb = ttk.Notebook(win)
+        nb.pack(fill="both", expand=True, padx=8, pady=4)
+        self._mb_stats_tabs = {}
+        tabs = [("Все", None)] + [(v, v) for v in VERDICTS]
+        for label, verdict in tabs:
+            frame = tk.Frame(nb)
+            nb.add(frame, text=label)
+            lb = tk.Listbox(frame, exportselection=False, font=self._list_font())
+            lb.pack(fill="both", expand=True)
+            works = [w for w in stats["works"]
+                     if verdict is None or w.get("verdict") == verdict]
+            for w in works:
+                title = Path(w.get("file") or "?").stem
+                lb.insert("end", "%s — %s — %d совпадений" % (
+                    title, w.get("verdict"), w.get("count", 0)))
+            self._mb_stats_tabs[label] = (lb, works)
+
+        def open_work(event=None):
+            sel = nb.select()
+            lb, works = self._mb_stats_tabs.get(sel, (None, []))
+            pos = lb.curselection() if lb else ()
+            if not pos or pos[0] >= len(works):
+                return
+            w = works[pos[0]]
+            self._mb_open_work(w.get("file_path"), w.get("verdict"), f)
+            win.destroy()
+        for label in self._mb_stats_tabs:
+            self._mb_stats_tabs[label][0].bind("<Double-Button-1>", open_work)
+        btn = tk.Button(win, text="Открыть текст", command=open_work)
+        btn.pack(pady=4)
+        win.protocol("WM_DELETE_WINDOW", lambda: setattr(self, "mb_stats_win", None)
+                     or win.destroy())
+
+    # --- открытие произведения и подсветка совпадений ------------------
+
+    def _mb_open_work(self, file_path, verdict, frag):
+        """Открыть текст в редакторе, восстановить вердикт (без переноса
+        файла), подсветить ВСЕ вхождения фрагмента тегом search_hit,
+        показать счётчик и кнопки «Предыдущее»/«Следующее»."""
+        if not file_path:
+            return
+        path = Path(file_path)
+        if not path.exists():
+            messagebox.showwarning("Открыть текст",
+                                   "Файл не найден: %s" % path,
+                                   parent=self.base_win)
+            return
+        try:
+            text = read_text_file(path)
+        except Exception as exc:
+            messagebox.showerror("Открыть текст", str(exc), parent=self.base_win)
+            return
+        self._load_text(text, path)
+        # вердикт восстанавливаем атрибутом — файл НЕ переносим
+        self.current_verdict = verdict if verdict in VERDICTS else None
+
+        needle = frag.get("normalized") or mb.normalize_fragment(frag.get("text", ""))
+        kind = frag.get("kind") or ("word" if " " not in needle else "phrase")
+        hits = mb.find_matches(text, needle, word_boundary=(kind == "word"))
+
+        # перед новым поиском удаляем ТОЛЬКО старую поисковую подсветку
+        try:
+            self.text.tag_delete("search_hit")
+        except Exception:
+            pass
+        self.search_hits = hits
+        self.search_hit_idx = -1
+        if hits:
+            try:
+                self.text.tag_configure("search_hit", background="#FFF176")
+                for s, e in hits:
+                    self.text.tag_add("search_hit", self._to_linecol(s),
+                                      self._to_linecol(e))
+                self.text.see(self._to_linecol(hits[0][0]))
+                self.text.mark_set("insert", self._to_linecol(hits[0][0]))
+            except Exception:
+                pass
+        self._mb_show_search_nav(len(hits), frag)
+        self._flash_status("Совпадений «%s»: %d" % (frag.get("text"), len(hits)))
+
+    def _mb_show_search_nav(self, count, frag):
+        """Панель навигации по совпадениям (низ главного окна)."""
+        if self.search_nav is not None:
+            try:
+                self.search_nav.destroy()
+            except Exception:
+                pass
+            self.search_nav = None
+        if count <= 0:
+            return
+        nav = tk.Frame(self.root)
+        self.search_nav = nav
+        tk.Label(nav, text="Совпадения «%s»:" % frag.get("text")).pack(side="left", padx=4)
+        self._mb_nav_label = tk.Label(nav, text="1 из %d" % count, width=10)
+        self._mb_nav_label.pack(side="left")
+        tk.Button(nav, text="◀ Предыдущее", width=14,
+                  command=lambda: self._mb_search_nav_go(-1)).pack(side="left", padx=2)
+        tk.Button(nav, text="Следующее ▶", width=14,
+                  command=lambda: self._mb_search_nav_go(1)).pack(side="left", padx=2)
+        tk.Button(nav, text="Закрыть подсветку", width=18,
+                  command=self._mb_clear_search_nav).pack(side="left", padx=6)
+        try:
+            nav.pack(side="bottom", fill="x", before=self.hint_bar)
+        except Exception:
+            nav.pack(side="bottom", fill="x")
+        self.search_hit_idx = 0 if count else -1
+        if count:
+            self._mb_nav_label.config(text="1 из %d" % count)
+
+    def _mb_search_nav_go(self, delta):
+        if not self.search_hits:
+            return
+        n = len(self.search_hits)
+        self.search_hit_idx = (self.search_hit_idx + delta) % n
+        s, e = self.search_hits[self.search_hit_idx]
+        try:
+            self.text.see(self._to_linecol(s))
+            self.text.mark_set("insert", self._to_linecol(s))
+        except Exception:
+            pass
+        if self.search_nav is not None:
+            try:
+                self._mb_nav_label.config(text="%d из %d"
+                                          % (self.search_hit_idx + 1, n))
+            except Exception:
+                pass
+
+    def _mb_clear_search_nav(self):
+        try:
+            self.text.tag_delete("search_hit")
+        except Exception:
+            pass
+        self.search_hits = []
+        self.search_hit_idx = -1
+        if self.search_nav is not None:
+            try:
+                self.search_nav.destroy()
+            except Exception:
+                pass
+            self.search_nav = None
+
+    def _mb_refresh_all(self):
+        """Полное обновление вкладок «БАЗА» (после изменений на диске)."""
+        self._mb_index_ensure_fresh()
+        self._mb_fill_datasets()
+        self._mb_fill_categories()
 
     # --- библиотека -------------------------------------------------------
 
