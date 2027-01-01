@@ -2961,6 +2961,12 @@ class App:
         self._rhyme_structure = None
         self.rhyme_info_var = None     # строка «связанный фрагмент» (панель)
         self.rhyme_groups_win = None
+        # задача 17: синхронизация имён категорий и папок
+        self._cat_sync_win = None
+        self._cat_sync_mode_var = None
+        self._cat_sync_preview_box = None
+        self._cat_sync_last = None
+        self._cat_sync_notified = False
         # профилирование: только диагностика, пользователю не показывается
         try:
             perf.configure(enabled_flag=bool(st.get("profile_enabled", False))
@@ -3002,7 +3008,9 @@ class App:
             self.cats, self.library, base,
             backup_paths=[SETTINGS_FILE, LIBRARY_FILE])
         try:
-            base.sync_from_disk()  # переименования папок и drop-файлы на диске
+            # задача 17: переименования папок не принимаем молча — при
+            # открытии «Базы» показывается уведомление с подтверждением
+            base.sync_from_disk(adopt_renames=False)
         except Exception:
             pass
         self._mb_sync_cat_ids(base)
@@ -6913,6 +6921,10 @@ class App:
                 self._mb_refresh_all()
                 self._data_refresh()
                 self._sync_check_on_base_open()
+                try:
+                    self._mb_cat_sync_notify()
+                except Exception:
+                    pass
             except Exception:
                 pass
             return
@@ -6953,6 +6965,10 @@ class App:
                 self._mb_init_error = "вкладки Базы: %s" % exc
         try:
             self._sync_check_on_base_open()
+        except Exception:
+            pass
+        try:
+            self._mb_cat_sync_notify()
         except Exception:
             pass
 
@@ -8844,6 +8860,21 @@ class App:
         b_rest = tk.Button(crow2, text="Восстановить", command=self._mb_restore_cat_base)
         b_rest.pack(side="left", padx=2)
         add_tooltip(b_rest, "Вернуть архивную категорию в рабочий список.")
+        crow2b = tk.Frame(left)
+        crow2b.pack(fill="x", pady=2)
+        b_catsync = tk.Button(crow2b, text="Синхронизировать категории",
+                              command=self._mb_category_sync_window)
+        b_catsync.pack(side="left")
+        add_tooltip(b_catsync, "Синхронизация имён категорий и папок в обе "
+                               "стороны: переименование на диске, новые "
+                               "папки, конфликты. Только с предпросмотром и "
+                               "подтверждением; category_id не меняется.")
+        b_catfrom = tk.Button(crow2b, text="Категория из папки…",
+                              command=self._mb_cat_new_from_folder)
+        b_catfrom.pack(side="left", padx=2)
+        add_tooltip(b_catfrom, "Создать категорию из существующей папки "
+                               "(предпросмотр → подтверждение, цвет "
+                               "назначается автоматически).")
         crow3 = tk.Frame(left)
         crow3.pack(fill="x")
         b_rmui = tk.Button(crow3, text="Удалить из интерфейса",
@@ -9300,6 +9331,8 @@ class App:
             else:
                 label = "%s — %d фрагм. · индекс не обновлён" % (
                     cat.get("name", "?"), frag_count)
+            if cat.get("missing"):
+                label = "[папка отсутствует] " + label
             if archived:
                 label = "[архив] " + label
             iid = "cat:" + cat["id"]
@@ -9538,27 +9571,411 @@ class App:
         except Exception as exc:
             messagebox.showerror("Категория", str(exc), parent=self.root)
 
+    # --- Задача 17: синхронизация имён категорий и папок --------------------
+
+    def _mb_sync_cats_from_base(self, add_missing=False):
+        """Подтянуть имена/цвета категорий из базы маркеров в станок
+        (по стабильному category_id) и сохранить настройки.
+        add_missing=True — новые категории базы добавляются в список станка
+        (после подтверждения синхронизации / создания из папки)."""
+        if self.mb_base is None:
+            return 0
+        changed = 0
+        for c in self.cats:
+            cat = None
+            if c.get("id"):
+                cat = self.mb_base.get_category(c["id"])
+            if cat is None:
+                continue
+            if cat.get("name") and c.get("name") != cat.get("name"):
+                c["name"] = cat["name"]
+                changed += 1
+            if cat.get("color") and c.get("color") != cat.get("color"):
+                c["color"] = cat["color"]
+                changed += 1
+        if add_missing:
+            known = {c.get("id") for c in self.cats if c.get("id")}
+            names = {mb.normalize_fragment(c.get("name", "")) for c in self.cats}
+            for cat in self.mb_base.categories():
+                if cat.get("archived") or not cat.get("active", True):
+                    continue
+                if cat.get("id") in known:
+                    continue
+                if mb.normalize_fragment(cat.get("name", "")) in names:
+                    continue
+                self.cats.append({"name": cat.get("name", "?"),
+                                  "color": cat.get("color", "#CCCCCC"),
+                                  "id": cat.get("id")})
+                known.add(cat.get("id"))
+                changed += 1
+        if changed:
+            try:
+                self._save_settings()
+                self._refresh_categories()
+            except Exception:
+                pass
+        return changed
+
+    def _mb_cat_sync_detect(self, direction="both"):
+        """Предпросмотр синхронизации категорий (ничего не меняет)."""
+        if self.mb_base is None:
+            return {"status": "error", "items": [], "renames": [],
+                    "new_folders": [], "missing": [], "conflicts": [],
+                    "applied": [], "warnings": ["база маркеров не подключена"],
+                    "errors": [], "direction": direction}
+        try:
+            return self.mb_base.sync_category_names(preview=True,
+                                                    direction=direction)
+        except Exception as exc:
+            return {"status": "error", "items": [], "renames": [],
+                    "new_folders": [], "missing": [], "conflicts": [],
+                    "applied": [], "warnings": [], "errors": [str(exc)],
+                    "direction": direction}
+
+    def _mb_cat_sync_text(self, res):
+        """Текст предпросмотра синхронизации категорий."""
+        lines = []
+        renames = res.get("renames") or []
+        if renames:
+            lines.append("Переименование папки:")
+            for r in renames:
+                lines.append("  %s → %s" % (r.get("old_folder"),
+                                            r.get("new_folder")))
+                if r.get("name_equals_folder"):
+                    lines.append("    имя категории: %s → %s" % (
+                        r.get("old_name"), r.get("new_name")))
+                else:
+                    lines.append("    имя категории: %s (не меняется)" % (
+                        r.get("old_name")))
+                lines.append("    category_id: %s (сохраняется)" % (
+                    r.get("category_id")))
+            lines.append("")
+        news = res.get("new_folders") or []
+        if news:
+            lines.append("Новая папка:")
+            for n in news:
+                lines.append("  %s — файлов: %d, фрагментов: %d" % (
+                    n.get("folder"), len(n.get("files") or []),
+                    int(n.get("fragments") or 0)))
+                if n.get("unknown"):
+                    lines.append("    неизвестные файлы: %s" % (
+                        ", ".join(n["unknown"])))
+                lines.append("    добавить как категорию можно кнопкой "
+                             "«Добавить новые папки»")
+            lines.append("")
+        confs = res.get("conflicts") or []
+        if confs:
+            lines.append("Конфликт имени папки и category.json:")
+            for c in confs:
+                lines.append("  Папка: «%s»" % c.get("new_folder"))
+                lines.append("  category.json: «%s»" % c.get("old_name"))
+                lines.append("  category_id: %s" % c.get("category_id"))
+                lines.append("  (решение — кнопкой «Решить конфликт…»)")
+            lines.append("")
+        miss = res.get("missing") or []
+        if miss:
+            lines.append("Отсутствующая папка (категория НЕ удаляется):")
+            for m in miss:
+                lines.append("  %s (%s)" % (m.get("name"),
+                                            m.get("category_id")))
+            lines.append("")
+        if not lines:
+            lines.append("Изменений нет.")
+        if res.get("errors"):
+            lines.append("")
+            lines.append("Ошибки:")
+            lines.extend("  %s" % e for e in res["errors"])
+        return "\n".join(lines)
+
+    def _mb_cat_sync_refresh_preview(self, direction=None):
+        """Пересчитать предпросмотр в окне синхронизации."""
+        if self._cat_sync_preview_box is None:
+            return None
+        direction = direction or (self._cat_sync_mode_var.get()
+                                  if self._cat_sync_mode_var else "both")
+        res = self._mb_cat_sync_detect(direction)
+        self._cat_sync_last = res
+        txt = self._mb_cat_sync_text(res)
+        try:
+            self._cat_sync_preview_box.delete("1.0", "end")
+            self._cat_sync_preview_box.insert("1.0", txt)
+        except Exception:
+            pass
+        return res
+
+    def _mb_cat_sync_apply(self, create_new=False, direction=None):
+        """Применить синхронизацию категорий (только по кнопке)."""
+        if self.mb_base is None:
+            return None
+        direction = direction or (self._cat_sync_mode_var.get()
+                                  if self._cat_sync_mode_var else "both")
+        res = self.mb_base.sync_category_names(preview=False,
+                                               direction=direction,
+                                               create_new=create_new)
+        self._mb_sync_cats_from_base(add_missing=bool(create_new))
+        try:
+            self._mb_fill_categories()
+            self._mb_refresh_all()
+        except Exception:
+            pass
+        self._mb_cat_sync_refresh_preview(direction)
+        if self._cat_sync_preview_box is not None and res.get("applied"):
+            self._flash_status("Синхронизация категорий: применено %d" %
+                               len(res.get("applied") or []))
+        return res
+
+    def _mb_cat_sync_notify(self):
+        """Уведомление при открытии «Базы»: имя папки изменилось на диске."""
+        if self.mb_base is None or self._cat_sync_notified:
+            return None
+        self._cat_sync_notified = True
+        try:
+            res = self._mb_cat_sync_detect("from_disk")
+        except Exception:
+            return None
+        renames = [r for r in (res.get("renames") or [])
+                   if r.get("name_equals_folder")]
+        if not renames:
+            return res
+        r = renames[0]
+        try:
+            ok = messagebox.askyesno(
+                "Синхронизация категорий",
+                "Название категории изменено на диске:\n\n%s → %s\n\n"
+                "Обновить название в программе?\n"
+                "(фрагменты, отчёты и связи сохранятся, category_id не "
+                "изменится)" % (r.get("old_name"), r.get("new_name")),
+                parent=self.base_win if self._base_alive() else self.root)
+        except Exception:
+            ok = False
+        if ok:
+            self._mb_cat_sync_apply(create_new=False, direction="from_disk")
+            return res
+        self._flash_status("Переименование папки на диске оставлено без "
+                           "изменений: %s" % r.get("new_name"))
+        return res
+
+    def _mb_cat_sync_resolve_dialog(self):
+        """Решение конфликта «имя папки ↔ category.json»."""
+        res = self._mb_cat_sync_detect(
+            self._cat_sync_mode_var.get() if self._cat_sync_mode_var else "both")
+        confs = res.get("conflicts") or []
+        if not confs:
+            messagebox.showinfo("Конфликт", "Конфликтов нет.",
+                                parent=self._cat_sync_win or self.root)
+            return None
+        c = confs[0]
+        ans = messagebox.askyesnocancel(
+            "Конфликт имени категории",
+            "Имя папки и имя категории расходятся.\n\n"
+            "Имя папки: %s\nИмя в category.json: %s\n\n"
+            "Да — использовать имя папки\n"
+            "Нет — использовать имя из category.json (переименовать папку)\n"
+            "Отмена — оставить оба значения до ручного решения" % (
+                c.get("new_folder"), c.get("old_name")),
+            parent=self._cat_sync_win or self.root)
+        if ans is None:
+            choice = "keep"
+        elif ans:
+            choice = "folder"
+        else:
+            choice = "json"
+        r = self.mb_base.resolve_category_sync_conflict(
+            c.get("category_id"), choice, folder=c.get("new_folder"),
+            json_name=c.get("old_name"))
+        self._mb_sync_cats_from_base()
+        self._mb_fill_categories()
+        self._mb_cat_sync_refresh_preview()
+        return r
+
+    def _mb_category_sync_window(self):
+        """Окно «Синхронизировать категории»: режим, предпросмотр, применение."""
+        if self.mb_base is None:
+            messagebox.showwarning("Синхронизация",
+                                   "База маркеров не подключена.",
+                                   parent=self.root)
+            return None
+        if self._cat_sync_win is not None:
+            try:
+                if self._cat_sync_win.winfo_exists():
+                    activate_window(self._cat_sync_win, self.root)
+                    self._mb_cat_sync_refresh_preview()
+                    return self._cat_sync_win
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        win.title("Синхронизировать категории")
+        win.geometry("720x560")
+        self._cat_sync_win = win
+        activate_window(win, self.root)
+        tk.Label(win, text="Синхронизация названий:",
+                 anchor="w").pack(fill="x", padx=8, pady=(8, 2))
+        self._cat_sync_mode_var = tk.StringVar(value="both")
+        for val, text in (("to_disk", "Из программы на диск"),
+                          ("from_disk", "С диска в программу"),
+                          ("both", "Двусторонняя с предпросмотром")):
+            rb = tk.Radiobutton(win, text=text, value=val,
+                                variable=self._cat_sync_mode_var,
+                                command=self._mb_cat_sync_refresh_preview)
+            rb.pack(anchor="w", padx=16)
+        add_tooltip(win, "Синхронизация имён категорий и папок. "
+                         "category_id не меняется; изменения применяются "
+                         "только после предпросмотра и подтверждения.")
+        self._cat_sync_preview_box = tk.Text(win, height=18, wrap="word")
+        self._cat_sync_preview_box.pack(fill="both", expand=True,
+                                        padx=8, pady=6)
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=(0, 8))
+        b_ref = tk.Button(row, text="Обновить предпросмотр",
+                          command=self._mb_cat_sync_refresh_preview)
+        b_ref.pack(side="left")
+        add_tooltip(b_ref, "Пересчитать список изменений без применения.")
+        b_apply = tk.Button(row, text="Применить",
+                            command=self._mb_cat_sync_apply_confirm)
+        b_apply.pack(side="left", padx=4)
+        add_tooltip(b_apply, "Применить изменения имён (category_id "
+                             "сохраняется, резервные копии метаданных "
+                             "создаются).")
+        b_new = tk.Button(row, text="Добавить новые папки",
+                          command=self._mb_cat_sync_create_new_confirm)
+        b_new.pack(side="left", padx=4)
+        add_tooltip(b_new, "Новые папки в categories/ добавить как категории "
+                           "(после подтверждения, с цветом по палитре).")
+        b_conf = tk.Button(row, text="Решить конфликт…",
+                           command=self._mb_cat_sync_resolve_dialog)
+        b_conf.pack(side="left", padx=4)
+        b_close = tk.Button(row, text="Отмена", command=win.destroy)
+        b_close.pack(side="right")
+        self._mb_cat_sync_refresh_preview()
+        return win
+
+    def _mb_cat_sync_apply_confirm(self):
+        """Подтверждение и применение синхронизации (имён)."""
+        direction = (self._cat_sync_mode_var.get()
+                     if self._cat_sync_mode_var else "both")
+        res = self._mb_cat_sync_detect(direction)
+        if not (res.get("renames") or res.get("conflicts")):
+            messagebox.showinfo("Синхронизация", "Применять нечего.",
+                                parent=self._cat_sync_win or self.root)
+            return res
+        txt = self._mb_cat_sync_text(res)
+        if not messagebox.askyesno(
+                "Синхронизация категорий",
+                "Применить изменения?\n\n%s\n\nФрагменты, отчёты и связи "
+                "сохранятся." % txt, parent=self._cat_sync_win or self.root):
+            return None
+        return self._mb_cat_sync_apply(create_new=False, direction=direction)
+
+    def _mb_cat_sync_create_new_confirm(self):
+        """Подтверждение добавления новых папок как категорий."""
+        res = self._mb_cat_sync_detect("both")
+        news = res.get("new_folders") or []
+        if not news:
+            messagebox.showinfo("Новые папки", "Новых папок нет.",
+                                parent=self._cat_sync_win or self.root)
+            return res
+        lines = []
+        for n in news:
+            lines.append("%s — файлов: %d, фрагментов: %d" % (
+                n.get("folder"), len(n.get("files") or []),
+                int(n.get("fragments") or 0)))
+        if not messagebox.askyesno(
+                "Новые папки категорий",
+                "Добавить новые папки как категории?\n\n%s\n\n"
+                "Цвет будет назначен автоматически, дубликаты не "
+                "импортируются." % "\n".join(lines),
+                parent=self._cat_sync_win or self.root):
+            return None
+        return self._mb_cat_sync_apply(create_new=True, direction="both")
+
+    def _mb_cat_new_from_folder(self):
+        """Создать категорию из выбранной папки (с предпросмотром)."""
+        if self.mb_base is None:
+            return None
+        folder = filedialog.askdirectory(
+            title="Папка новой категории",
+            initialdir=str(self.mb_base.cats_dir)
+            if self.mb_base.cats_dir.exists() else str(self.mb_base.root_dir),
+            parent=self.base_win if self._base_alive() else self.root)
+        if not folder:
+            return None
+        res = self.mb_base.create_category_from_directory(folder, preview=True)
+        if res.get("status") == "error":
+            messagebox.showerror("Новая категория",
+                                 "\n".join(res.get("errors") or ["ошибка"]),
+                                 parent=self.base_win if self._base_alive()
+                                 else self.root)
+            return res
+        txt = ("Папка: %s\nНовое имя: %s\nФрагментов: %d "
+               "(уникальных %d, дубликатов %d)\nЦвет: %s\n%s" % (
+                   res.get("path"), res.get("new_name"),
+                   int(res.get("fragments") or 0), int(res.get("unique") or 0),
+                   int(res.get("duplicates") or 0), res.get("color"),
+                   ("Предупреждения: " + "; ".join(res.get("warnings")))
+                   if res.get("warnings") else ""))
+        if not messagebox.askyesno("Новая категория из папки",
+                                   "Создать категорию?\n\n%s" % txt,
+                                   parent=self.base_win if self._base_alive()
+                                   else self.root):
+            return res
+        done = self.mb_base.create_category_from_directory(folder,
+                                                           preview=False)
+        self._mb_sync_cats_from_base(add_missing=True)
+        try:
+            self._mb_fill_categories()
+            self._mb_refresh_all()
+        except Exception:
+            pass
+        self._flash_status("Категория «%s» создана из папки" %
+                           done.get("new_name"))
+        return done
+
+
     def _mb_rename_category_base(self):
         cat = self._mb_cat_by_sel()
         if cat is None:
             return
+        old_name = cat.get("name") or ""
         name = simpledialog.askstring("Переименовать", "Новое название:",
-                                      initialvalue=cat.get("name"),
+                                      initialvalue=old_name,
                                       parent=self.root)
         if not name or not name.strip():
             return
+        new_name = name.strip()
+        if new_name == old_name:
+            return
+        # задача 17: показываем, какая папка будет переименована
+        old_dir = self.mb_base.get_category_folder(cat["id"])
+        new_folder = mb.safe_category_folder_name(
+            new_name,
+            existing=self.mb_base._existing_folder_names(exclude=old_dir))
+        if not messagebox.askyesno(
+                "Переименовать категорию и папку на диске?",
+                "Старое имя: %s\nНовое имя: %s\n\n"
+                "Папка будет переименована:\n%s → %s\n\n"
+                "Фрагменты, отчёты, цвет, polarity и связи сохранятся "
+                "(category_id не изменится)." % (
+                    old_name, new_name,
+                    old_dir.name if old_dir else "?", new_folder),
+                parent=self.root):
+            return
         try:
-            self.mb_base.rename_category(cat["id"], name.strip())
+            self.mb_base.rename_category(cat["id"], new_name)
             # синхронизируем имя в категориях станка (по стабильному ID)
             for c in self.cats:
                 if c.get("id") == cat["id"]:
-                    c["name"] = name.strip()
+                    c["name"] = new_name
             self._save_settings()
             self._refresh_categories()
             self._mb_fill_categories()
-            self._flash_status("Категория переименована: %s" % name.strip())
+            self._mb_refresh_all()
+            self._flash_status("Категория «%s» переименована. Папка: "
+                               "categories/%s" % (new_name, new_folder))
         except Exception as exc:
-            messagebox.showerror("Категория", str(exc), parent=self.root)
+            messagebox.showerror(
+                "Категория",
+                "Не удалось переименовать папку.\nПроверьте, не открыта ли "
+                "она в другом приложении.\n\n%s" % exc, parent=self.root)
 
     def _mb_archive_cat_base(self):
         cat = self._mb_cat_by_sel()

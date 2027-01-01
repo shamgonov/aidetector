@@ -275,3 +275,46 @@ categories/<category-id>/
 Схемы: [diagrams/rhyme-group-import.svg](diagrams/rhyme-group-import.svg),
 [diagrams/rhyme-context-analysis.svg](diagrams/rhyme-context-analysis.svg),
 [diagrams/related-fragment-navigation.svg](diagrams/related-fragment-navigation.svg).
+
+## Синхронизация категорий с папками (задача 17)
+
+Структура папки категории:
+
+```
+data/marker_bases/<base_id>/categories/<folder_name>/
+    category.json      — category_id, name, folder_name, slug, color,
+                         polarity, weight, active, archived, name_revision
+    .category_id       — служебный файл с category_id (НЕ фрагмент)
+    phrases.jsonl      — фрагменты (авторитетный список)
+    phrases.txt        — человекочитаемая копия
+```
+
+Служебные файлы базы: `categories_index.json` (реестр id → name/folder_name),
+`category_sync_journal.json` (журнал переименований),
+`category_sync_conflicts.json` (нерешённые конфликты).
+
+API `MarkerBase`:
+
+- `safe_category_folder_name(name, existing=None)` — безопасное имя папки
+  (Windows: `\ / : * ? " < > |`, конечные точки/пробелы, CON/NUL/COM1…,
+  совпадения → « (2)»).
+- `rename_category(category_id, new_name)` — переименование в программе:
+  папка переименовывается, `category_id` не меняется, резервная копия
+  метаданных, запись в журнал.
+- `rename_category_folder(category_id, new_folder_name)` — переименовать
+  только папку.
+- `scan_category_directories()`, `detect_category_renames()`,
+  `detect_new_category_directories()`, `detect_missing_category_directories()`.
+- `sync_category_names(preview=True, direction="from_disk"|"to_disk"|"both",
+  create_new=False)` — предпросмотр/применение синхронизации имён.
+- `create_category_from_directory(path, preview=True)` — новая категория из
+  папки (цвет из `category.json` или из палитры, `source_type=external_file`).
+- `resolve_category_sync_conflict(category_id, choice)` — `folder` / `json` /
+  `keep`.
+- `get_category_folder`, `get_category_by_folder_name`, `get_category_by_id`,
+  `category_journal`, `category_sync_conflicts`.
+
+Правила: `category_id` постоянный; новая папка не добавляется молча; удаление
+папки не удаляет категорию; одинаковый фрагмент в разных категориях — не
+дубликат; переименование сохраняет фрагменты, отчёты, polarity, цвет, вес и
+рифмовочные группы.

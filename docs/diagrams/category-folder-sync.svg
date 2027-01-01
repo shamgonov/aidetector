@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="470" font-family="Segoe UI, Arial" font-size="13">
+  <rect x="0" y="0" width="860" height="470" fill="#ffffff"/>
+  <text x="16" y="22" font-size="15" font-weight="bold">Схематичная иллюстрация: синхронизация имён категорий и папок</text>
+  <text x="16" y="40" font-size="11" fill="#777">category_id постоянный · name — имя категории · folder_name — папка на диске</text>
+
+  <text x="16" y="70" font-weight="bold">Переименование в программе</text>
+  <rect x="16" y="80" width="250" height="34" rx="6" fill="#e3f2fd" stroke="#1e88e5"/>
+  <text x="28" y="102">Переименование категории</text>
+  <rect x="16" y="124" width="250" height="34" rx="6" fill="#e3f2fd" stroke="#1e88e5"/>
+  <text x="28" y="146">Переименование папки</text>
+  <rect x="16" y="168" width="250" height="34" rx="6" fill="#e3f2fd" stroke="#1e88e5"/>
+  <text x="28" y="190">Обновление category.json</text>
+  <rect x="16" y="212" width="250" height="34" rx="6" fill="#e8f5e9" stroke="#43a047"/>
+  <text x="28" y="234">category_id сохраняется</text>
+  <line x1="141" y1="114" x2="141" y2="124" stroke="#555" marker-end="url(#a)"/>
+  <line x1="141" y1="158" x2="141" y2="168" stroke="#555" marker-end="url(#a)"/>
+  <line x1="141" y1="202" x2="141" y2="212" stroke="#555" marker-end="url(#a)"/>
+
+  <text x="300" y="70" font-weight="bold">Переименование папки на диске</text>
+  <rect x="300" y="80" width="250" height="34" rx="6" fill="#fff8e1" stroke="#f9a825"/>
+  <text x="312" y="102">Сканирование categories/</text>
+  <rect x="300" y="124" width="250" height="34" rx="6" fill="#fff8e1" stroke="#f9a825"/>
+  <text x="312" y="146">Preview изменений</text>
+  <rect x="300" y="168" width="250" height="34" rx="6" fill="#fff8e1" stroke="#f9a825"/>
+  <text x="312" y="190">Подтверждение пользователя</text>
+  <rect x="300" y="212" width="250" height="34" rx="6" fill="#e8f5e9" stroke="#43a047"/>
+  <text x="312" y="234">Обновление имени в программе</text>
+  <line x1="425" y1="114" x2="425" y2="124" stroke="#555" marker-end="url(#a)"/>
+  <line x1="425" y1="158" x2="425" y2="168" stroke="#555" marker-end="url(#a)"/>
+  <line x1="425" y1="202" x2="425" y2="212" stroke="#555" marker-end="url(#a)"/>
+
+  <text x="584" y="70" font-weight="bold">Новая папка категории</text>
+  <rect x="584" y="80" width="260" height="34" rx="6" fill="#f3e5f5" stroke="#8e24aa"/>
+  <text x="596" y="102">Обнаружение новой папки</text>
+  <rect x="584" y="124" width="260" height="34" rx="6" fill="#f3e5f5" stroke="#8e24aa"/>
+  <text x="596" y="146">Preview (файлы, фрагменты)</text>
+  <rect x="584" y="168" width="260" height="34" rx="6" fill="#f3e5f5" stroke="#8e24aa"/>
+  <text x="596" y="190">Подтверждение</text>
+  <rect x="584" y="212" width="260" height="34" rx="6" fill="#e8f5e9" stroke="#43a047"/>
+  <text x="596" y="234">Новая категория в левой панели</text>
+  <line x1="714" y1="114" x2="714" y2="124" stroke="#555" marker-end="url(#a)"/>
+  <line x1="714" y1="158" x2="714" y2="168" stroke="#555" marker-end="url(#a)"/>
+  <line x1="714" y1="202" x2="714" y2="212" stroke="#555" marker-end="url(#a)"/>
+
+  <rect x="16" y="272" width="828" height="86" rx="8" fill="#fafafa" stroke="#bdbdbd"/>
+  <text x="28" y="294" font-weight="bold">Правила</text>
+  <text x="28" y="314" font-size="12">• category_id не меняется при переименовании; меняются только name и folder_name</text>
+  <text x="28" y="332" font-size="12">• конфликт «папка ↔ category.json» не решается молча — запись в category_sync_conflicts.json</text>
+  <text x="28" y="350" font-size="12">• отсутствующая папка не удаляет категорию · резервные копии: data/backups/category_meta/</text>
+
+  <rect x="16" y="374" width="404" height="76" rx="8" fill="#f1f8e9" stroke="#7cb342"/>
+  <text x="28" y="396" font-weight="bold">Файлы категории</text>
+  <text x="28" y="416" font-size="12">category.json · .category_id (служебный)</text>
+  <text x="28" y="434" font-size="12">phrases.jsonl · phrases.txt</text>
+  <rect x="436" y="374" width="408" height="76" rx="8" fill="#fff3e0" stroke="#fb8c00"/>
+  <text x="448" y="396" font-weight="bold">Служебные файлы базы</text>
+  <text x="448" y="416" font-size="12">categories_index.json · category_sync_journal.json</text>
+  <text x="448" y="434" font-size="12">category_sync_conflicts.json</text>
+  <defs><marker id="a" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#555"/></marker></defs>
+</svg>

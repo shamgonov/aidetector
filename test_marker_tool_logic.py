@@ -2129,9 +2129,12 @@ def test_marker_base(tmp):
     rep = base.sync_from_disk()
     check("I: программа обнаружила переименование", rep["renamed"] >= 1)
     cat_i = base.get_category(old_id)
-    check("I: ID прежний, имя из category.json",
+    # Задача 17: папка — источник имени; категория НЕ переименовывается
+    # обратно, category_id сохраняется, имя следует за папкой.
+    check("I: ID прежний, имя обновлено по папке",
           bool(cat_i) and cat_i["id"] == old_id
-          and cat_i["name"] == "Моветон (новое)")
+          and cat_i["name"] == "kak-to-nazval-papku"
+          and cat_i["folder_name"] == "kak-to-nazval-papku")
     check("I: фрагменты целы", len(base.fragments(old_id)) == 2)
     check("I: дубликат не создан",
           len([c for c in base.categories() if c["id"] == old_id]) == 1)
@@ -7056,6 +7059,418 @@ def test_task16_rhyme(tmp):
                == _REAL_DS_SNAPSHOT if _REAL_DATASETS_DIR.exists() else True))
 
 
+def test_task17_category_sync(tmp):
+    """Задача 17 (A–AD): двусторонняя синхронизация имён категорий и папок.
+    category_id не меняется, новая папка не добавляется молча, конфликты
+    не решаются автоматически, удаление папки не удаляет категорию."""
+    print("\n[30] Задача 17: синхронизация категорий и папок (A–AD)")
+    import marker_base as mb
+
+    d = tmp / "t17_sync"
+    d.mkdir(parents=True, exist_ok=True)
+    base = mb.MarkerBase.create(d / "base17", name="База 17")
+
+    # --- R: безопасные имена папок
+    check("R: запрещённые символы удалены",
+          mb.safe_category_folder_name("ИИ: маркеры?") == "ИИ маркеры")
+    check("R: слэш заменён пробелом",
+          mb.safe_category_folder_name("Плохая/рифма") == "Плохая рифма")
+    check("R: конечные точки убраны",
+          mb.safe_category_folder_name("Категория...") == "Категория")
+    check("R: зарезервированное имя Windows",
+          mb.safe_category_folder_name("CON") == "CON_cat")
+    check("R: пустое имя не создаётся",
+          bool(mb.safe_category_folder_name("   ...   ")))
+    # --- S: конфликт одинаковых безопасных имён
+    check("S: совпадение имён папок → суффикс",
+          mb.safe_category_folder_name("Клише", ["Клише"]) == "Клише (2)")
+    c_a = base.add_category("Клише", "#EF5350")
+    c_b = base.add_category("Клише/2", "#4FC3F7")
+    check("S: две категории с разными папками",
+          base._cat_dir(c_a).name != base._cat_dir(c_b).name
+          and base._cat_dir(c_a).exists() and base._cat_dir(c_b).exists())
+    check("S: category_id не изменился при создании",
+          c_a["id"] == c_a["category_id"] and c_b["id"] == c_b["category_id"])
+    check("S: .category_id создан",
+          (base._cat_dir(c_a) / ".category_id").read_text(encoding="utf-8").strip()
+          == c_a["id"])
+
+    # --- A/B/C/T/U/V: переименование в программе
+    c_cl = base.add_category("Клише маркеры", "#EF5350")
+    c_cl["polarity"] = mb.POLARITY_NEGATIVE
+    c_cl["weight"] = 2.5
+    base._write_category(c_cl)
+    base.add_fragment(c_cl["id"], "штамп")
+    base.add_fragment(c_cl["id"], "шаблон")
+    g = base.create_rhyme_group("Рифмы 17", ["нет", "ответ"],
+                                category_id=c_cl["id"])
+    old_id = c_cl["id"]
+    old_dir = base._cat_dir(base.get_category(old_id))
+    cat_after = base.rename_category(old_id, "Клише новые")
+    new_dir = base._cat_dir(base.get_category(old_id))
+    check("A: папка переименована",
+          old_dir.name == "Клише маркеры" and new_dir.name == "Клише новые"
+          and new_dir.exists() and not old_dir.exists())
+    check("B: category_id сохранён", cat_after["id"] == old_id)
+    check("B: категория не задвоилась",
+          len([c for c in base.categories() if c["id"] == old_id]) == 1)
+    check("C: фрагменты сохранены",
+          len(base.fragments(old_id)) == 2)
+    check("T: polarity не изменился",
+          base.get_category(old_id).get("polarity") == mb.POLARITY_NEGATIVE)
+    check("U: weight не изменился",
+          float(base.get_category(old_id).get("weight")) == 2.5)
+    check("V: рифмовочная группа цела",
+          bool(base.get_rhyme_group(g["group_id"]))
+          and base.get_rhyme_group(g["group_id"]).get("category_id") == old_id)
+    check("V: участники группы не стали фрагментами",
+          len(base.fragments(old_id)) == 2)
+    check("A: name_revision вырос",
+          int(base.get_category(old_id).get("name_revision") or 0) >= 2)
+    journal = base.category_journal()
+    check("A: журнал переименования записан",
+          any(j.get("old_name") == "Клише маркеры"
+              and j.get("new_name") == "Клише новые"
+              and j.get("source") == "ui" for j in journal))
+    check("AA: резервная копия метаданных создана",
+          (base._backups_root() / "category_meta").exists()
+          and any((base._backups_root() / "category_meta").iterdir()))
+
+    # --- AB: старые отчёты продолжают открываться (связь по category_id)
+    rep = {"slug": "old_report17", "title": "Старый отчёт", "author": "А",
+           "verdict": "ИИ", "date": "2027-01-01", "category_id": old_id,
+           "categories": [{"id": old_id, "name": "Клише маркеры"}]}
+    mt.save_report_record(rep)
+    loaded = [r for r in mt.load_reports() if r.get("slug") == "old_report17"]
+    check("AB: старый отчёт читается",
+          len(loaded) == 1 and loaded[0]["category_id"] == old_id)
+    check("AB: связь с категорией жива после переименования",
+          base.get_category(loaded[0]["category_id"]) is not None
+          and base.get_category(old_id)["name"] == "Клише новые")
+
+    # --- E/F: переименование папки на диске обнаруживается
+    cur_dir = base._cat_dir(base.get_category(old_id))
+    cur_dir.rename(cur_dir.parent / "Клише с диска")
+    ren = base.detect_category_renames()
+    item = [r for r in ren if r["category_id"] == old_id]
+    check("E: переименование папки на диске обнаружено", len(item) == 1)
+    check("E: old/new папки определены",
+          bool(item) and item[0]["old_folder"] == "Клише новые"
+          and item[0]["new_folder"] == "Клише с диска")
+    check("E: имя совпадает со старой папкой → предлагается обновить",
+          bool(item) and item[0]["name_equals_folder"] is True)
+    # --- X/Y: preview не меняет базу
+    prev = base.sync_category_names(preview=True, direction="from_disk")
+    check("X: синхронизация имеет preview",
+          prev["status"] in ("preview", "conflict") and len(prev["renames"]) >= 1)
+    check("Y: отмена (preview) не меняет имя",
+          base.get_category(old_id)["name"] == "Клише новые")
+    # --- F: после применения имя обновляется, ID прежний
+    done = base.sync_category_names(preview=False, direction="from_disk")
+    cat_f = base.get_category(old_id)
+    check("F: имя в программе обновлено по папке",
+          cat_f["name"] == "Клише с диска"
+          and cat_f["folder_name"] == "Клише с диска")
+    check("F: category_id прежний", cat_f["id"] == old_id)
+    check("F: фрагменты целы после синхронизации",
+          len(base.fragments(old_id)) == 2)
+    check("F: применено одно переименование",
+          any(a.get("action") == "rename" for a in done["applied"]))
+
+    # --- Q: конфликт «папка ↔ category.json»
+    c_q = base.add_category("Категория Q", "#81D4FA")
+    base.add_fragment(c_q["id"], "слово q")
+    q_dir = base._cat_dir(base.get_category(c_q["id"]))
+    meta = json.loads((q_dir / "category.json").read_text(encoding="utf-8"))
+    meta["name"] = "Имя из JSON"
+    (q_dir / "category.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    q_dir.rename(q_dir.parent / "Имя папки Q")
+    base.invalidate()
+    conf = base.sync_category_names(preview=True, direction="from_disk")
+    conf_item = [c for c in conf["conflicts"] if c["category_id"] == c_q["id"]]
+    check("Q: конфликт имени папки и category.json обнаружен",
+          len(conf_item) == 1 and conf["status"] == "conflict")
+    base.sync_category_names(preview=False, direction="from_disk")
+    check("Q: конфликт не решён молча (имя из JSON сохранено)",
+          base.get_category(c_q["id"])["name"] == "Имя из JSON")
+    check("Q: конфликт записан в файл",
+          any(c.get("category_id") == c_q["id"]
+              for c in base.category_sync_conflicts()))
+    res_f = base.resolve_category_sync_conflict(c_q["id"], "folder",
+                                                folder="Имя папки Q")
+    check("Q: решение «имя папки» применяется",
+          res_f["status"] == "ok"
+          and base.get_category(c_q["id"])["name"] == "Имя папки Q"
+          and base.get_category(c_q["id"])["id"] == c_q["id"])
+    check("Q: конфликт снят после решения",
+          not any(c.get("category_id") == c_q["id"]
+                  for c in base.category_sync_conflicts()))
+
+    # --- G/H/I/J/K/L/M/N/O: новая папка категории
+    new_folder = base.cats_dir / "Сильные образы"
+    new_folder.mkdir()
+    (new_folder / "phrases.txt").write_text("образ\nсила духа\nобраз\n",
+                                            encoding="utf-8")
+    (new_folder / "phrases.jsonl").write_text(
+        json.dumps({"text": "мощь"}, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    (new_folder / ".category_id").write_text("cat-old-id", encoding="utf-8")
+    newf = base.detect_new_category_directories()
+    check("G: новая папка категории обнаружена",
+          any(n["folder"] == "Сильные образы" for n in newf))
+    pv = base.sync_category_names(preview=True, direction="both")
+    check("H: новая папка в preview",
+          any(n["folder"] == "Сильные образы" for n in pv["new_folders"]))
+    def _real_cat_named(b, nm):
+        return [c for c in b.categories()
+                if c.get("name") == nm and not c.get("unrecognized")]
+
+    check("I: до подтверждения категория НЕ создана",
+          not _real_cat_named(base, "Сильные образы"))
+    prev_cat = base.create_category_from_directory(new_folder, preview=True)
+    check("N: preview показывает дубликаты",
+          prev_cat["duplicates"] == 1 and prev_cat["fragments"] == 4
+          and prev_cat["unique"] == 3)
+    check("I: preview ничего не создаёт",
+          not _real_cat_named(base, "Сильные образы"))
+    created = base.create_category_from_directory(new_folder, preview=False)
+    new_cat = base.get_category(created["category_id"])
+    check("I: категория добавлена после подтверждения",
+          new_cat is not None and new_cat["name"] == "Сильные образы")
+    check("J: цвет назначен автоматически",
+          bool(new_cat.get("color")) and new_cat["color"].startswith("#"))
+    check("K: цвет сохранён в category.json",
+          json.loads((new_folder / "category.json").read_text(
+              encoding="utf-8")).get("color") == new_cat["color"])
+    base2 = mb.MarkerBase(base.root_dir)
+    check("K: цвет сохраняется после перезапуска",
+          (base2.get_category(new_cat["id"]) or {}).get("color")
+          == new_cat["color"])
+    check("L: новая категория есть в списке базы",
+          any(c["id"] == new_cat["id"] for c in base.categories()))
+    check("M: фрагменты из новой папки импортированы",
+          len(base.fragments(new_cat["id"])) == 3)
+    check("W: .category_id не импортирован как фрагмент",
+          all(f["text"] != "cat-old-id" for f in base.fragments(new_cat["id"])))
+    check("M: происхождение фрагмента сохранено",
+          any((f.get("source_file") or "").endswith("phrases.txt")
+              for f in base.fragments(new_cat["id"])))
+    check("AC: новая категория в реестре (доступна автоанализу)",
+          new_cat["id"] in base._cats_index())
+    # --- O: одинаковый фрагмент в другой категории — не дубликат
+    c_o = base.add_category("Другая 17", "#A5D6A7")
+    rec_o = base.add_fragment(c_o["id"], "образ")
+    check("O: одинаковый фрагмент в другой категории не дубликат",
+          rec_o is not None and len(base.fragments(c_o["id"])) == 1
+          and len(base.fragments(new_cat["id"])) == 3)
+
+    # --- P: отсутствующая папка не удаляет категорию
+    c_p = base.add_category("Пропажа 17", "#CE93D8")
+    base.add_fragment(c_p["id"], "пропадающее слово")
+    p_dir = base._cat_dir(base.get_category(c_p["id"]))
+    shutil.rmtree(p_dir)
+    base.invalidate()
+    miss = base.detect_missing_category_directories()
+    check("P: отсутствующая папка обнаружена",
+          any(m["category_id"] == c_p["id"] for m in miss))
+    check("P: категория НЕ удалена автоматически",
+          base.get_category(c_p["id"]) is not None)
+    check("P: фрагменты категории в кэше не стёрты молча (запись есть)",
+          base.get_category(c_p["id"])["name"] == "Пропажа 17")
+
+    # --- Z: неудачное переименование не теряет категорию
+    c_z = base.add_category("Неудача 17", "#FFB74D")
+    base.add_fragment(c_z["id"], "неудачное слово")
+    orig_rename = base._rename_folder_safe
+
+    def _boom(old, new):
+        raise OSError("папка занята")
+
+    base._rename_folder_safe = _boom
+    failed = False
+    try:
+        base.rename_category(c_z["id"], "Неудача новая")
+    except OSError:
+        failed = True
+    base._rename_folder_safe = orig_rename
+    cat_z = base.get_category(c_z["id"])
+    check("Z: неудачное переименование поднимает ошибку", failed)
+    check("Z: категория не потеряна, имя прежнее",
+          cat_z is not None and cat_z["name"] == "Неудача 17")
+    check("Z: фрагменты целы", len(base.fragments(c_z["id"])) == 1)
+
+    # --- AD: реальная папка data/ тестами не изменяется
+    ok_real = True
+    if _REAL_MARKER_BASES_DIR.exists():
+        now_mb = sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir())
+        ok_real = ok_real and now_mb == _REAL_MB_SNAPSHOT
+    if _REAL_DATASETS_DIR.exists():
+        now_ds = sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+        ok_real = ok_real and now_ds == _REAL_DS_SNAPSHOT
+    check("AD: реальная папка data/ не изменена тестами", ok_real)
+
+
+def gui_task17_category_sync(tmp):
+    """Задача 17 GUI (1–18): переименование в программе и на диске,
+    уведомление, синхронизация с предпросмотром, новая папка, конфликт,
+    отсутствующая папка."""
+    print("\n[31] Задача 17 GUI: синхронизация категорий и папок")
+    import tkinter as tk
+    import marker_base as mb
+
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    _AutoBox.answer_ync = False
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update()
+    app._open_base()
+    root.update()
+
+    app.mb_base = mb.MarkerBase.create(tmp / "marker_bases" / "base_17gui",
+                                       name="База 17 GUI")
+    base = app.mb_base
+    c1 = base.add_category("Клише", "#EF5350")
+    base.add_fragment(c1["id"], "штамп")
+    app.cats.append({"name": c1["name"], "color": c1["color"], "id": c1["id"]})
+    app._mb_fill_categories()
+    root.update()
+
+    # --- 1/2: переименование категории в программе → папка на диске
+    FakeDialog.answer = "Клише новые"
+    app.mb_cat_sel = c1["id"]
+    app._mb_rename_category_base()
+    root.update()
+    cat1 = base.get_category(c1["id"])
+    check("1: переименование в программе", cat1["name"] == "Клише новые")
+    check("2: папка на диске переименована",
+          (base.cats_dir / "Клише новые").exists()
+          and not (base.cats_dir / "Клише").exists())
+    check("2: category_id сохранён", cat1["id"] == c1["id"])
+    check("2: имя в станке синхронизировано",
+          any(c.get("id") == c1["id"] and c.get("name") == "Клише новые"
+              for c in app.cats))
+
+    # --- 3/4/5/6: переименование папки вручную + уведомление
+    d1 = base._cat_dir(cat1)
+    d1.rename(d1.parent / "Клише с диска")
+    app._cat_sync_notified = False
+    _AutoBox.asks = []
+    _AutoBox.answer = True
+    app._mb_cat_sync_notify()
+    root.update()
+    check("3/4: уведомление о смене имени показано",
+          any("изменено на диске" in (m or "") for _, m in _AutoBox.asks))
+    check("5/6: подтверждение обновило имя в программе",
+          base.get_category(c1["id"])["name"] == "Клише с диска")
+    check("6: имя в левой панели (станок)",
+          any(c.get("id") == c1["id"] and c.get("name") == "Клише с диска"
+              for c in app.cats))
+    check("6: левая панель базы обновлена",
+          any("Клише с диска" in (app.mb_cat_list.item(i, "text") or "")
+              for i in app.mb_cat_list.get_children()))
+
+    # --- 7: окно синхронизации и preview
+    win = app._mb_category_sync_window()
+    root.update()
+    check("7: окно синхронизации открыто", win is not None)
+    prev = app._mb_cat_sync_detect("both")
+    check("7: preview работает без изменений",
+          prev["status"] in ("preview", "conflict", "ok"))
+
+    # --- 8/9/10/11/12: новая папка категории + phrases.txt
+    nd = base.cats_dir / "Сильные образы"
+    nd.mkdir()
+    (nd / "phrases.txt").write_text("образ\nсила\n", encoding="utf-8")
+    prev = app._mb_cat_sync_refresh_preview("both")
+    check("8/9/10: новая папка в предпросмотре",
+          any(n["folder"] == "Сильные образы"
+              for n in (prev or {}).get("new_folders") or []))
+    check("11: текст предпросмотра содержит папку",
+          "Сильные образы" in app._cat_sync_preview_box.get("1.0", "end"))
+    check("12: до подтверждения категории нет",
+          not [c for c in base.categories()
+               if c.get("name") == "Сильные образы"
+               and not c.get("unrecognized")])
+    done = app._mb_cat_sync_apply(create_new=True, direction="both")
+    root.update()
+    new_cat = base.find_category_by_name("Сильные образы")
+    check("12: категория создана после подтверждения", new_cat is not None)
+    check("13: новый маркер в левой панели базы",
+          any("Сильные образы" in (app.mb_cat_list.item(i, "text") or "")
+              for i in app.mb_cat_list.get_children()))
+    check("14: автоматически назначен цвет",
+          bool(new_cat and str(new_cat.get("color", "")).startswith("#")))
+    check("13: категория добавлена в станок (автоанализ)",
+          any(c.get("id") == new_cat["id"] for c in app.cats))
+    check("12: фрагменты новой папки импортированы",
+          len(base.fragments(new_cat["id"])) == 2)
+
+    # --- 15: отмена синхронизации ничего не меняет
+    before = sorted(p.name for p in base.cats_dir.iterdir())
+    _AutoBox.answer = False
+    app._mb_cat_sync_apply_confirm()
+    after = sorted(p.name for p in base.cats_dir.iterdir())
+    check("15: отмена не меняет базу", before == after)
+
+    # --- 16: конфликт имён
+    c_conf = base.add_category("Конфликт 17", "#4FC3F7")
+    cd = base._cat_dir(base.get_category(c_conf["id"]))
+    meta = json.loads((cd / "category.json").read_text(encoding="utf-8"))
+    meta["name"] = "JSON имя"
+    (cd / "category.json").write_text(json.dumps(meta, ensure_ascii=False),
+                                      encoding="utf-8")
+    cd.rename(cd.parent / "Папка имя")
+    base.invalidate()
+    prev = app._mb_cat_sync_refresh_preview("both")
+    check("16: конфликт показан в предпросмотре",
+          any(c["category_id"] == c_conf["id"]
+              for c in (prev or {}).get("conflicts") or []))
+    _AutoBox.answer_ync = True
+    app._mb_cat_sync_resolve_dialog()
+    root.update()
+    check("16: конфликт решён выбором имени папки",
+          base.get_category(c_conf["id"])["name"] == "Папка имя")
+    _AutoBox.answer_ync = False
+
+    # --- 17: отсутствующая папка
+    c_miss = base.add_category("Пропажа GUI", "#B39DDB")
+    md = base._cat_dir(base.get_category(c_miss["id"]))
+    shutil.rmtree(md)
+    base.invalidate()
+    prev = app._mb_cat_sync_refresh_preview("both")
+    check("17: отсутствующая папка в предпросмотре",
+          any(m["category_id"] == c_miss["id"]
+              for m in (prev or {}).get("missing") or []))
+    check("17: категория не удалена",
+          base.get_category(c_miss["id"]) is not None)
+    # --- 18: восстановление папки (возврат на место)
+    md.mkdir()
+    (md / ".category_id").write_text(c_miss["id"], encoding="utf-8")
+    base.invalidate()
+    prev = app._mb_cat_sync_refresh_preview("both")
+    check("18: восстановленная папка больше не отсутствует",
+          not any(m["category_id"] == c_miss["id"]
+                  for m in (prev or {}).get("missing") or []))
+
+    try:
+        win.destroy()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -7101,6 +7516,8 @@ def main():
         gui_task15_editor(tmp)
         test_task16_import(tmp)
         test_task16_rhyme(tmp)
+        test_task17_category_sync(tmp)
+        gui_task17_category_sync(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

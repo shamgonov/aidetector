@@ -254,6 +254,58 @@ def new_id(prefix):
     return "%s-%s" % (prefix, uuid.uuid4().hex[:12])
 
 
+# ============================================== Задача 17: категория ↔ папка
+
+CATEGORY_META_FILE = "category.json"
+CATEGORY_ID_FILE = ".category_id"
+
+# Палитра для автоматического цвета новой категории (не по имени!)
+CATEGORY_PALETTE = [
+    "#FFD54F", "#EF5350", "#FFB74D", "#4FC3F7", "#81D4FA", "#B39DDB",
+    "#F48FB1", "#A5D6A7", "#FFF176", "#FF8A65", "#90CAF9", "#CE93D8",
+]
+
+_WIN_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {"COM%d" % i for i in range(1, 10)}
+    | {"LPT%d" % i for i in range(1, 10)}
+)
+_BAD_FOLDER_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def _hsv_hex(h, s, v):
+    """HSV (h в градусах) → '#RRGGBB' — цвет для категорий сверх палитры."""
+    import colorsys
+    r, g, b = colorsys.hsv_to_rgb((float(h) % 360) / 360.0, s, v)
+    return "#%02X%02X%02X" % (int(r * 255), int(g * 255), int(b * 255))
+
+
+def safe_category_folder_name(name, existing=None):
+    """Безопасное имя папки категории для Windows: запрещённые символы
+    заменяются пробелами, конечные точки/пробелы убираются, зарезервированные
+    имена (CON, NUL, …) получают суффикс, пустое имя не создаётся.
+    existing — занятые имена папок: при совпадении добавляется « (2)»."""
+    raw = unicodedata.normalize("NFC", str(name or ""))
+    s = _BAD_FOLDER_CHARS.sub(" ", raw)
+    s = re.sub(r"\s+", " ", s)
+    s = s.strip(" .")
+    if not s:
+        s = "category-%s" % hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    if s.upper() in _WIN_RESERVED_NAMES:
+        s = s + "_cat"
+    s = s[:80].rstrip(" .")
+    if not s:
+        s = "category"
+    used = {str(e).casefold() for e in (existing or [])}
+    if s.casefold() in used:
+        base = s
+        n = 2
+        while ("%s (%d)" % (base, n)).casefold() in used:
+            n += 1
+        s = "%s (%d)" % (base, n)
+    return s
+
+
 def _read_json(path, default):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -493,6 +545,11 @@ class MarkerBase:
                 items.append((p.name, st.st_mtime_ns, st.st_size))
             except Exception:
                 items.append((p.name, 0, 0))
+        try:
+            st = self.cats_index_file.stat()
+            items.append(("__index__", st.st_mtime_ns, st.st_size))
+        except Exception:
+            pass
         items.sort()
         return tuple(items)
 
@@ -519,7 +576,17 @@ class MarkerBase:
 
     # --- категории
     def _cat_dir(self, cat):
-        return self.cats_dir / (cat.get("slug") or slugify(cat.get("name", "")))
+        """Папка категории: сначала реально существующая (_dir), затем
+        folder_name, затем slug. Имя папки не является идентификатором —
+        идентификатор это category_id в category.json / .category_id."""
+        d = cat.get("_dir")
+        if d:
+            p = Path(d)
+            if p.exists():
+                return p
+        folder = (cat.get("folder_name") or cat.get("slug")
+                  or safe_category_folder_name(cat.get("name", "")))
+        return self.cats_dir / folder
 
     def _read_categories_from_disk(self):
         out = []
@@ -528,20 +595,46 @@ class MarkerBase:
         for p in sorted(self.cats_dir.iterdir()):
             if not p.is_dir():
                 continue
-            cj = p / "category.json"
+            cj = p / CATEGORY_META_FILE
+            cid_file = self._read_category_id_file(p)
             if cj.exists():
                 cat = _read_json(cj, {})
                 if not cat:
                     continue
-                cat.setdefault("id", p.name)
+                # .category_id главнее (служебный файл, задача 17)
+                cat["id"] = cid_file or cat.get("id") or p.name
+                cat["category_id"] = cat["id"]
+                cat["folder_name"] = cat.get("folder_name") or cat.get("slug") or p.name
                 cat["slug"] = cat.get("slug") or p.name
                 cat["_dir"] = str(p)
+                cat["_folder"] = p.name
+                cat["_folder_mismatch"] = (p.name != cat["folder_name"])
             else:
                 # папка без category.json — не удаляем, помечаем как нераспознанную
-                cat = {"id": p.name, "name": p.name, "slug": p.name,
+                cat = {"id": cid_file or p.name, "category_id": cid_file or p.name,
+                       "name": p.name, "folder_name": p.name, "slug": p.name,
                        "color": "#CCCCCC", "active": True, "archived": False,
-                       "unrecognized": True, "_dir": str(p)}
+                       "unrecognized": True, "_dir": str(p), "_folder": p.name,
+                       "_folder_mismatch": False}
             out.append(cat)
+        # задача 17: категории из реестра, чья папка исчезла, не теряются —
+        # помечаются missing (статус «Папка отсутствует»)
+        try:
+            present = {c.get("id") for c in out}
+            for cid, info in self._cats_index().items():
+                if cid in present:
+                    continue
+                folder = info.get("folder_name") or ""
+                out.append({"id": cid, "category_id": cid,
+                            "name": info.get("name") or folder or cid,
+                            "folder_name": folder, "slug": folder,
+                            "color": info.get("color") or "#CCCCCC",
+                            "polarity": info.get("polarity") or "neutral",
+                            "active": True, "archived": False,
+                            "missing": True, "_dir": str(self.cats_dir / folder),
+                            "_folder": folder, "_folder_mismatch": False})
+        except Exception:
+            pass
         return out
 
     def categories(self, include_archived=True):
@@ -580,12 +673,28 @@ class MarkerBase:
         return None
 
     def _write_category(self, cat):
+        cat.setdefault("category_id", cat.get("id"))
+        if not cat.get("folder_name"):
+            cat["folder_name"] = (cat.get("slug")
+                                  or safe_category_folder_name(cat.get("name", "")))
         d = self._cat_dir(cat)
         d.mkdir(parents=True, exist_ok=True)
+        cat["folder_name"] = d.name
         data = {k: v for k, v in cat.items() if not k.startswith("_")}
+        data["category_id"] = cat.get("id")
+        data["folder_name"] = d.name
         data["updated_at"] = now_iso()
-        (d / "category.json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        _write_json(d / CATEGORY_META_FILE, data)
+        # служебный ID папки (не фрагмент): надёжно узнаём переименование
+        try:
+            (d / CATEGORY_ID_FILE).write_text(str(cat.get("id") or ""),
+                                              encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            self._remember_category(cat)
+        except Exception:
+            pass
         # сбрасываем только метаданные категорий и данные ЭТОЙ категории —
         # кэши фрагментов остальных категорий остаются валидными (задача 15)
         with self._cache_lock:
@@ -598,38 +707,46 @@ class MarkerBase:
     def add_category(self, name, color="#CCCCCC", cat_id=None,
                      description="", slug=None):
         """Создать категорию со стабильным ID. Дедуп по нормализованному
-        имени (включая архивные): повтор — возвращает существующую."""
+        имени (включая архивные): повтор — возвращает существующую.
+        Папка получает безопасное читаемое имя (folder_name), category_id
+        пишется в category.json и .category_id."""
         name = str(name or "").strip()
         if not name:
             raise ValueError("пустое имя категории")
         exist = self.find_category_by_name(name)
         if exist:
             return exist
-        cat = {"id": cat_id or new_id("cat"),
+        cid = cat_id or new_id("cat")
+        folder = safe_category_folder_name(
+            name, existing=self._existing_folder_names())
+        cat = {"id": cid, "category_id": cid,
                "name": name,
+               "folder_name": folder,
                "slug": slug or slugify(name),
                "color": color,
+               "polarity": "neutral",
+               "weight": 1.0,
                "description": description,
                "active": True,
                "archived": False,
+               "name_revision": 1,
                "created_at": now_iso(),
                "updated_at": now_iso()}
-        # конфликт slug — добавляем суффикс, существующую папку не трогаем
-        d = self._cat_dir(cat)
-        n = 2
-        while d.exists():
-            cat["slug"] = "%s-%d" % (cat["slug"], n)
-            d = self._cat_dir(cat)
-            n += 1
         self._write_category(cat)
+        d = self._cat_dir(cat)
         (d / "phrases.jsonl").touch(exist_ok=True)
         (d / "phrases.txt").write_text("", encoding="utf-8")
+        self._append_cat_journal({"category_id": cid, "old_name": "",
+                                  "new_name": name, "old_folder": "",
+                                  "new_folder": folder, "source": "create"})
         return cat
 
-    def rename_category(self, cat_id, new_name):
-        """Переименование через программу: имя в category.json, папка
-        переименовывается в новый slug (конфликт — суффикс, перезапись
-        запрещена). ID и фрагменты сохраняются."""
+    def rename_category(self, cat_id, new_name, source="ui"):
+        """Переименование через программу: category_id НЕ меняется, имя
+        пишется в category.json, папка переименовывается в безопасное имя
+        (конфликт — суффикс, перезапись запрещена). Фрагменты, отчёты,
+        polarity, цвет, вес и связи с рифмовочными группами сохраняются.
+        Если папку переименовать не удалось — имя в базе не меняется."""
         cat = self.get_category(cat_id)
         if not cat:
             raise KeyError("категория %s не найдена" % cat_id)
@@ -640,18 +757,814 @@ class MarkerBase:
         if clash and clash.get("id") != cat_id:
             raise ValueError("категория с именем «%s» уже существует" % new_name)
         old_dir = self._cat_dir(cat)
-        cat["name"] = new_name
-        cat["slug"] = slugify(new_name, prefix=cat.get("id", "cat").split("-")[0])
-        new_dir = self._cat_dir(cat)
-        n = 2
-        while new_dir.exists() and new_dir != old_dir:
-            cat["slug"] = "%s-%d" % (cat["slug"], n)
-            new_dir = self._cat_dir(cat)
-            n += 1
+        old_name = cat.get("name", "")
+        old_folder = old_dir.name
+        new_folder = safe_category_folder_name(
+            new_name, existing=self._existing_folder_names(exclude=old_dir))
+        self._backup_category_meta(cat_id, old_dir, reason="rename")
+        new_dir = self.cats_dir / new_folder
         if old_dir.exists() and old_dir != new_dir:
-            old_dir.rename(new_dir)
+            try:
+                self._rename_folder_safe(old_dir, new_dir)
+            except Exception as exc:
+                raise OSError("Не удалось переименовать папку категории. "
+                              "Проверьте, не открыта ли она в другом "
+                              "приложении. (%s)" % exc)
+        cat["name"] = new_name
+        cat["folder_name"] = new_folder
+        cat["slug"] = slugify(new_name,
+                              prefix=str(cat_id).split("-")[0] or "cat")
+        cat["name_revision"] = int(cat.get("name_revision") or 0) + 1
+        cat["_dir"] = str(new_dir)
         self._write_category(cat)
+        self._append_cat_journal({"category_id": cat_id, "old_name": old_name,
+                                  "new_name": new_name, "old_folder": old_folder,
+                                  "new_folder": new_folder, "source": source})
+        self.invalidate()
         return cat
+
+    # --- Задача 17: двусторонняя синхронизация имён категорий и папок -------
+    # Правило: category_id — постоянный идентификатор, name — отображаемое
+    # имя, folder_name — имя папки на диске. Переименование НЕ создаёт новую
+    # категорию и не меняет ID; фрагменты, отчёты, polarity, цвет, вес и
+    # связи с рифмовочными группами сохраняются.
+
+    @property
+    def cats_index_file(self):
+        """Реестр известных категорий (id → name/folder_name) — нужен, чтобы
+        отличать переименование папки от новой категории и находить
+        исчезнувшие папки."""
+        return self.root_dir / "categories_index.json"
+
+    @property
+    def cat_journal_file(self):
+        """Журнал переименований категорий (история old → new)."""
+        return self.root_dir / "category_sync_journal.json"
+
+    @property
+    def cat_conflicts_file(self):
+        """Нерешённые конфликты «имя папки ↔ category.json»."""
+        return self.root_dir / "category_sync_conflicts.json"
+
+    def _backups_root(self):
+        for anc in [self.root_dir] + list(self.root_dir.parents):
+            if anc.name == "backups":
+                return anc
+            if anc.name == "data":
+                return anc / "backups"
+        return self.root_dir / "backups"
+
+    def _backup_category_meta(self, cat_id, folder=None, reason="sync"):
+        """Резервная копия метаданных категории (category.json, .category_id)
+        в backups/category_meta/<метка времени>/. Возвращает путь или None."""
+        src_dir = Path(folder) if folder else None
+        if src_dir is None:
+            cat = self.get_category(cat_id)
+            src_dir = self._cat_dir(cat) if cat else None
+        if not src_dir or not src_dir.exists():
+            return None
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        dest = self._backups_root() / "category_meta" / stamp / src_dir.name
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            for fname in (CATEGORY_META_FILE, CATEGORY_ID_FILE):
+                f = src_dir / fname
+                if f.exists():
+                    shutil.copy2(str(f), str(dest / fname))
+            _write_json(dest / "backup_info.json",
+                        {"category_id": cat_id, "source": str(src_dir),
+                         "reason": reason, "created_at": now_iso()})
+            return str(dest)
+        except Exception:
+            return None
+
+    def _cats_index(self):
+        d = _read_json(self.cats_index_file, {})
+        cats = d.get("categories") if isinstance(d, dict) else {}
+        return cats if isinstance(cats, dict) else {}
+
+    def _save_cats_index(self, index):
+        _write_json(self.cats_index_file,
+                    {"version": 1, "categories": dict(index or {})})
+
+    def _remember_category(self, cat):
+        if not cat or not cat.get("id"):
+            return
+        idx = self._cats_index()
+        idx[cat["id"]] = {
+            "category_id": cat["id"],
+            "name": cat.get("name", ""),
+            "folder_name": cat.get("folder_name") or cat.get("slug") or "",
+            "color": cat.get("color"),
+            "polarity": cat.get("polarity"),
+            "updated_at": now_iso(),
+        }
+        self._save_cats_index(idx)
+
+    def _ensure_cats_index(self):
+        """Индекс знает все категории, которые сейчас есть на диске."""
+        idx = self._cats_index()
+        changed = False
+        for cat in self.categories():
+            if cat.get("unrecognized"):
+                continue
+            cid = cat.get("id")
+            if cid and cid not in idx:
+                idx[cid] = {"category_id": cid,
+                            "name": cat.get("name", ""),
+                            "folder_name": cat.get("folder_name") or "",
+                            "color": cat.get("color"),
+                            "polarity": cat.get("polarity"),
+                            "updated_at": now_iso()}
+                changed = True
+        if changed:
+            self._save_cats_index(idx)
+        return idx
+
+    def category_journal(self, limit=100):
+        d = _read_json(self.cat_journal_file, {})
+        hist = d.get("history") if isinstance(d, dict) else []
+        if not isinstance(hist, list):
+            hist = []
+        return list(hist[-int(limit):]) if limit else list(hist)
+
+    def _append_cat_journal(self, entry):
+        d = _read_json(self.cat_journal_file, {})
+        hist = d.get("history") if isinstance(d, dict) else []
+        if not isinstance(hist, list):
+            hist = []
+        rec = dict(entry)
+        rec.setdefault("changed_at", now_iso())
+        hist.append(rec)
+        _write_json(self.cat_journal_file,
+                    {"version": 1, "history": hist[-500:]})
+        return rec
+
+    def category_sync_conflicts(self):
+        d = _read_json(self.cat_conflicts_file, {})
+        items = d.get("conflicts") if isinstance(d, dict) else []
+        return list(items or [])
+
+    def _save_cat_conflicts(self, items):
+        _write_json(self.cat_conflicts_file,
+                    {"version": 1, "conflicts": list(items)})
+
+    def _record_cat_conflict(self, conflict):
+        items = self.category_sync_conflicts()
+        c = dict(conflict)
+        c.setdefault("detected_at", now_iso())
+        key = (c.get("category_id"), c.get("folder"), c.get("json_name"))
+        items = [i for i in items
+                 if (i.get("category_id"), i.get("folder"),
+                     i.get("json_name")) != key]
+        items.append(c)
+        self._save_cat_conflicts(items)
+        return c
+
+    def _clear_cat_conflict(self, category_id):
+        items = self.category_sync_conflicts()
+        keep = [i for i in items if i.get("category_id") != category_id]
+        if len(keep) != len(items):
+            self._save_cat_conflicts(keep)
+
+    def _read_category_id_file(self, folder):
+        """ID из служебного файла .category_id (не фрагмент!)."""
+        try:
+            f = Path(folder) / CATEGORY_ID_FILE
+            if f.exists():
+                return f.read_text(encoding="utf-8-sig").strip() or None
+        except Exception:
+            pass
+        return None
+
+    def get_category_by_id(self, category_id):
+        return self.get_category(category_id)
+
+    def get_category_folder(self, category_id):
+        cat = self.get_category(category_id)
+        if not cat:
+            return None
+        return self._cat_dir(cat)
+
+    def get_category_by_folder_name(self, name):
+        want = str(name or "").casefold()
+        if not want:
+            return None
+        for cat in self.categories():
+            if str(cat.get("folder_name") or "").casefold() == want:
+                return cat
+            d = self._cat_dir(cat)
+            if d.name.casefold() == want:
+                return cat
+        return None
+
+    def _rename_folder_safe(self, old_dir, new_dir):
+        """Безопасное переименование папки: целевой путь проверяется,
+        существующая папка не перезаписывается; старая папка удаляется
+        только самим переименованием."""
+        old_dir = Path(old_dir)
+        new_dir = Path(new_dir)
+        if not old_dir.exists():
+            return False
+        if old_dir == new_dir:
+            return True
+        if new_dir.exists():
+            raise FileExistsError("папка «%s» уже существует" % new_dir.name)
+        try:
+            os.replace(str(old_dir), str(new_dir))
+        except OSError:
+            try:
+                old_dir.rename(new_dir)
+            except OSError as exc:
+                raise OSError(
+                    "папку «%s» не удалось переименовать (закройте "
+                    "проводник/редактор, использующий её)" % old_dir.name) from exc
+        return True
+
+    def _existing_folder_names(self, exclude=None):
+        out = []
+        if self.cats_dir.exists():
+            ex = Path(exclude).resolve() if exclude else None
+            for p in self.cats_dir.iterdir():
+                if not p.is_dir():
+                    continue
+                if ex is not None:
+                    try:
+                        if p.resolve() == ex:
+                            continue
+                    except Exception:
+                        pass
+                out.append(p.name)
+        return out
+
+    def scan_category_directories(self):
+        """Список папок категорий с метаданными, файлами и счётчиком
+        фрагментов (только чтение)."""
+        out = []
+        if not self.cats_dir.exists():
+            return out
+        for p in sorted(self.cats_dir.iterdir()):
+            if not p.is_dir():
+                continue
+            cj = p / CATEGORY_META_FILE
+            meta = _read_json(cj, {}) if cj.exists() else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            cid = self._read_category_id_file(p) or meta.get("id")
+            files, frags, unknown = [], 0, []
+            for f in sorted(p.iterdir()):
+                if f.is_dir():
+                    files.append(f.name + "/")
+                    continue
+                files.append(f.name)
+                if f.name in (CATEGORY_META_FILE, CATEGORY_ID_FILE):
+                    continue
+                if f.name == "phrases.jsonl":
+                    frags += self._count_lines(f)
+                elif f.name == "phrases.txt":
+                    if not (p / "phrases.jsonl").exists():
+                        frags += self._count_lines(f)
+                elif f.suffix.lower() in (".txt", ".csv", ".jsonl", ".json"):
+                    frags += self._count_lines(f)
+                else:
+                    unknown.append(f.name)
+            out.append({"folder": p.name, "path": str(p), "category_id": cid,
+                        "has_meta": cj.exists(),
+                        "name": meta.get("name"),
+                        "folder_name": meta.get("folder_name"),
+                        "files": files, "unknown": unknown,
+                        "fragments": frags,
+                        "recognized": bool(cj.exists() and cid)})
+        return out
+
+    @staticmethod
+    def _count_lines(path):
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+        except Exception:
+            return 0
+        return sum(1 for ln in text.splitlines() if ln.strip())
+
+    def detect_category_renames(self):
+        """Папки, имя которых отличается от folder_name в category.json
+        (папку переименовали вручную на диске)."""
+        out = []
+        if not self.cats_dir.exists():
+            return out
+        for p in sorted(self.cats_dir.iterdir()):
+            if not p.is_dir():
+                continue
+            cj = p / CATEGORY_META_FILE
+            if not cj.exists():
+                continue
+            meta = _read_json(cj, {})
+            if not isinstance(meta, dict):
+                continue
+            cid = self._read_category_id_file(p) or meta.get("id") or p.name
+            old_folder = meta.get("folder_name") or meta.get("slug") or p.name
+            old_name = meta.get("name") or old_folder
+            if p.name == old_folder:
+                continue
+            name_equals_folder = (old_name == old_folder)
+            out.append({
+                "category_id": cid,
+                "old_folder": old_folder,
+                "new_folder": p.name,
+                "old_name": old_name,
+                "new_name": p.name if name_equals_folder else old_name,
+                "name_equals_folder": name_equals_folder,
+                "path": str(p),
+                "action": "rename",
+                "status": "preview" if name_equals_folder else "conflict",
+            })
+        return out
+
+    def detect_new_category_directories(self):
+        """Папки в categories/, не являющиеся известными категориями
+        (нет category.json / неизвестный ID)."""
+        idx = self._cats_index()
+        out = []
+        if not self.cats_dir.exists():
+            return out
+        for p in sorted(self.cats_dir.iterdir()):
+            if not p.is_dir():
+                continue
+            cj = p / CATEGORY_META_FILE
+            meta = _read_json(cj, {}) if cj.exists() else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            cid = self._read_category_id_file(p) or meta.get("id")
+            if cj.exists():
+                continue  # существующая категория (возможно, переименованная)
+            known = self.get_category(cid) if cid else None
+            if cid and (cid in idx or (known and not known.get("unrecognized"))):
+                continue
+            files, frags, unknown = [], 0, []
+            for f in sorted(p.iterdir()):
+                if f.is_dir():
+                    files.append(f.name + "/")
+                    continue
+                files.append(f.name)
+                if f.name in (CATEGORY_META_FILE, CATEGORY_ID_FILE):
+                    continue
+                if f.suffix.lower() in (".txt", ".csv", ".jsonl", ".json"):
+                    frags += self._count_lines(f)
+                else:
+                    unknown.append(f.name)
+            out.append({"folder": p.name, "path": str(p), "category_id": cid,
+                        "has_meta": False, "name": p.name,
+                        "files": files, "unknown": unknown,
+                        "fragments": frags,
+                        "action": "create", "status": "preview"})
+        return out
+
+    def detect_missing_category_directories(self):
+        """Категории из реестра, чьей папки нет на диске (не удаляются!)."""
+        idx = self._ensure_cats_index()
+        present = set()
+        if self.cats_dir.exists():
+            for p in self.cats_dir.iterdir():
+                if not p.is_dir():
+                    continue
+                cj = p / CATEGORY_META_FILE
+                meta = _read_json(cj, {}) if cj.exists() else {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                cid = self._read_category_id_file(p) or meta.get("id")
+                if cid:
+                    present.add(cid)
+        out = []
+        for cid, info in idx.items():
+            if cid in present:
+                continue
+            out.append({"category_id": cid, "name": info.get("name"),
+                        "folder_name": info.get("folder_name"),
+                        "path": str(self.cats_dir / (info.get("folder_name") or "")),
+                        "action": "missing", "status": "preview"})
+        return out
+
+    def _adopt_folder_rename(self, item, source="filesystem"):
+        """Принять переименование папки: имя категории и folder_name
+        обновляются, category_id не меняется."""
+        cat = self.get_category(item["category_id"])
+        if not cat:
+            return None
+        folder = Path(item["path"])
+        self._backup_category_meta(cat["id"], folder, reason="sync_from_disk")
+        old_name = cat.get("name", "")
+        old_folder = cat.get("folder_name") or folder.name
+        if item.get("name_equals_folder"):
+            cat["name"] = item["new_folder"]
+            cat["name_revision"] = int(cat.get("name_revision") or 0) + 1
+        cat["folder_name"] = item["new_folder"]
+        cat["_dir"] = str(folder)
+        self._write_category(cat)
+        self._append_cat_journal({"category_id": cat["id"],
+                                  "old_name": old_name,
+                                  "new_name": cat.get("name"),
+                                  "old_folder": old_folder,
+                                  "new_folder": item["new_folder"],
+                                  "source": source})
+        self._clear_cat_conflict(cat["id"])
+        self.invalidate()
+        return cat
+
+    def _repair_folder_to_canonical(self, cat):
+        """Программа → диск: вернуть папку к folder_name категории."""
+        d = self._cat_dir(cat)
+        canonical = cat.get("folder_name") or d.name
+        target = self.cats_dir / canonical
+        if not d.exists() or d.name == canonical or target.exists():
+            return None
+        self._backup_category_meta(cat["id"], d, reason="sync_to_disk")
+        self._rename_folder_safe(d, target)
+        cat["_dir"] = str(target)
+        self._write_category(cat)
+        self._append_cat_journal({"category_id": cat["id"],
+                                  "old_name": cat.get("name"),
+                                  "new_name": cat.get("name"),
+                                  "old_folder": d.name,
+                                  "new_folder": canonical,
+                                  "source": "ui"})
+        self.invalidate()
+        return target
+
+    def sync_category_names(self, preview=True, direction="both",
+                            create_new=False):
+        """Синхронизация имён категорий и папок.
+
+        direction:
+          "from_disk" — принять имена папок как имена категорий;
+          "to_disk"   — вернуть папки к именам категорий (программа → диск);
+          "both"      — как from_disk (по умолчанию), новые папки только
+                        перечисляются, если create_new=False.
+        preview=True — ничего не меняет на диске.
+        """
+        res = {"status": "preview" if preview else "ok",
+               "direction": direction, "items": [], "renames": [],
+               "new_folders": [], "missing": [], "conflicts": [],
+               "applied": [], "warnings": [], "errors": []}
+        if direction not in ("from_disk", "to_disk", "both"):
+            direction = "both"
+            res["direction"] = direction
+        renames = self.detect_category_renames()
+        new_folders = self.detect_new_category_directories()
+        missing = self.detect_missing_category_directories()
+        if direction in ("from_disk", "both"):
+            for item in renames:
+                if item["status"] == "conflict":
+                    res["conflicts"].append(item)
+                else:
+                    res["renames"].append(item)
+        elif direction == "to_disk":
+            # конфликт «папка ↔ json» тоже решается возвратом папки к
+            # каноническому имени программы
+            for item in renames:
+                res["renames"].append(item)
+        res["new_folders"] = new_folders
+        res["missing"] = missing
+        for r in res["renames"]:
+            res["items"].append("rename:%s:%s->%s" % (
+                r["category_id"], r["old_folder"], r["new_folder"]))
+        for n in res["new_folders"]:
+            res["items"].append("new:%s" % n["folder"])
+        for m in res["missing"]:
+            res["items"].append("missing:%s" % m["category_id"])
+        for c in res["conflicts"]:
+            res["items"].append("conflict:%s" % c["category_id"])
+        if preview:
+            res["status"] = "conflict" if res["conflicts"] else "preview"
+            return res
+
+        for item in res["renames"]:
+            try:
+                if direction == "to_disk":
+                    cat = self.get_category(item["category_id"])
+                    if cat is None:
+                        res["warnings"].append(
+                            "категория не найдена: %s" % item["category_id"])
+                        continue
+                    new_dir = self._repair_folder_to_canonical(cat)
+                    res["applied"].append({"category_id": item["category_id"],
+                                           "action": "rename_folder",
+                                           "new_path": str(new_dir)})
+                else:
+                    cat = self._adopt_folder_rename(item)
+                    if cat is None:
+                        res["warnings"].append(
+                            "категория не найдена: %s" % item["category_id"])
+                        continue
+                    res["applied"].append({"category_id": cat["id"],
+                                           "action": "rename",
+                                           "new_name": cat.get("name"),
+                                           "new_folder": cat.get("folder_name")})
+            except Exception as exc:
+                res["errors"].append("%s: %s" % (item.get("old_folder"), exc))
+        for c in res["conflicts"]:
+            self._record_cat_conflict({
+                "category_id": c["category_id"], "folder": c["new_folder"],
+                "json_name": c["old_name"], "json_folder": c["old_folder"],
+                "action": "conflict",
+            })
+        if create_new:
+            for n in res["new_folders"]:
+                try:
+                    r = self.create_category_from_directory(n["path"],
+                                                            preview=False)
+                    if r.get("status") == "ok":
+                        res["applied"].append({"category_id": r["category_id"],
+                                               "action": "create",
+                                               "name": r.get("new_name")})
+                    else:
+                        res["errors"].extend(r.get("errors") or [])
+                except Exception as exc:
+                    res["errors"].append("%s: %s" % (n.get("folder"), exc))
+        if res["errors"]:
+            res["status"] = "error"
+        elif res["conflicts"]:
+            res["status"] = "conflict"
+        else:
+            res["status"] = "ok"
+        self.invalidate()
+        return res
+
+    def resolve_category_sync_conflict(self, category_id, choice,
+                                       folder=None, json_name=None):
+        """Решение конфликта «имя папки ↔ имя в category.json».
+
+        choice: "folder"  — принять имя папки (переименовать категорию);
+                "json"    — принять имя из category.json (переименовать папку);
+                "keep"    — оставить как есть (конфликт остаётся в журнале).
+        """
+        res = {"status": "ok", "category_id": category_id, "action": "conflict",
+               "old_name": "", "new_name": "", "old_path": "", "new_path": "",
+               "warnings": [], "errors": []}
+        cat = self.get_category(category_id)
+        if not cat:
+            res["status"] = "error"
+            res["errors"].append("категория не найдена: %s" % category_id)
+            return res
+        d = self._cat_dir(cat)
+        res["old_name"] = cat.get("name")
+        res["old_path"] = str(d)
+        if choice == "keep":
+            self._record_cat_conflict({"category_id": category_id,
+                                       "folder": folder or d.name,
+                                       "json_name": json_name or cat.get("name"),
+                                       "action": "keep"})
+            res["new_name"] = cat.get("name")
+            res["new_path"] = str(d)
+            res["status"] = "conflict"
+            return res
+        try:
+            if choice == "folder":
+                new_name = folder or d.name
+                cat = self.rename_category(category_id, new_name,
+                                           source="filesystem")
+                self._clear_cat_conflict(category_id)
+            elif choice == "json":
+                new_folder = safe_category_folder_name(
+                    cat.get("folder_name") or cat.get("name"),
+                    existing=self._existing_folder_names(exclude=d))
+                self._backup_category_meta(category_id, d, reason="resolve_json")
+                self._rename_folder_safe(d, self.cats_dir / new_folder)
+                cat["folder_name"] = new_folder
+                cat["_dir"] = str(self.cats_dir / new_folder)
+                self._write_category(cat)
+                self._append_cat_journal({
+                    "category_id": category_id, "old_name": cat.get("name"),
+                    "new_name": cat.get("name"), "old_folder": d.name,
+                    "new_folder": new_folder, "source": "filesystem"})
+                self._clear_cat_conflict(category_id)
+                self.invalidate()
+            else:
+                res["status"] = "error"
+                res["errors"].append("неизвестное решение: %s" % choice)
+                return res
+        except Exception as exc:
+            res["status"] = "error"
+            res["errors"].append(str(exc))
+            return res
+        res["new_name"] = cat.get("name")
+        res["new_path"] = str(self._cat_dir(cat))
+        return res
+
+    def rename_category_folder(self, category_id, new_folder_name,
+                               source="filesystem"):
+        """Переименовать только папку категории (имя категории не меняется).
+        Возвращает структурированный результат."""
+        res = {"status": "ok", "category_id": category_id, "action": "rename",
+               "old_name": "", "new_name": "", "old_path": "", "new_path": "",
+               "warnings": [], "errors": []}
+        cat = self.get_category(category_id)
+        if not cat:
+            res["status"] = "error"
+            res["errors"].append("категория не найдена: %s" % category_id)
+            return res
+        old_dir = self._cat_dir(cat)
+        res["old_name"] = cat.get("name")
+        res["new_name"] = cat.get("name")
+        res["old_path"] = str(old_dir)
+        folder = safe_category_folder_name(
+            new_folder_name,
+            existing=self._existing_folder_names(exclude=old_dir))
+        new_dir = self.cats_dir / folder
+        if new_dir == old_dir:
+            res["status"] = "preview"
+            res["new_path"] = str(new_dir)
+            res["warnings"].append("имя папки не изменилось")
+            return res
+        self._backup_category_meta(category_id, old_dir, reason="rename_folder")
+        try:
+            self._rename_folder_safe(old_dir, new_dir)
+        except Exception as exc:
+            res["status"] = "error"
+            res["errors"].append(str(exc))
+            return res
+        cat["folder_name"] = new_dir.name
+        cat["_dir"] = str(new_dir)
+        self._write_category(cat)
+        self._append_cat_journal({"category_id": category_id,
+                                  "old_name": cat.get("name"),
+                                  "new_name": cat.get("name"),
+                                  "old_folder": old_dir.name,
+                                  "new_folder": new_dir.name,
+                                  "source": source})
+        self.invalidate()
+        res["new_path"] = str(new_dir)
+        return res
+
+    def _category_dir_values(self, folder):
+        """Значения фрагментов из файлов папки категории (без метаданных и
+        служебных файлов). Возвращает [(value, file_name)]."""
+        folder = Path(folder)
+        out = []
+        skip = {CATEGORY_META_FILE, CATEGORY_ID_FILE}
+        files = [f for f in sorted(folder.iterdir())
+                 if f.is_file() and f.name not in skip
+                 and f.suffix.lower() in (".txt", ".jsonl", ".json", ".csv")]
+        for f in files:
+            ext = f.suffix.lower()
+            try:
+                if ext == ".jsonl":
+                    for line in f.read_text(encoding="utf-8-sig",
+                                            errors="replace").splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        if isinstance(rec, dict):
+                            val = rec.get("text") or rec.get("fragment") or \
+                                rec.get("phrase") or rec.get("value")
+                        else:
+                            val = rec if isinstance(rec, str) else None
+                        if val and str(val).strip():
+                            out.append((str(val).strip(), f.name))
+                elif ext == ".json":
+                    data = _read_json(f, [])
+                    if isinstance(data, dict):
+                        data = data.get("fragments") or data.get("phrases") or []
+                    for item in (data or []):
+                        if isinstance(item, str) and item.strip():
+                            out.append((item.strip(), f.name))
+                        elif isinstance(item, dict) and item.get("text"):
+                            out.append((str(item["text"]).strip(), f.name))
+                elif ext == ".csv":
+                    with f.open(encoding="utf-8-sig", newline="") as fh:
+                        for row in csv.reader(fh):
+                            if row and row[0].strip():
+                                out.append((row[0].strip(), f.name))
+                else:
+                    for line in f.read_text(encoding="utf-8-sig",
+                                            errors="replace").splitlines():
+                        if line.strip():
+                            out.append((line.strip(), f.name))
+            except Exception:
+                continue
+        return out
+
+    def create_category_from_directory(self, path, preview=True, color=None,
+                                       polarity=None, name=None, cat_id=None):
+        """Создать категорию из папки на диске. preview=True — только
+        посчитать (ничего не создаётся без подтверждения)."""
+        p = Path(path)
+        res = {"status": "preview" if preview else "ok", "action": "create",
+               "category_id": cat_id, "old_name": "", "new_name": name or "",
+               "old_path": "", "new_path": str(p), "path": str(p),
+               "fragments": 0, "unique": 0, "duplicates": 0, "files": [],
+               "unknown": [], "color": color, "polarity": polarity or "neutral",
+               "warnings": [], "errors": []}
+        if not p.is_dir():
+            res["status"] = "error"
+            res["errors"].append("папка не найдена: %s" % p)
+            return res
+        meta = _read_json(p / CATEGORY_META_FILE, {})
+        if not isinstance(meta, dict):
+            meta = {}
+        cid = cat_id or self._read_category_id_file(p) or meta.get("id")
+        exist_cat = self.get_category(cid) if cid else None
+        if cid and exist_cat and not exist_cat.get("unrecognized"):
+            res["status"] = "error"
+            res["errors"].append("категория %s уже существует" % cid)
+            return res
+        disp = str(name or meta.get("name") or p.name).strip() or p.name
+        res["new_name"] = disp
+        res["category_id"] = cid or new_id("cat")
+        res["color"] = color or meta.get("color") or self._next_category_color()
+        res["polarity"] = polarity or meta.get("polarity") or "neutral"
+        files = []
+        for f in sorted(p.iterdir()):
+            if f.is_dir():
+                continue
+            if f.name in (CATEGORY_META_FILE, CATEGORY_ID_FILE):
+                continue
+            files.append(f)
+        res["files"] = [f.name for f in files]
+        res["unknown"] = [f.name for f in files
+                          if f.suffix.lower() not in (".txt", ".jsonl",
+                                                      ".json", ".csv")]
+        for u in res["unknown"]:
+            res["warnings"].append("неизвестный файл (не импортирован): %s" % u)
+        values = self._category_dir_values(p)
+        res["fragments"] = len(values)
+        seen, uniq = set(), []
+        for val, fname in values:
+            norm = normalize_fragment(val)
+            if not norm:
+                continue
+            if norm in seen:
+                res["duplicates"] += 1
+                continue
+            seen.add(norm)
+            uniq.append((val, fname))
+        res["unique"] = len(uniq)
+        if preview:
+            res["status"] = "preview"
+            return res
+        if not uniq:
+            res["warnings"].append("в папке нет распознанных фрагментов")
+        self._backup_category_meta(res["category_id"], p, reason="create_from_dir")
+        now = now_iso()
+        cat = {"id": res["category_id"], "category_id": res["category_id"],
+               "name": disp, "folder_name": p.name,
+               "slug": slugify(disp), "color": res["color"],
+               "polarity": res["polarity"], "weight": float(meta.get("weight") or 1.0),
+               "description": meta.get("description") or "",
+               "active": True, "archived": bool(meta.get("archived", False)),
+               "name_revision": int(meta.get("name_revision") or 1),
+               "created_at": meta.get("created_at") or now,
+               "updated_at": now, "_dir": str(p)}
+        self._write_category(cat)
+        added = 0
+        for val, fname in uniq:
+            rec = self.add_fragment(cat["id"], val,
+                                    source="file:%s" % fname,
+                                    source_file=fname)
+            if rec is not None:
+                rec["source_type"] = "external_file"
+                added += 1
+        # фиксируем source_type в phrases.jsonl
+        try:
+            frags = self.fragments(cat["id"])
+            for f in frags:
+                if not f.get("source_type"):
+                    f["source_type"] = "external_file"
+            self._save_fragments(self.get_category(cat["id"]), frags)
+        except Exception:
+            pass
+        (p / "phrases.jsonl").touch(exist_ok=True)
+        (p / "phrases.txt").write_text(
+            "\n".join(f.get("text", "") for f in self.fragments(cat["id"]))
+            + ("\n" if self.fragments(cat["id"]) else ""), encoding="utf-8")
+        self._write_category(cat)
+        # убираем из реестра случайную запись «нераспознанной папки»
+        try:
+            idx = self._cats_index()
+            if p.name in idx and p.name != cat["id"]:
+                idx.pop(p.name, None)
+                self._save_cats_index(idx)
+        except Exception:
+            pass
+        self._append_cat_journal({"category_id": cat["id"], "old_name": "",
+                                  "new_name": disp, "old_folder": "",
+                                  "new_folder": p.name, "source": "directory"})
+        self.invalidate()
+        res["added"] = added
+        res["status"] = "ok"
+        return res
+
+    def _next_category_color(self):
+        """Следующий цвет из палитры (или сгенерированный) — не по имени."""
+        used = {str(c.get("color") or "").upper() for c in self.categories()}
+        for col in CATEGORY_PALETTE:
+            if col.upper() not in used:
+                return col
+        h = (len(used) * 47 + 13) % 360
+        return _hsv_hex(h, 0.45, 0.95)
+
 
     def set_category_active(self, cat_id, active):
         """active=False — мягкое удаление/архив: данные на диске целы."""
@@ -676,37 +1589,63 @@ class MarkerBase:
         if not cat:
             raise KeyError(cat_id)
         shutil.rmtree(self._cat_dir(cat), ignore_errors=True)
+        try:
+            idx = self._cats_index()
+            if cat_id in idx:
+                idx.pop(cat_id, None)
+                self._save_cats_index(idx)
+        except Exception:
+            pass
         self.invalidate()
 
-    def sync_from_disk(self, import_drops=True):
-        """Обновление после внешних изменений: переименование папок на диске,
-        новые category.json, drop-файлы (*.txt кроме phrases.txt) в папках
-        категорий. Нераспознанные папки НЕ удаляются — помечаются и
-        возвращаются в отчёте."""
-        report = {"renamed": 0, "imported": 0, "unrecognized": []}
+    def sync_from_disk(self, import_drops=True, adopt_renames=True):
+        """Обновление после внешних изменений на диске.
+
+        Задача 17: папка — источник имени. Если папку категории
+        переименовали вручную, имя категории (и folder_name) обновляется,
+        category_id сохраняется; папка НЕ переименовывается обратно.
+        Конфликт «папка ↔ category.json» не решается молча — пишется в
+        category_sync_conflicts.json. Новые папки без category.json не
+        добавляются молча (только unrecognized в отчёте)."""
+        report = {"renamed": 0, "imported": 0, "unrecognized": [],
+                  "conflicts": [], "new_folders": []}
         if not self.cats_dir.exists():
             return report
         for p in sorted(self.cats_dir.iterdir()):
             if not p.is_dir():
                 continue
-            cj = p / "category.json"
+            cj = p / CATEGORY_META_FILE
             if cj.exists():
                 cat = _read_json(cj, {})
-                slug = cat.get("slug")
-                if slug and p.name != slug:
-                    # папку могли переименовать вручную: ID из category.json
-                    # важнее имени папки; приводим имя папки к slug
-                    target = self.cats_dir / slug
-                    if not target.exists():
-                        try:
-                            p.rename(target)
-                            report["renamed"] += 1
-                        except Exception:
-                            report["unrecognized"].append(p.name)
+                if not isinstance(cat, dict):
+                    report["unrecognized"].append(p.name)
+                    continue
+                old_folder = cat.get("folder_name") or cat.get("slug") or p.name
+                if p.name != old_folder and adopt_renames:
+                    # папку переименовали вручную
+                    item = {"category_id": (self._read_category_id_file(p)
+                                            or cat.get("id") or p.name),
+                            "old_folder": old_folder, "new_folder": p.name,
+                            "old_name": cat.get("name") or old_folder,
+                            "name_equals_folder": (
+                                (cat.get("name") or old_folder) == old_folder),
+                            "path": str(p)}
+                    if item["name_equals_folder"]:
+                        self._adopt_folder_rename(item)
+                        report["renamed"] += 1
+                    else:
+                        self._record_cat_conflict({
+                            "category_id": item["category_id"],
+                            "folder": p.name,
+                            "json_name": cat.get("name"),
+                            "json_folder": old_folder,
+                            "action": "conflict"})
+                        report["conflicts"].append(item)
                 if import_drops:
                     report["imported"] += self._import_drops(cat, p)
             else:
                 report["unrecognized"].append(p.name)
+                report["new_folders"].append(p.name)
         self.invalidate()
         return report
 
