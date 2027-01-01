@@ -13,6 +13,7 @@ messagebox/simpledialog/filedialog/keyboard замоканы. Реальные d
 """
 import csv
 import json
+import os
 import re
 import shutil
 import sys
@@ -3020,6 +3021,88 @@ def gui_tooltips_activation(tmp):
     except Exception:
         pass
     w.destroy()
+
+    # --- S–V: открытие документации из программы
+    faq_btn = find_button(app.root, "FAQ")
+    check("S: кнопка «FAQ» есть в шапке", faq_btn is not None)
+    check("S: у кнопки «FAQ» есть подсказка",
+          faq_btn is not None and "FAQ" in mt.get_tooltip_text(faq_btn))
+    check("S: docs_file находит docs/FAQ.md",
+          mt.docs_file("FAQ.md") is not None)
+    check("S: docs_file на отсутствующий файл = None",
+          mt.docs_file("no-such-doc.md") is None)
+    check("S: read_docs читает docs/FAQ.md", "Быстрый старт" in mt.read_docs("FAQ.md"))
+    check("S: read_docs на отсутствующий файл = ''",
+          mt.read_docs("no-such-doc.md") == "")
+    check("S: open_docs(без external) = True для существующего файла",
+          mt.open_docs("FAQ.md") is True)
+    check("S: open_docs(без external) = False для отсутствующего",
+          mt.open_docs("no-such-doc.md") is False)
+    # внешний просмотрщик — Блокнот (notepad.exe), а не ассоциация .md
+    import subprocess as _sp
+    launched = {}
+    orig_popen = _sp.Popen
+    try:
+        def _fake_popen(cmd, *a, **kw):
+            launched["cmd"] = cmd
+            return None
+        _sp.Popen = _fake_popen
+        res_ext = mt.open_docs("FAQ.md", external=True)
+    finally:
+        _sp.Popen = orig_popen
+    check("S: open_docs(external=True) запускает Блокнот",
+          res_ext is True and isinstance(launched.get("cmd"), list)
+          and "notepad" in str(launched["cmd"][0]).lower()
+          and str(launched["cmd"][-1]).endswith("FAQ.md"),
+          str(launched))
+
+    # кнопка «FAQ» в шапке открывает документ В ОКНЕ ПРОГРАММЫ
+    faq_btn.invoke()
+    root.update()
+    docs_wins = getattr(app, "docs_wins", {})
+    doc_win = docs_wins.get("FAQ.md")
+    check("S: клик по «FAQ» открывает окно документа в программе",
+          doc_win is not None and bool(doc_win.winfo_exists()))
+    doc_text = getattr(doc_win, "doc_text", None)
+    check("S: в окне документа — текст FAQ",
+          doc_text is not None and "Быстрый старт" in doc_text.get("1.0", "end-1c"))
+    check("S: в окне документа кнопка «Открыть в Блокноте»",
+          find_button(doc_win, "Открыть в Блокноте") is not None)
+    check("S: в окне документа кнопка «Копировать текст»",
+          find_button(doc_win, "Копировать текст") is not None)
+    faq_btn.invoke()
+    root.update()
+    check("S: повторный клик по «FAQ» — то же окно (без дубликата)",
+          app.docs_wins.get("FAQ.md") is doc_win)
+    doc_tops = [w for w in root.winfo_children()
+                if isinstance(w, tk.Toplevel)
+                and str(w.title()).startswith("Документация — FAQ.md")]
+    check("S: окно документа FAQ одно", len(doc_tops) == 1, str(len(doc_tops)))
+
+    app._help()
+    root.update()
+    help_win = getattr(app, "help_win", None)
+    check("T: окно справки открыто", help_win is not None
+          and bool(help_win.winfo_exists()))
+    for label in ("Открыть FAQ", "Руководство пользователя",
+                  "Датасеты и источники", "Решение проблем"):
+        check("T: в справке кнопка «%s»" % label,
+              find_button(help_win, label) is not None)
+    check("T: в справке кнопка «Открыть папку docs»",
+          find_button(help_win, "Открыть папку docs") is not None)
+    check("U: кнопки существующих документов активны",
+          find_button(help_win, "Открыть FAQ").cget("state") == "normal")
+    app._help()
+    root.update()
+    check("V: повторное F1 не создаёт второе окно справки",
+          getattr(app, "help_win", None) is help_win)
+    help_tops = [w for w in root.winfo_children()
+                 if isinstance(w, tk.Toplevel) and str(w.title()) == "Справка"]
+    check("V: окно справки одно", len(help_tops) == 1, str(len(help_tops)))
+    try:
+        help_win.destroy()
+    except Exception:
+        pass
 
     # окно настроек — тоже рабочее, без grab
     app._open_settings()

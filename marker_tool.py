@@ -1874,6 +1874,86 @@ SRC_BUTTON_TIPS = {
 }
 
 
+# ---------------------------------------------------------------- документация
+
+DOCS_DIR = BASE_DIR / "docs"
+
+# Документы, доступные из окна «Справка» (файл → подпись кнопки).
+DOCS_LINKS = (
+    ("FAQ.md", "Открыть FAQ"),
+    ("USER_GUIDE.md", "Руководство пользователя"),
+    ("DATASETS.md", "Датасеты и источники"),
+    ("TROUBLESHOOTING.md", "Решение проблем"),
+)
+
+
+def docs_file(name="FAQ.md"):
+    """Путь к файлу документации (или None, если файла нет)."""
+    p = DOCS_DIR / str(name or "FAQ.md")
+    try:
+        return p if p.exists() else None
+    except Exception:
+        return None
+
+
+def read_docs(name="FAQ.md"):
+    """Текст документа из docs/ ('' — если файла нет или он не читается)."""
+    p = docs_file(name)
+    if p is None:
+        return ""
+    for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+        try:
+            return p.read_text(encoding=enc)
+        except Exception:
+            continue
+    return ""
+
+
+def open_docs(name="FAQ.md", external=False):
+    """Открыть документ из docs/.
+
+    external=False (по умолчанию) — ничего не делает и возвращает True, если
+    файл существует: документацию показывает сама программа (окно App._open_docs).
+    external=True — отдать файл внешнему просмотрщику: Блокнот (notepad.exe),
+    затем os.startfile, затем webbrowser. На чистой Windows .md ни с чем не
+    ассоциирован, поэтому первым идёт именно Блокнот."""
+    p = docs_file(name)
+    if p is None:
+        try:
+            messagebox.showinfo(
+                "Документация",
+                "Файл docs\\%s не найден. Ожидается папка docs рядом с "
+                "marker_tool.py." % name)
+        except Exception:
+            pass
+        return False
+    if not external:
+        return True
+    try:
+        import subprocess
+        subprocess.Popen(["notepad.exe", str(p)])
+        return True
+    except Exception:
+        pass
+    try:
+        if hasattr(os, "startfile"):
+            os.startfile(str(p))
+            return True
+    except Exception:
+        pass
+    try:
+        import webbrowser
+        webbrowser.open(p.as_uri())
+        return True
+    except Exception:
+        pass
+    try:
+        messagebox.showinfo("Документация", "Файл: %s" % p)
+    except Exception:
+        pass
+    return False
+
+
 # ---------------------------------------------------------------- приложение
 
 class App:
@@ -2608,6 +2688,9 @@ class App:
         b_help = tk.Button(top, text="Справка (F1)", command=self._help)
         b_help.pack(side="right", padx=2)
         add_tooltip(b_help, "Горячие клавиши, куда сохраняются файлы и что нового.")
+        b_faq = tk.Button(top, text="FAQ", command=lambda: self._open_docs("FAQ.md"))
+        b_faq.pack(side="right", padx=2)
+        add_tooltip(b_faq, "Открыть FAQ (docs\\FAQ.md) в окне программы.")
         b_settings = self._accent(tk.Button(top, text="Настройки", command=self._open_settings))
         b_settings.pack(side="right", padx=2)
         add_tooltip(b_settings, "Тема, шрифт, подсказки, папка датасетов и "
@@ -6534,6 +6617,14 @@ class App:
         dlg.refresh_preview = refresh_preview
 
     def _help(self, event=None):
+        existing = getattr(self, "help_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    activate_window(existing, self.root)
+                    return
+            except Exception:
+                pass
         win = tk.Toplevel(self.root)
         win.title("Справка")
         activate_window(win, self.root)
@@ -6579,13 +6670,148 @@ class App:
             "  • Бренд-подпись — последняя строка всех выгрузок и панели\n"
             "    (задаётся в «Настройках»; пустой brand_line — подписи нет).\n"
             "  • «Настройки» (кнопка в шапке): тема, шрифт, теплота дизайна,\n"
-            "    рецензент, папка датасетов, сворачивание в трей."
+            "    рецензент, папка датасетов, сворачивание в трей.\n\n"
+            "Документация:\n"
+            "  Кнопка «FAQ» в шапке и кнопки ниже открывают файлы из папки docs\n"
+            "  прямо в окне программы (кнопка «Открыть в Блокноте» — если нужно\n"
+            "  внешним редактором; .md в Windows обычно ни с чем не связан):\n"
+            "  FAQ.md — частые вопросы и все разделы программы,\n"
+            "  USER_GUIDE.md — руководство пользователя,\n"
+            "  DATASETS.md — датасеты и источники текстов,\n"
+            "  TROUBLESHOOTING.md — 12 типовых проблем и решения."
         )
         t = tk.Text(win, width=90, height=26)
         t.pack(padx=6, pady=6)
         t.insert("1.0", txt)
         t.config(state="disabled")
-        tk.Button(win, text="Настройки…", command=self._open_settings).pack(pady=(0, 6))
+
+        # Кнопки документации: FAQ, руководство, датасеты, решение проблем.
+        docs_row = tk.Frame(win)
+        docs_row.pack(pady=(0, 4))
+        for name, label in DOCS_LINKS:
+            b = tk.Button(docs_row, text=label,
+                          command=lambda n=name: self._open_docs(n))
+            b.pack(side="left", padx=2)
+            add_tooltip(b, "Открыть docs\\%s в окне программы." % name)
+            if docs_file(name) is None:
+                try:
+                    b.configure(state="disabled")
+                except Exception:
+                    pass
+        row = tk.Frame(win)
+        row.pack(pady=(0, 6))
+        b_settings_help = tk.Button(row, text="Настройки…", command=self._open_settings)
+        b_settings_help.pack(side="left", padx=2)
+        add_tooltip(b_settings_help, "Тема, шрифт, подсказки, папка датасетов.")
+        b_folder_help = tk.Button(row, text="Открыть папку docs",
+                                  command=self._open_docs_folder)
+        b_folder_help.pack(side="left", padx=2)
+        add_tooltip(b_folder_help, "Открыть папку с документацией в проводнике.")
+        self.help_win = win
+
+    def _open_docs(self, name="FAQ.md"):
+        """Показать документ из docs/ В ОКНЕ ПРОГРАММЫ (кнопка «FAQ» и «Справка»).
+
+        На чистой Windows .md ни с чем не ассоциирован, поэтому свой просмотрщик
+        надёжнее: окно с текстом, прокруткой и кнопками «Открыть в Блокноте» и
+        «Открыть папку docs». Окно на каждый документ — одно (повторное нажатие
+        поднимает его наверх)."""
+        text = read_docs(name)
+        if not text:
+            messagebox.showinfo(
+                "Документация",
+                "Файл docs\\%s не найден. Ожидается папка docs рядом с "
+                "marker_tool.py." % name, parent=self.root)
+            return False
+        docs_wins = getattr(self, "docs_wins", None)
+        if docs_wins is None:
+            docs_wins = self.docs_wins = {}
+        existing = docs_wins.get(name)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    activate_window(existing, self.root)
+                    return True
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        win.title("Документация — %s" % name)
+        win.geometry("980x760")
+        win.minsize(700, 500)
+        docs_wins[name] = win
+        activate_window(win, self.root)
+
+        head = tk.Frame(win)
+        head.pack(fill="x", padx=8, pady=(8, 0))
+        tk.Label(head, text="docs\\%s" % name, anchor="w").pack(side="left")
+        body = tk.Frame(win)
+        body.pack(fill="both", expand=True, padx=8, pady=6)
+        txt = tk.Text(body, wrap="word", font=self._text_font())
+        ysb = tk.Scrollbar(body, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=ysb.set)
+        ysb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        txt.insert("1.0", text)
+        txt.config(state="disabled")
+        win.doc_text = txt
+
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=(0, 8))
+        b_np = tk.Button(row, text="Открыть в Блокноте",
+                         command=lambda n=name: open_docs(n, external=True))
+        b_np.pack(side="left", padx=2)
+        add_tooltip(b_np, "Открыть этот документ в Блокноте (notepad.exe).")
+        b_copy = tk.Button(row, text="Копировать текст",
+                           command=lambda t=txt: self._copy_widget_text(t))
+        b_copy.pack(side="left", padx=2)
+        add_tooltip(b_copy, "Скопировать весь документ в буфер обмена.")
+        b_folder = tk.Button(row, text="Открыть папку docs",
+                             command=self._open_docs_folder)
+        b_folder.pack(side="left", padx=2)
+        add_tooltip(b_folder, "Открыть папку с документацией в проводнике.")
+        b_close = tk.Button(row, text="Закрыть", command=win.destroy)
+        b_close.pack(side="right", padx=2)
+        add_tooltip(b_close, "Закрыть окно документа.")
+
+        self._flash_status("Открыт документ docs\\%s" % name)
+        return True
+
+    def _copy_widget_text(self, widget):
+        """Скопировать весь текст виджета Text в буфер обмена."""
+        try:
+            data = widget.get("1.0", "end-1c")
+        except Exception:
+            return False
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(data)
+            self._flash_status("Текст скопирован в буфер обмена")
+            return True
+        except Exception:
+            return False
+
+    def _open_docs_folder(self):
+        """Открыть папку docs/ в проводнике Windows."""
+        d = DOCS_DIR
+        try:
+            if not d.exists():
+                messagebox.showinfo("Документация",
+                                    "Папка docs не найдена рядом с marker_tool.py.",
+                                    parent=self.root)
+                return False
+        except Exception:
+            return False
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(d))
+                return True
+        except Exception:
+            pass
+        try:
+            messagebox.showinfo("Документация", "Папка: %s" % d, parent=self.root)
+        except Exception:
+            pass
+        return False
 
     # --- окно настроек -----------------------------------------------------
 
