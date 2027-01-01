@@ -1,4 +1,71 @@
-﻿# Журнал фиксов
+# Журнал фиксов
+
+## 2027-01-01 — Baseline синхронизации и обнаружение удалений
+
+### Что сделано
+
+- Baseline синхронизации на каждый источник: `data/datasets/<id>/index/baseline.json`
+  (тексты: `{source_id, path, scanned_at, applied_at, files:{rel:{sha256,size,
+  mtime_ns,status}}, sync_revision}`) и `data/marker_bases/<id>/sync/baseline.json`
+  (файлы фрагментов и сами фрагменты). Основной признак — SHA-256, не только mtime.
+- Состояние источника: `index/sync_state.json` / `sync/state.json`
+  (`pending_changes`, `pending_deletions`, `last_sync_at`, `sync_revision`,
+  `last_applied_change_set_id`, `change_set_id`, архив `deleted_from_source`).
+- `change_set_id` (sha256[:32]) по источнику, по базе фрагментов и по отчёту:
+  уведомление показывается только если текущий change_set отличается от
+  последнего применённого (`change_set_applied`, `mark_report_applied`).
+  Повторные уведомления после перезапуска не появляются.
+- `scan_text_source` сравнивает с baseline (а не с `scan.json`), возвращает
+  `deleted` (=missing), `change_set_id`, `baseline_corrupted`.
+- `apply_text_scan(dataset, report, apply_deletions=True)`: атомарная запись
+  (`atomic_write_json`: tmp + fsync + `os.replace`, `.bak`), обновление baseline
+  (`update_text_baseline`), sync_state, архив удалённых (`_update_deleted_archive`,
+  статус `deleted_from_source`). Физические файлы не удаляются.
+- Фрагменты: `register_fragment_file`, `scan_fragment_deletions` (разделяет
+  `deleted` — external_file/imported — и `manual_kept` — manual/generated),
+  `archive_fragment` (`active=False, archived=True, archive_reason, archived_at`),
+  `restore_fragment`, `scan_fragment_restores`, `apply_fragment_restores`,
+  `apply_fragment_deletions`, `rebuild_fragment_baseline(base, apply_deletions)`.
+- Единый объект изменения `collect_sync_changes`: `{source_id, kind, action, path,
+  relative_path, old_hash, new_hash, old_value, new_value, category_id,
+  fragment_id, severity}`.
+- `SYNC_STATUS` (6 кодов) и `sync_status_info`: 🟢 Актуально (с датой),
+  🟡 Требуется синхронизация, 🟠 Найдены удаления / остались неприменённые
+  удаления, ⚪ Источник недоступен.
+- `build_sync_report` / `format_sync_report`: блоки «Удалённые файлы (не удаляются
+  с диска)», «Удалённые фрагменты», «Ручные фрагменты (не будут удалены)»,
+  предупреждение «Внимание: будут изменены активные записи по удалённым
+  файлам/фрагментам. Физические файлы приложения удаляться не будут. Продолжить?».
+- GUI (`marker_tool.py`): `_sync_notice_signature` по `change_set_id`, `_sync_check`
+  не показывает уведомление при применённом change_set; `_apply_sync_report(...,
+  apply_deletions=None, only_deletions=False)` — удаления по умолчанию НЕ
+  применяются; кнопки preview «Применить все изменения», «Применить только
+  новые», «Применить удаления», «Оставить удалённые в архиве», «Открыть список»,
+  «Пропустить», «Отмена»; новые методы `_data_apply_deletions`,
+  `_data_keep_deleted_in_archive`, `_data_restore_deleted_fragment`,
+  `_sync_source_scan`; индикаторы в `_data_refresh`.
+- `training_exports` больше не считает служебный `.training_index.json`
+  экспортом (убирает вечное «новое» в блоке обучения).
+- Повреждённый baseline не приводит к массовому удалению: `_read_json_tolerant` +
+  `_preserve_corrupted` (`.corrupt.json`), предупреждение, fallback на `scan.json`.
+
+### Тесты
+
+- Новые: `test_sync_baseline_and_deletions` (A–V) и `gui_sync_baseline`
+  (перезапуски App, preview удалений, архивирование, индикаторы).
+- `python -m py_compile marker_tool.py convert_dataset_to_txt.py marker_base.py` — успешно;
+- `audit_marker_tool.py` — 0 ошибок;
+- `test_marker_tool_logic.py` — `PASSED=910`, `FAILED=0`.
+
+### Документация
+
+- `docs/FAQ.md` — 10 новых вопросов (раздел 14.14–14.23);
+- `docs/DATASETS.md`, `docs/MARKER_BASES.md`, `docs/TROUBLESHOOTING.md`;
+- `AGENTS.md` — правило о baseline и удалениях.
+
+### Результат
+
+Фикс принят.
 
 ## 2027-01-01 — Разделение датасетов, баз фрагментов и безопасная синхронизация
 

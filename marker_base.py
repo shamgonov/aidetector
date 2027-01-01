@@ -18,6 +18,7 @@ fragment_id, verdict, file, start).
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -494,7 +495,7 @@ class MarkerBase:
                       encoding="utf-8")
 
     def add_fragment(self, cat_id, text, kind=None, source="manual",
-                     note="", aliases=None, force=False):
+                     note="", aliases=None, force=False, source_file=None):
         """Добавить фрагмент. Дедупликация по (category_id, normalized) —
         при совпадении существующий НЕ меняется (если не force)."""
         text = str(text or "").strip()
@@ -511,6 +512,9 @@ class MarkerBase:
                     return None  # дубликат пропущен
         if kind is None:
             kind = "word" if " " not in norm else "phrase"
+        src_file = source_file
+        if not src_file and str(source or "").startswith("file:"):
+            src_file = str(source)[5:]
         rec = {"id": new_id("frag"),
                "category_id": cat_id,
                "category_name": (self.get_category(cat_id) or {}).get("name", ""),
@@ -519,6 +523,7 @@ class MarkerBase:
                "kind": kind,
                "aliases": [str(a).strip() for a in (aliases or []) if str(a).strip()],
                "source": source,
+               "source_file": src_file,
                "note": note or "",
                "active": True,
                "created_at": now_iso(),
@@ -1972,6 +1977,9 @@ def training_exports(training_dir):
     for p in sorted(root.iterdir()):
         if not p.is_file() or p.suffix.lower() not in (".jsonl", ".csv", ".json"):
             continue
+        # служебные файлы (.training_index.json и т.п.) не являются экспортами
+        if p.name.startswith("."):
+            continue
         try:
             st = p.stat()
         except Exception:
@@ -2104,14 +2112,19 @@ def scan_text_source(dataset, source_id=None, with_hash=True):
     path = Path(str(src.get("path") or ""))
     available = path.exists()
     idx = _load_scan_index(dataset)
-    old = (idx.get("files") or {}).get(str(src.get("id")), {})
+    old = _scan_baseline_map(dataset, src, path)
+    bl_corrupted = bool(getattr(dataset, "_baseline_corrupted", False))
+    if old is None:
+        old = (idx.get("files") or {}).get(str(src.get("id")), {})
     if not available:
         # недоступный источник: файлы НЕ удаляются, индекс сохраняется
         return {"available": False, "source_id": src.get("id"),
                 "source_name": src.get("name"), "path": str(path),
-                "new": [], "modified": [], "missing": [], "unchanged": 0,
+                "new": [], "modified": [], "missing": [], "deleted": [],
+                "unchanged": 0,
                 "duplicates": [], "total": 0, "has_changes": False,
                 "status": "unavailable",
+                "change_set_id": "",
                 "status_info": source_status(src, False)}
     try:
         texts = dataset._source_texts(src, dataset._labels_map())
@@ -2153,6 +2166,7 @@ def scan_text_source(dataset, source_id=None, with_hash=True):
             new.append(rec)
         elif changed:
             rec["status"] = "modified"
+            rec["old_sha256"] = prev.get("sha256", "")
             modified.append(rec)
         else:
             rec["status"] = "unchanged"
@@ -2174,14 +2188,19 @@ def scan_text_source(dataset, source_id=None, with_hash=True):
             rec["status"] = "missing"
             missing.append(rec)
     duplicates = _text_duplicates(hashes, norm_hashes)
-    return {"available": True, "source_id": src.get("id"),
-            "source_name": src.get("name"), "path": str(path),
-            "new": new, "modified": modified, "missing": missing,
-            "unchanged": unchanged, "duplicates": duplicates,
-            "total": len(cur), "has_changes": bool(new or modified or missing),
-            "status": "changes" if (new or modified or missing) else "enabled",
-            "status_info": source_status(src, bool(new or modified or missing)),
-            "files": cur}
+    rep = {"available": True, "source_id": src.get("id"),
+           "source_name": src.get("name"), "path": str(path),
+           "new": new, "modified": modified, "missing": missing,
+           "deleted": missing,
+           "unchanged": unchanged, "duplicates": duplicates,
+           "total": len(cur), "has_changes": bool(new or modified or missing),
+           "status": "changes" if (new or modified or missing) else "enabled",
+           "status_info": source_status(src, bool(new or modified or missing)),
+           "baseline_corrupted": bl_corrupted,
+           "files": cur}
+    rep["change_set_id"] = (change_set_id_for_source(rep)
+                            if (new or modified or missing) else "")
+    return rep
 
 
 def _text_duplicates(hashes, norm_hashes):
@@ -2227,9 +2246,12 @@ def find_text_duplicates(dataset, source_id=None):
     return rep.get("duplicates", [])
 
 
-def apply_text_scan(dataset, report):
+def apply_text_scan(dataset, report, apply_deletions=True):
     """Записать индекс сканирования источника (служебный файл; тексты и
-    файлы пользователя не меняются). Возвращает число файлов в индексе."""
+    файлы пользователя не меняются) и обновить baseline источника (ТЗ 12).
+    apply_deletions=False — удаления НЕ подтверждены: baseline сохраняет
+    удалённые записи, чтобы изменение не потерялось. Возвращает число
+    файлов в индексе."""
     src_id = report.get("source_id")
     if not src_id:
         return 0
@@ -2252,8 +2274,49 @@ def apply_text_scan(dataset, report):
     idx["updated_at"] = now_iso()
     f = _scan_index_file(dataset)
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
+    atomic_write_json(f, idx)
+    # baseline = фактическое состояние после применения (ТЗ 12 раздел 3)
+    update_text_baseline(dataset, report, apply_deletions=apply_deletions)
+    prev_state = get_source_sync_state(dataset, src_id)
+    upd = {"pending_changes": not bool(apply_deletions)
+           and bool(report.get("missing")),
+           "pending_deletions": not bool(apply_deletions)
+           and bool(report.get("missing")),
+           "last_sync_at": now_iso(),
+           "sync_revision": int(prev_state.get("sync_revision") or 0) + 1}
+    if report.get("change_set_id"):
+        upd["last_applied_change_set_id"] = report["change_set_id"]
+    update_source_sync_state(dataset, src_id, **upd)
+    _update_deleted_archive(dataset, src_id, report,
+                            apply_deletions=bool(apply_deletions))
     return len(merged)
+
+
+def _update_deleted_archive(dataset, src_id, report, apply_deletions=True):
+    """Архив удалённых текстов источника (ТЗ 12 раздел 6): запись не
+    удаляется безвозвратно — она остаётся в sync_state (deleted_from_source).
+    Вернувшийся файл убирается из архива."""
+    prev = get_source_sync_state(dataset, src_id)
+    arch = list(prev.get("deleted_from_source") or [])
+    cur_paths = {str(rec.get("path")) for rec in
+                 (report.get("files") or {}).values() if isinstance(rec, dict)}
+    if apply_deletions:
+        known = {str(a.get("path")) for a in arch}
+        for rec in report.get("missing", []) or []:
+            p = str(rec.get("path") or "")
+            if not p or p in known:
+                continue
+            arch.append({"path": p,
+                         "relative_path": rec.get("relative_path") or rec.get("file", ""),
+                         "sha256": rec.get("sha256", ""),
+                         "status": "deleted_from_source",
+                         "deleted_at": now_iso()})
+            known.add(p)
+    if cur_paths:
+        arch = [a for a in arch if str(a.get("path")) not in cur_paths]
+    if arch != list(prev.get("deleted_from_source") or []):
+        update_source_sync_state(dataset, src_id, deleted_from_source=arch)
+    return arch
 
 
 def scan_dataset_sources(dataset, source_ids=None):
@@ -2450,19 +2513,35 @@ def fragment_plan(base, cat_id, path):
             "has_changes": bool(new)}
 
 
-def apply_fragment_plan(base, cat_id, plan, source="file", note=""):
+def apply_fragment_plan(base, cat_id, plan, source="file", note="",
+                        apply_deletions=True):
     """Записать в категорию ТОЛЬКО новые значения из плана. Исходный файл
-    пользователя не изменяется. Возвращает {"added", "skipped"}."""
+    пользователя не изменяется. Возвращает {"added", "skipped"}.
+    Фрагменты получают происхождение (source / source_file) — это нужно,
+    чтобы отличать внешние файлы от ручных записей (ТЗ 12 раздел 7)."""
     if not plan or not plan.get("ok"):
         return {"added": 0, "skipped": 0}
     added = skipped = 0
-    src = source or ("file:%s" % Path(plan.get("path", "")).name)
+    path = Path(str(plan.get("path") or ""))
+    src = source or ("file:%s" % path.name)
+    if src in ("file", "sync", "external_file", "file:"):
+        src = "external_file"
+    src_file = path.name if path.name else None
     for v in plan.get("new", []):
-        rec = base.add_fragment(cat_id, v, source=src, note=note)
+        rec = base.add_fragment(cat_id, v, source=src, note=note,
+                                source_file=src_file)
         if rec:
             added += 1
         else:
             skipped += 1
+    # файл фрагментов запоминается в baseline (для обнаружения удалений);
+    # при неприменённых удалениях прежние значения сохраняются
+    if path.exists():
+        try:
+            register_fragment_file(base, cat_id, path,
+                                   apply_deletions=apply_deletions)
+        except Exception:
+            pass
     return {"added": added, "skipped": skipped}
 
 
@@ -2789,12 +2868,33 @@ def build_sync_report(dataset=None, base=None, training_dir=None,
                 frep["duplicates"] += len(plan["duplicates_inside"])
                 frep["other_categories"].extend(plan["other_categories"])
         frep["has_changes"] = bool(frep["new"])
+        # удалённые фрагменты (ТЗ 12 раздел 7) — из сравнения с baseline
+        try:
+            fdel = scan_fragment_deletions(base)
+        except Exception:
+            fdel = {"deleted": [], "manual_kept": []}
+        frep["deleted"] = fdel.get("deleted", [])
+        frep["manual_kept"] = fdel.get("manual_kept", [])
+        try:
+            frep["restored"] = scan_fragment_restores(base)
+        except Exception:
+            frep["restored"] = []
+        frep["has_changes"] = bool(frep["new"] or frep["deleted"]
+                                   or frep["restored"])
+        frep["change_set_id"] = change_set_id_fragments(frep)
         rep["fragments"] = frep
     if training_dir:
         rep["training"] = scan_training(training_dir)
     rep["has_changes"] = bool(rep["texts"].get("has_changes")
                               or rep["fragments"].get("has_changes")
                               or rep["training"].get("has_changes"))
+    rep["change_set_ids"] = {}
+    for s in (rep.get("texts", {}) or {}).get("sources", []):
+        if s.get("new") or s.get("modified") or s.get("missing"):
+            rep["change_set_ids"][str(s.get("source_id"))] = \
+                s.get("change_set_id") or change_set_id_for_source(s)
+    rep["change_set_id"] = change_set_id(rep)
+    rep["changes"] = collect_sync_changes(rep)
     return rep
 
 
@@ -2813,8 +2913,800 @@ def format_sync_report(rep):
     lines.append("Уже существующих: %d" % f.get("existing", 0))
     lines.append("Дубликатов: %d" % f.get("duplicates", 0))
     lines.append("Конфликтов: %d" % len(f.get("other_categories", [])))
+    lines.append("Удалённых фрагментов: %d" % len(f.get("deleted", [])))
     lines += ["", "Обучающие файлы:"]
     lines.append("Новых файлов: %d" % len(tr.get("new", [])))
     if not rep.get("has_changes"):
         lines = ["Изменений не найдено."]
+        return "\n".join(lines)
+    # удалённые файлы и фрагменты — отдельным блоком (ТЗ 12 разделы 5, 9)
+    deleted_files = []
+    for s in t.get("sources", []) or []:
+        for rec in s.get("missing", []) or []:
+            deleted_files.append((s.get("source_name") or s.get("source_id"),
+                                  rec.get("relative_path") or rec.get("file")))
+    if deleted_files:
+        lines += ["", "Удалённые файлы (не удаляются с диска):"]
+        for name, rel in deleted_files:
+            lines.append("- %s (%s)" % (rel, name))
+    if f.get("deleted"):
+        lines += ["", "Удалённые фрагменты:"]
+        for d in f.get("deleted"):
+            lines.append("- %s (категория: %s, источник: %s)" % (
+                d.get("text") or d.get("normalized"),
+                d.get("category_name") or d.get("category_id"),
+                d.get("source_file") or "?"))
+    if f.get("manual_kept"):
+        lines += ["", "Ручные фрагменты (не будут удалены):"]
+        for d in f.get("manual_kept"):
+            lines.append("- %s (категория: %s)" % (
+                d.get("text") or d.get("normalized"),
+                d.get("category_name") or d.get("category_id")))
+    if deleted_files or f.get("deleted"):
+        lines += ["",
+                  "Внимание: будут изменены активные записи по удалённым "
+                  "файлам/фрагментам. Физические файлы приложения удаляться "
+                  "не будут. Продолжить?"]
     return "\n".join(lines)
+
+
+# ============================================================================
+# BASELINE СИНХРОНИЗАЦИИ И ОБНАРУЖЕНИЕ УДАЛЕНИЙ (ТЗ 12)
+# ============================================================================
+#
+# Baseline — состояние источника, с которым сравниваются будущие изменения.
+# После успешного применения синхронизации baseline перестраивается по
+# фактическому состоянию: если файлы/фрагменты не менялись, diff пуст и
+# уведомление не показывается (в т.ч. после перезапуска программы).
+#
+# Файлы состояния (служебные, атомарная запись):
+#   data/datasets/<id>/index/baseline.json  — baseline текстовых источников
+#   data/datasets/<id>/index/sync_state.json — состояние синхронизации
+#   data/marker_bases/<id>/sync/baseline.json — baseline файлов фрагментов
+#   data/marker_bases/<id>/sync/state.json   — состояние синхронизации базы
+
+SYNC_STATE_VERSION = 1
+
+# Индикаторы состояния синхронизации (ТЗ 12 раздел 16): цвет + текстовая
+# подпись, цвет не единственный носитель смысла.
+SYNC_STATUS = {
+    "up_to_date": {
+        "icon": "🟢", "label": "Актуально",
+        "text": "🟢 Актуально",
+        "tooltip": "Источник актуален: текущее состояние совпадает с последним "
+                   "успешно применённым baseline."},
+    "pending": {
+        "icon": "🟡", "label": "Требуется синхронизация",
+        "text": "🟡 Требуется синхронизация",
+        "tooltip": "Найдены новые или изменённые файлы. Нажмите "
+                   "«Синхронизировать»."},
+    "deletions": {
+        "icon": "🟠", "label": "Найдены удаления",
+        "text": "🟠 Найдены удаления · Требуется подтверждение",
+        "tooltip": "Файлы или фрагменты исчезли из источника. Физически "
+                   "ничего не удаляется — нужно подтверждение."},
+    "pending_deletions": {
+        "icon": "🟠", "label": "Остались неприменённые удаления",
+        "text": "🟠 Остались неприменённые удаления",
+        "tooltip": "Добавления и изменения применены, но удаления ждут "
+                   "отдельного подтверждения."},
+    "unavailable": {
+        "icon": "⚪", "label": "Источник недоступен",
+        "text": "⚪ Источник недоступен",
+        "tooltip": "Папка или диск недоступны. Индекс и baseline сохранены, "
+                   "файлы не удаляются."},
+    "disabled": {
+        "icon": "🔴", "label": "Отключён",
+        "text": "🔴 Отключён",
+        "tooltip": "Источник отключён: файлы на диске остаются, но не "
+                   "участвуют в статистике и автоанализе."},
+}
+
+
+# ------------------------------------------------- атомарная запись состояния
+
+def atomic_write_json(path, data, backup=True):
+    """Атомарная запись JSON (ТЗ 12 раздел 15): временный файл -> flush/fsync
+    -> os.replace. Перед заменой предыдущее состояние копируется в .bak."""
+    p = Path(str(path))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    blob = json.dumps(data, ensure_ascii=False, indent=1)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(blob)
+        try:
+            fh.flush()
+            os.fsync(fh.fileno())
+        except Exception:
+            pass
+    if backup and p.exists():
+        try:
+            shutil.copy2(p, p.with_name(p.name + ".bak"))
+        except Exception:
+            pass
+    os.replace(tmp, p)
+    return str(p)
+
+
+def _read_json_tolerant(path):
+    """Прочитать JSON; при повреждении вернуть (None, True) и сохранить
+    повреждённый файл для диагностики (ТЗ 12 раздел 15)."""
+    p = Path(str(path))
+    if not p.exists():
+        return None, False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data, False
+        return None, True
+    except Exception:
+        return None, True
+
+
+def _preserve_corrupted(path):
+    p = Path(str(path))
+    if not p.exists():
+        return ""
+    dst = p.with_name(p.name + ".corrupt.json")
+    try:
+        i = 1
+        while dst.exists():
+            dst = p.with_name("%s.corrupt%d.json" % (p.name, i))
+            i += 1
+        shutil.copy2(p, dst)
+        return str(dst)
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------- baseline текстов
+
+def text_baseline_file(dataset):
+    return dataset.root_dir / "index" / "baseline.json"
+
+
+def dataset_sync_state_file(dataset):
+    return dataset.root_dir / "index" / "sync_state.json"
+
+
+def load_text_baseline(dataset):
+    """Baseline текстовых источников датасета. Повреждённый файл не ломает
+    работу: возвращается пустой baseline с флагом _corrupted (файлы НЕ
+    считаются удалёнными)."""
+    f = text_baseline_file(dataset)
+    data, corrupted = _read_json_tolerant(f)
+    if corrupted:
+        _preserve_corrupted(f)
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("version", SYNC_STATE_VERSION)
+    data.setdefault("sources", {})
+    data.setdefault("updated_at", "")
+    data["_corrupted"] = bool(corrupted)
+    return data
+
+
+def save_text_baseline(dataset, baseline):
+    data = dict(baseline or {})
+    data.pop("_corrupted", None)
+    data["version"] = SYNC_STATE_VERSION
+    data["updated_at"] = now_iso()
+    atomic_write_json(text_baseline_file(dataset), data)
+    return data
+
+
+def _scan_baseline_map(dataset, src, path):
+    """Старые записи источника из baseline (ключ — абсолютный путь).
+    None — baseline для источника ещё нет (fallback на индекс сканирования)."""
+    bl = load_text_baseline(dataset)
+    try:
+        dataset._baseline_corrupted = bool(bl.get("_corrupted"))
+    except Exception:
+        pass
+    if bl.get("_corrupted"):
+        return None
+    bl_src = (bl.get("sources") or {}).get(str(src.get("id")))
+    if not bl_src or not bl_src.get("files"):
+        return None
+    out = {}
+    for rel, rec in (bl_src.get("files") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        rec = dict(rec)
+        key = rec.get("path") or str(Path(path) / rel)
+        rec["path"] = key
+        rec["relative_path"] = rec.get("relative_path") or rel
+        rec["file"] = rec.get("file") or Path(key).name
+        out[key] = rec
+    return out
+
+
+def update_text_baseline(dataset, report, apply_deletions=True):
+    """Перестроить baseline источника по фактическому состоянию отчёта.
+    apply_deletions=False — удаления не подтверждены: удалённые записи
+    сохраняются в baseline, чтобы изменение не потерялось."""
+    bl = load_text_baseline(dataset)
+    srcs = bl.setdefault("sources", {})
+    sid = str(report.get("source_id") or "")
+    if not sid:
+        return bl
+    prev = srcs.get(sid) or {}
+    files = {}
+    for key, rec in (report.get("files") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        rel = rec.get("relative_path") or rec.get("file") or Path(key).name
+        files[rel] = {"path": rec.get("path", key),
+                      "relative_path": rel,
+                      "sha256": rec.get("sha256", ""),
+                      "size": rec.get("size", 0),
+                      "mtime_ns": rec.get("mtime_ns", 0),
+                      "status": "active"}
+    if not apply_deletions:
+        for rel, old in (prev.get("files") or {}).items():
+            if rel not in files:
+                files[rel] = old
+    srcs[sid] = {"source_id": sid,
+                 "path": report.get("path", prev.get("path", "")),
+                 "name": report.get("source_name", prev.get("name", "")),
+                 "scanned_at": now_iso(),
+                 "applied_at": now_iso(),
+                 "files": files,
+                 "fragments": prev.get("fragments") or {},
+                 "sync_revision": int(prev.get("sync_revision") or 0) + 1}
+    save_text_baseline(dataset, bl)
+    return bl
+
+
+# ------------------------------------------------- состояние синхронизации
+
+def _load_state_file(path):
+    data, corrupted = _read_json_tolerant(path)
+    if corrupted:
+        _preserve_corrupted(path)
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("sources", {})
+    return data
+
+
+def get_source_sync_state(dataset, source_id):
+    st = _load_state_file(dataset_sync_state_file(dataset))
+    rec = (st.get("sources") or {}).get(str(source_id)) or {}
+    return dict(rec) if isinstance(rec, dict) else {}
+
+
+def update_source_sync_state(dataset, source_id, **fields):
+    path = dataset_sync_state_file(dataset)
+    st = _load_state_file(path)
+    srcs = st.setdefault("sources", {})
+    rec = dict(srcs.get(str(source_id)) or {})
+    rec.update(fields)
+    rec["source_id"] = str(source_id)
+    rec["updated_at"] = now_iso()
+    srcs[str(source_id)] = rec
+    st["updated_at"] = now_iso()
+    atomic_write_json(path, st)
+    return rec
+
+
+def fragment_baseline_file(base):
+    return base.root_dir / "sync" / "baseline.json"
+
+
+def base_sync_state_file(base):
+    return base.root_dir / "sync" / "state.json"
+
+
+def load_fragment_baseline(base):
+    f = fragment_baseline_file(base)
+    data, corrupted = _read_json_tolerant(f)
+    if corrupted:
+        _preserve_corrupted(f)
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("version", SYNC_STATE_VERSION)
+    data.setdefault("files", {})
+    data.setdefault("fragments", {})
+    data.setdefault("updated_at", "")
+    data["_corrupted"] = bool(corrupted)
+    return data
+
+
+def save_fragment_baseline(base, bl):
+    data = dict(bl or {})
+    data.pop("_corrupted", None)
+    data["version"] = SYNC_STATE_VERSION
+    data["updated_at"] = now_iso()
+    atomic_write_json(fragment_baseline_file(base), data)
+    return data
+
+
+def get_fragment_sync_state(base):
+    st = _load_state_file(base_sync_state_file(base))
+    rec = {k: v for k, v in st.items() if k != "sources"}
+    return rec
+
+
+def update_fragment_sync_state(base, **fields):
+    path = base_sync_state_file(base)
+    st = _load_state_file(path)
+    st.update(fields)
+    st["updated_at"] = now_iso()
+    atomic_write_json(path, st)
+    return st
+
+
+# ------------------------------------------------- baseline файлов фрагментов
+
+def register_fragment_file(base, cat_id, path, apply_deletions=True):
+    """Запомнить файл фрагментов в baseline базы (значения, хеш, категория).
+    Нужно, чтобы обнаруживать удалённые из файла фрагменты (ТЗ 12 раздел 7).
+    apply_deletions=False — прежние значения сохраняются (удаления ещё не
+    подтверждены)."""
+    p = Path(str(path or ""))
+    if not p.exists() or not p.is_file():
+        return None
+    plan = fragment_plan(base, cat_id, p)
+    if not plan.get("ok"):
+        return None
+    vals = list(plan.get("values") or [])
+    norms, texts = [], {}
+    for v in vals:
+        n = normalize_fragment(v)
+        if not n:
+            continue
+        norms.append(n)
+        texts.setdefault(n, v)
+    bl = load_fragment_baseline(base)
+    prev = (bl.get("files") or {}).get(str(p)) or {}
+    if not apply_deletions:
+        for n in (prev.get("values") or []):
+            if n not in norms:
+                norms.append(n)
+                texts.setdefault(n, (prev.get("texts") or {}).get(n, n))
+    rec = {"category_id": cat_id, "source_file": p.name, "path": str(p),
+           "values": norms, "texts": texts,
+           "sha256": sha256_file(p), "updated_at": now_iso()}
+    bl.setdefault("files", {})[str(p)] = rec
+    save_fragment_baseline(base, bl)
+    return rec
+
+
+def scan_fragment_deletions(base):
+    """Обнаружить фрагменты, исчезнувшие из файлов фрагментов (сравнение с
+    baseline). Ничего не удаляет: только план (ТЗ 12 раздел 7)."""
+    out = {"deleted": [], "manual_kept": [], "missing_files": [],
+           "corrupted": False}
+    bl = load_fragment_baseline(base)
+    if bl.get("_corrupted"):
+        out["corrupted"] = True
+        return out
+    seen = set()
+    for path_str, rec in (bl.get("files") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        p = Path(str(path_str))
+        cat_id = rec.get("category_id")
+        if not cat_id or not base.get_category(cat_id):
+            continue
+        if not p.exists():
+            out["missing_files"].append(str(p))
+            continue  # файл недоступен — не считаем удалением
+        plan = fragment_plan(base, cat_id, p)
+        if not plan.get("ok"):
+            continue
+        cur_norms = {normalize_fragment(v) for v in plan.get("values") or []}
+        cur_norms.discard("")
+        for norm in (rec.get("values") or []):
+            if norm in cur_norms:
+                continue
+            frag = None
+            for f in base.fragments(cat_id):
+                if f.get("normalized") == norm:
+                    frag = f
+                    break
+            if frag is None:
+                continue
+            src = str(frag.get("source") or "")
+            sf = frag.get("source_file")
+            if not sf and src.startswith("file:"):
+                sf = src[5:]
+            manual = (src in ("manual", "generated") or not sf) and                 src not in ("external_file", "imported")
+            item = {"category_id": cat_id,
+                    "category_name": (base.get_category(cat_id) or {}).get("name", ""),
+                    "fragment_id": frag.get("id"),
+                    "normalized": norm,
+                    "text": frag.get("text") or (rec.get("texts") or {}).get(norm, norm),
+                    "source": src, "source_file": sf or p.name,
+                    "path": str(p),
+                    "origin": "manual" if manual else "external_file"}
+            key = (cat_id, frag.get("id"))
+            if key in seen:
+                continue
+            seen.add(key)
+            if manual:
+                out["manual_kept"].append(item)
+            else:
+                out["deleted"].append(item)
+    return out
+
+
+def archive_fragment(base, cat_id, frag_id, reason="deleted_from_source"):
+    """Мягко убрать фрагмент из активной базы: active=False, archived=True.
+    Запись остаётся в phrases.jsonl — восстановима (ТЗ 12 разделы 6, 7)."""
+    cat = base.get_category(cat_id)
+    if not cat:
+        return False
+    frags = base.fragments(cat_id)
+    found = False
+    for f in frags:
+        if f.get("id") == frag_id:
+            f["active"] = False
+            f["archived"] = True
+            f["archive_reason"] = reason
+            f["archived_at"] = now_iso()
+            f["updated_at"] = now_iso()
+            found = True
+    if found:
+        base._save_fragments(cat, frags)
+    return found
+
+
+def restore_fragment(base, cat_id, frag_id):
+    """Вернуть архивный фрагмент в активные (ТЗ 12 разделы 12, 13)."""
+    cat = base.get_category(cat_id)
+    if not cat:
+        return False
+    frags = base.fragments(cat_id)
+    found = False
+    for f in frags:
+        if f.get("id") == frag_id:
+            f["active"] = True
+            f["archived"] = False
+            f.pop("archive_reason", None)
+            f.pop("archived_at", None)
+            f["updated_at"] = now_iso()
+            found = True
+    if found:
+        base._save_fragments(cat, frags)
+    return found
+
+
+def apply_fragment_deletions(base, deletions):
+    """Применить подтверждённые удаления фрагментов: только внешние записи
+    (source=external_file/imported), ручные — пропускаются с предупреждением.
+    Физически ничего не удаляется — только архивирование."""
+    archived, skipped = [], []
+    for item in deletions or []:
+        src = str(item.get("source") or "")
+        if item.get("origin") == "manual" or src in ("manual", "generated"):
+            skipped.append(item)
+            continue
+        if archive_fragment(base, item.get("category_id"),
+                            item.get("fragment_id")):
+            archived.append(item)
+        else:
+            skipped.append(item)
+    return {"archived": archived, "skipped": skipped,
+            "count": len(archived)}
+
+
+def scan_fragment_restores(base):
+    """Фрагменты, вернувшиеся в файл фрагментов после архивирования:
+    archived -> active (ТЗ 12 разделы 12, 13). Ничего не меняет."""
+    out = []
+    seen = set()
+    bl = load_fragment_baseline(base)
+    if bl.get("_corrupted"):
+        return out
+    for path_str, rec in (bl.get("files") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        cat_id = rec.get("category_id")
+        p = Path(str(path_str))
+        if not cat_id or not p.exists() or not base.get_category(cat_id):
+            continue
+        plan = fragment_plan(base, cat_id, p)
+        if not plan.get("ok"):
+            continue
+        cur = {normalize_fragment(v) for v in plan.get("values") or []}
+        cur.discard("")
+        for f in base.fragments(cat_id):
+            if f.get("archived") and f.get("normalized") in cur:
+                # возврат засчитывается только в тот файл, из которого
+                # фрагмент был удалён (source_file), иначе чужой файл
+                # категории (phrases.txt) ложно «восстанавливал» фрагмент
+                sf = f.get("source_file")
+                if sf and sf != p.name:
+                    continue
+                key = (cat_id, f.get("id"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({"category_id": cat_id,
+                            "fragment_id": f.get("id"),
+                            "normalized": f.get("normalized"),
+                            "text": f.get("text"),
+                            "path": str(p)})
+    return out
+
+
+def apply_fragment_restores(base, items):
+    """Вернуть архивные фрагменты в активные (файл снова их содержит)."""
+    restored = []
+    for item in items or []:
+        if restore_fragment(base, item.get("category_id"),
+                            item.get("fragment_id")):
+            restored.append(item)
+    return {"restored": restored, "count": len(restored)}
+
+
+def rebuild_fragment_baseline(base, apply_deletions=True):
+    """Построить baseline базы по фактическому состоянию: файлы категорий,
+    известные файлы фрагментов и все фрагменты (ТЗ 12 раздел 3).
+    apply_deletions=False — удаления не подтверждены: прежние значения
+    сохраняются в baseline, чтобы удаление не потерялось."""
+    bl = load_fragment_baseline(base)
+    prev_files = bl.get("files") or {}
+    files = {}
+    candidates = []
+    for path_str, rec in prev_files.items():
+        if isinstance(rec, dict) and rec.get("category_id"):
+            candidates.append((str(path_str), rec.get("category_id")))
+    for cat in base.categories():
+        cdir = Path(cat.get("_dir") or base._cat_dir(cat))
+        for name in ("phrases.txt", "phrases.csv"):
+            p = cdir / name
+            if p.exists():
+                candidates.append((str(p), cat["id"]))
+    seen = set()
+    for path_str, cat_id in candidates:
+        if path_str in seen:
+            continue
+        seen.add(path_str)
+        p = Path(path_str)
+        if not p.exists() or not base.get_category(cat_id):
+            continue
+        plan = fragment_plan(base, cat_id, p)
+        if not plan.get("ok"):
+            continue
+        vals = list(plan.get("values") or [])
+        norms, texts = [], {}
+        for v in vals:
+            n = normalize_fragment(v)
+            if not n:
+                continue
+            norms.append(n)
+            texts.setdefault(n, v)
+        if not apply_deletions:
+            prev_rec = prev_files.get(path_str) or {}
+            for n in (prev_rec.get("values") or []):
+                if n not in norms:
+                    norms.append(n)
+                    texts.setdefault(n, (prev_rec.get("texts") or {}).get(n, n))
+        files[path_str] = {"category_id": cat_id, "source_file": p.name,
+                           "path": path_str, "values": norms, "texts": texts,
+                           "sha256": sha256_file(p), "updated_at": now_iso()}
+    frags = {}
+    for cat in base.categories():
+        for f in base.fragments(cat["id"]):
+            key = "%s/%s" % (cat["id"], f.get("normalized"))
+            frags[key] = {"normalized": f.get("normalized"),
+                          "category_id": cat["id"],
+                          "text": f.get("text"),
+                          "source": f.get("source", "manual"),
+                          "source_file": f.get("source_file"),
+                          "fragment_id": f.get("id"),
+                          "status": "active" if f.get("active", True) else "archived"}
+    data = {"version": SYNC_STATE_VERSION, "files": files,
+            "fragments": frags, "updated_at": now_iso()}
+    save_fragment_baseline(base, data)
+    return data
+
+
+# ---------------------------------------------------- идентификатор изменений
+
+def change_set_id_for_source(rep):
+    """Идентификатор набора изменений источника: sha256 от source_id,
+    хешей новых/изменённых файлов и удалённых записей (ТЗ 12 раздел 14)."""
+    parts = [str(rep.get("source_id") or "")]
+    for rec in rep.get("new", []) or []:
+        parts.append("+%s:%s" % (rec.get("relative_path") or rec.get("file"),
+                                 rec.get("sha256") or rec.get("size")))
+    for rec in rep.get("modified", []) or []:
+        parts.append("~%s:%s" % (rec.get("relative_path") or rec.get("file"),
+                                 rec.get("sha256") or rec.get("size")))
+    for rec in rep.get("missing", []) or []:
+        parts.append("-%s" % (rec.get("relative_path") or rec.get("file")))
+    return hashlib.sha256("|".join(sorted(parts)).encode("utf-8")).hexdigest()[:32]
+
+
+def change_set_id_fragments(frep):
+    parts = []
+    for fl in frep.get("files", []) or []:
+        for v in (fl.get("plan", {}) or {}).get("new", []) or []:
+            parts.append("+%s/%s" % (fl.get("category_id"),
+                                     normalize_fragment(v)))
+    for d in frep.get("deleted", []) or []:
+        parts.append("-%s/%s" % (d.get("category_id"), d.get("normalized")))
+    for d in frep.get("restored", []) or []:
+        parts.append("^%s/%s" % (d.get("category_id"), d.get("normalized")))
+    return hashlib.sha256("|".join(sorted(parts)).encode("utf-8")).hexdigest()[:32]
+
+
+def change_set_id(report):
+    """Единый идентификатор текущего набора изменений отчёта."""
+    parts = []
+    for sid, cid in sorted((report.get("change_set_ids") or {}).items()):
+        parts.append("%s:%s" % (sid, cid))
+    f = report.get("fragments", {}) or {}
+    if f.get("new") or f.get("deleted") or f.get("restored"):
+        parts.append("fragments:%s" % change_set_id_fragments(f))
+    if not parts:
+        return ""
+    return hashlib.sha256("|".join(sorted(parts)).encode("utf-8")).hexdigest()[:32]
+
+
+def change_set_applied(dataset, base, report):
+    """True, если текущий набор изменений уже применён (baseline актуален).
+    Уведомление показывать только если current != last_applied (ТЗ 12 разд. 14)."""
+    if not report.get("has_changes"):
+        return True
+    for sid, cid in (report.get("change_set_ids") or {}).items():
+        if dataset is None:
+            continue
+        rec = get_source_sync_state(dataset, sid)
+        if rec.get("last_applied_change_set_id") != cid:
+            return False
+    f = report.get("fragments", {}) or {}
+    if base is not None and (f.get("new") or f.get("deleted") or f.get("restored")):
+        st = get_fragment_sync_state(base)
+        if st.get("last_applied_change_set_id") !=                 (f.get("change_set_id") or change_set_id_fragments(f)):
+            return False
+    return True
+
+
+def mark_report_applied(dataset, base, report, apply_deletions=True):
+    """Отметить набор изменений как применённый (после успешной синхронизации)."""
+    if dataset is not None:
+        for sid, cid in (report.get("change_set_ids") or {}).items():
+            update_source_sync_state(
+                dataset, sid,
+                last_applied_change_set_id=cid,
+                pending_changes=False if apply_deletions else True,
+                pending_deletions=False if apply_deletions else True,
+                last_sync_at=now_iso(),
+                sync_status="up_to_date" if apply_deletions else "pending")
+    if base is not None:
+        f = report.get("fragments", {}) or {}
+        if f.get("new") or f.get("deleted") or f.get("restored"):
+            update_fragment_sync_state(
+                base,
+                last_applied_change_set_id=(f.get("change_set_id")
+                                            or change_set_id_fragments(f)),
+                pending_changes=False if apply_deletions else True,
+                last_sync_at=now_iso())
+    return True
+
+
+# ---------------------------------------------------- объекты изменений (diff)
+
+def collect_sync_changes(rep):
+    """Единый список изменений отчёта (ТЗ 12 раздел 8):
+    added / modified / deleted / missing / duplicate / conflict."""
+    out = []
+    t = rep.get("texts", {}) or {}
+    for s in t.get("sources", []) or []:
+        sid = s.get("source_id")
+        for rec in s.get("new", []) or []:
+            out.append({"source_id": sid, "kind": "text", "action": "added",
+                        "path": rec.get("path", ""),
+                        "relative_path": rec.get("relative_path", ""),
+                        "old_hash": "", "new_hash": rec.get("sha256", ""),
+                        "old_value": "", "new_value": "",
+                        "category_id": "", "fragment_id": "",
+                        "severity": "info"})
+        for rec in s.get("modified", []) or []:
+            out.append({"source_id": sid, "kind": "text", "action": "modified",
+                        "path": rec.get("path", ""),
+                        "relative_path": rec.get("relative_path", ""),
+                        "old_hash": rec.get("old_sha256", ""),
+                        "new_hash": rec.get("sha256", ""),
+                        "old_value": "", "new_value": "",
+                        "category_id": "", "fragment_id": "",
+                        "severity": "warning"})
+        for rec in s.get("missing", []) or []:
+            out.append({"source_id": sid, "kind": "text", "action": "deleted",
+                        "path": rec.get("path", ""),
+                        "relative_path": rec.get("relative_path", ""),
+                        "old_hash": rec.get("sha256", ""), "new_hash": "",
+                        "old_value": "", "new_value": "",
+                        "category_id": "", "fragment_id": "",
+                        "severity": "danger"})
+    for d in t.get("duplicates", []) or []:
+        out.append({"source_id": "", "kind": "text", "action": "duplicate",
+                    "path": d.get("a_path", ""),
+                    "relative_path": d.get("a", ""),
+                    "old_hash": "", "new_hash": "",
+                    "old_value": d.get("b", ""), "new_value": d.get("kind", ""),
+                    "category_id": "", "fragment_id": "",
+                    "severity": "warning"})
+    f = rep.get("fragments", {}) or {}
+    for fl in f.get("files", []) or []:
+        for v in (fl.get("plan", {}) or {}).get("new", []) or []:
+            out.append({"source_id": "", "kind": "fragment", "action": "added",
+                        "path": fl.get("path", ""),
+                        "relative_path": Path(str(fl.get("path", ""))).name,
+                        "old_hash": "", "new_hash": "",
+                        "old_value": "", "new_value": v,
+                        "category_id": fl.get("category_id", ""),
+                        "fragment_id": "", "severity": "info"})
+    for d in f.get("deleted", []) or []:
+        out.append({"source_id": "", "kind": "fragment", "action": "deleted",
+                    "path": d.get("path", ""),
+                    "relative_path": d.get("source_file", ""),
+                    "old_hash": "", "new_hash": "",
+                    "old_value": d.get("normalized", ""), "new_value": "",
+                    "category_id": d.get("category_id", ""),
+                    "fragment_id": d.get("fragment_id", ""),
+                    "severity": "danger"})
+    for d in f.get("manual_kept", []) or []:
+        out.append({"source_id": "", "kind": "fragment", "action": "conflict",
+                    "path": d.get("path", ""),
+                    "relative_path": d.get("source_file", ""),
+                    "old_hash": "", "new_hash": "",
+                    "old_value": d.get("normalized", ""), "new_value": "",
+                    "category_id": d.get("category_id", ""),
+                    "fragment_id": d.get("fragment_id", ""),
+                    "severity": "warning"})
+    return out
+
+
+# ---------------------------------------------------- индикатор синхронизации
+
+def sync_status_info(src, scan=None, state=None):
+    """Индикатор состояния синхронизации источника (ТЗ 12 раздел 16):
+    🟢 Актуально / 🟡 Требуется синхронизация / 🟠 Найдены удаления /
+    ⚪ Источник недоступен. Только зелёный — нет необработанных изменений."""
+    state = state or {}
+    code = "up_to_date"
+    if not src.get("enabled", True):
+        code = "disabled"
+    elif scan is not None and not scan.get("available", True):
+        code = "unavailable"
+    elif state.get("pending_deletions"):
+        code = "pending_deletions"
+    elif scan is not None and (scan.get("new") or scan.get("modified")):
+        code = "pending"
+    elif scan is not None and scan.get("missing"):
+        code = "deletions"
+    st = dict(SYNC_STATUS[code])
+    st["code"] = code
+    counts = {"new": 0, "modified": 0, "deleted": 0}
+    if scan:
+        counts = {"new": len(scan.get("new", []) or []),
+                  "modified": len(scan.get("modified", []) or []),
+                  "deleted": len(scan.get("missing", []) or [])}
+    st["counts"] = counts
+    st["last_sync_at"] = state.get("last_sync_at", "")
+    text = st["text"]
+    if code == "up_to_date" and st["last_sync_at"]:
+        text = "%s · Последняя синхронизация: %s" % (text, st["last_sync_at"])
+    if code == "pending":
+        text = "%s · Новых: %d · Изменённых: %d · Удалённых: %d" % (
+            text, counts["new"], counts["modified"], counts["deleted"])
+    if code == "deletions":
+        text = "%s · Удалённых: %d" % (text, counts["deleted"])
+    st["text"] = text
+    return st
+
+
+def source_sync_report(dataset, source_id):
+    """Сканирование одного источника + индикатор синхронизации."""
+    src = dataset.get_source(source_id) if dataset else None
+    if src is None:
+        return None, None
+    rep = scan_text_source(dataset, source_id)
+    state = get_source_sync_state(dataset, source_id)
+    return rep, sync_status_info(src, rep, state)

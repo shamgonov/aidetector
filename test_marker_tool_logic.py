@@ -4186,6 +4186,463 @@ def gui_data_sync(tmp):
         pass
 
 
+def test_sync_baseline_and_deletions(tmp):
+    """Тесты A–V задачи «Baseline синхронизации и обнаружение удалений»:
+    логика без GUI (A, C–R, U, V)."""
+    print("\n[22] Baseline синхронизации и обнаружение удалений (A–V)")
+    import marker_base as mb
+
+    real_ds = sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) \
+        if _REAL_DATASETS_DIR.exists() else []
+
+    root = tmp / "task12"
+    root.mkdir(parents=True, exist_ok=True)
+    ds = mb.DatasetStore.create(root / "datasets" / "ds1", name="Корпус")
+    base = mb.MarkerBase.create(root / "marker_bases" / "b1", name="База")
+    cat = base.add_category("Клише", "#FFAA00")
+    src_dir = root / "corpus"
+    (src_dir / "человек").mkdir(parents=True, exist_ok=True)
+    for n in ("song_001", "song_002", "song_003"):
+        (src_dir / "человек" / (n + ".txt")).write_text(
+            "текст %s\n" % n, encoding="utf-8")
+    src = ds.add_source("Человеческие тексты", src_dir, kind="folder")
+
+    # --- A: после успешной синхронизации baseline обновляется
+    rep = mb.scan_text_source(ds, src["id"])
+    check("A: до синхронизации файлы новые",
+          len(rep["new"]) == 3 and rep["has_changes"])
+    mb.apply_text_scan(ds, rep)
+    bl = mb.load_text_baseline(ds)
+    bl_src = (bl.get("sources") or {}).get(src["id"]) or {}
+    check("A: baseline содержит все файлы источника",
+          len(bl_src.get("files", {})) == 3, str(list(bl_src.get("files", {}))))
+    check("A: baseline хранит sha256/size/mtime_ns",
+          all(rec.get("sha256") and rec.get("size") is not None
+              and rec.get("mtime_ns") for rec in bl_src["files"].values()))
+    check("A: baseline: sync_revision увеличен",
+          bl_src.get("sync_revision", 0) >= 1)
+    st = mb.get_source_sync_state(ds, src["id"])
+    check("A: sync_state: last_sync_at и last_applied_change_set_id",
+          bool(st.get("last_sync_at"))
+          and bool(st.get("last_applied_change_set_id")), str(st))
+    check("A: baseline-файл лежит в index/",
+          mb.text_baseline_file(ds).exists()
+          and mb.text_baseline_file(ds).parent.name == "index")
+
+    # --- C: повторный scan без изменений возвращает пустой diff
+    rep2 = mb.scan_text_source(ds, src["id"])
+    check("C: повторный scan — diff пуст",
+          not rep2["has_changes"] and not rep2["new"] and not rep2["missing"]
+          and rep2["unchanged"] == 3, str(rep2.get("has_changes")))
+    check("C: change_set_id пуст при отсутствии изменений",
+          not rep2.get("change_set_id"))
+
+    # --- D: добавление нового файла снова создаёт уведомление
+    (src_dir / "человек" / "song_004.txt").write_text("новый текст\n",
+                                                     encoding="utf-8")
+    rep3 = mb.scan_text_source(ds, src["id"])
+    check("D: новый файл — изменение найдено",
+          len(rep3["new"]) == 1 and bool(rep3["change_set_id"]))
+    rep_all = mb.build_sync_report(ds, base)
+    check("D: отчёт считает изменение pending", rep_all["has_changes"])
+    check("D: change_set_id не применён",
+          not mb.change_set_applied(ds, base, rep_all))
+    mb.apply_text_scan(ds, rep3)
+    check("D: после синхронизации изменений нет",
+          not mb.scan_text_source(ds, src["id"])["has_changes"])
+
+    # --- E: изменение файла снова создаёт уведомление
+    (src_dir / "человек" / "song_001.txt").write_text("изменённый текст\n",
+                                                      encoding="utf-8")
+    rep4 = mb.scan_text_source(ds, src["id"])
+    check("E: изменённый файл — изменение найдено",
+          len(rep4["modified"]) == 1
+          and rep4["modified"][0]["file"] == "song_001.txt")
+    mb.apply_text_scan(ds, rep4)
+    check("E: после применения — снова пусто",
+          not mb.scan_text_source(ds, src["id"])["has_changes"])
+
+    # --- F: удаление файла определяется как deleted
+    (src_dir / "человек" / "song_002.txt").unlink()
+    rep5 = mb.scan_text_source(ds, src["id"])
+    check("F: удалённый файл определяется как deleted",
+          len(rep5["missing"]) == 1
+          and rep5["missing"][0]["file"] == "song_002.txt"
+          and len(rep5["deleted"]) == 1, str(rep5["missing"]))
+    changes = mb.collect_sync_changes(mb.build_sync_report(ds, base))
+    check("F: diff-объект action=deleted, kind=text",
+          any(c["action"] == "deleted" and c["kind"] == "text"
+              and str(c["relative_path"]).endswith("song_002.txt")
+              for c in changes), str(changes[:3]))
+    check("F: у удалённого объекта severity=danger",
+          any(c["action"] == "deleted" and c["severity"] == "danger"
+              for c in changes))
+
+    # --- G: удаление отображается в preview
+    txt = mb.format_sync_report(mb.build_sync_report(ds, base))
+    check("G: preview содержит блок «Удалённые файлы»",
+          "Удалённые файлы" in txt and "song_002.txt" in txt)
+    check("G: preview предупреждает о физическом удалении",
+          "Физические файлы" in txt)
+
+    # --- I/O: удаление не применяется без подтверждения
+    mb.apply_text_scan(ds, rep5, apply_deletions=False)
+    rep5b = mb.scan_text_source(ds, src["id"])
+    check("I: без подтверждения удаление остаётся в diff",
+          len(rep5b["missing"]) == 1, str(rep5b["missing"]))
+    st5 = mb.get_source_sync_state(ds, src["id"])
+    sinfo = mb.sync_status_info(ds.get_source(src["id"]), rep5b, st5)
+    check("O: неприменённые удаления — оранжевый статус",
+          sinfo["code"] in ("deletions", "pending_deletions")
+          and sinfo["icon"] == "🟠", sinfo["code"])
+    check("O: у статуса есть текстовая подпись и tooltip",
+          bool(sinfo.get("label")) and bool(sinfo.get("tooltip")))
+
+    # --- L: после применения удаления оно не показывается повторно
+    mb.apply_text_scan(ds, rep5, apply_deletions=True)
+    rep5c = mb.scan_text_source(ds, src["id"])
+    check("L: после применения удаления diff пуст",
+          not rep5c["has_changes"] and not rep5c["missing"],
+          str(rep5c["missing"]))
+    st5c = mb.get_source_sync_state(ds, src["id"])
+    check("L: удалённый текст сохранён в архиве (deleted_from_source)",
+          any(str(a.get("relative_path")).endswith("song_002.txt")
+              for a in (st5c.get("deleted_from_source") or [])), str(st5c))
+    sinfo_ok = mb.sync_status_info(ds.get_source(src["id"]), rep5c, st5c)
+    check("O: после применения удаления статус зелёный",
+          sinfo_ok["code"] == "up_to_date" and sinfo_ok["icon"] == "🟢",
+          sinfo_ok["code"])
+
+    # --- M: восстановление файла снова активирует запись
+    (src_dir / "человек" / "song_002.txt").write_text("текст song_002\n",
+                                                      encoding="utf-8")
+    rep6 = mb.scan_text_source(ds, src["id"])
+    check("M: вернувшийся файл снова new",
+          len(rep6["new"]) == 1 and rep6["new"][0]["file"] == "song_002.txt")
+    mb.apply_text_scan(ds, rep6, apply_deletions=True)
+    st6 = mb.get_source_sync_state(ds, src["id"])
+    check("M: запись убрана из архива",
+          not any(str(a.get("relative_path")).endswith("song_002.txt")
+                  for a in (st6.get("deleted_from_source") or [])), str(st6))
+    check("M: файл снова в текстах источника",
+          any(str(t["path"]).endswith("song_002.txt")
+              for t in ds.texts(source_ids=[src["id"]])))
+
+    # --- H/J/K/L/N: удаление фрагмента из внешнего файла
+    frag_file = root / "phrases_ext.txt"
+    frag_file.write_text("бетон\nнеон\nмоветон\n", encoding="utf-8")
+    plan = mb.fragment_plan(base, cat["id"], frag_file)
+    mb.apply_fragment_plan(base, cat["id"], plan, source="external_file")
+    mb.rebuild_fragment_baseline(base)
+    check("H: фрагменты импортированы с происхождением external_file",
+          all(f.get("source") == "external_file"
+              and f.get("source_file") == "phrases_ext.txt"
+              for f in base.fragments(cat["id"])),
+          str([(f.get("source"), f.get("source_file"))
+               for f in base.fragments(cat["id"])]))
+    check("H: после синхронизации фрагментов изменений нет",
+          not mb.build_sync_report(ds, base)["fragments"]["has_changes"])
+
+    # ручной фрагмент — удаление строки из файла не должно его удалять
+    base.add_fragment(cat["id"], "ручной-фрагмент")
+    frag_file.write_text("бетон\nнеон\nмоветон\nручной-фрагмент\n",
+                         encoding="utf-8")
+    mb.rebuild_fragment_baseline(base)
+    # удаляем строки «неон» (внешний) и «ручной-фрагмент» (ручной)
+    frag_file.write_text("бетон\nмоветон\n", encoding="utf-8")
+    rep_f = mb.build_sync_report(ds, base)
+    fdel = rep_f["fragments"].get("deleted", [])
+    check("H: удалённый фрагмент определён",
+          any(d["normalized"] == "неон" for d in fdel), str(fdel))
+    check("H: удалённый фрагмент содержит категорию и источник",
+          all(d.get("category_name") == "Клише"
+              and d.get("source_file") == "phrases_ext.txt"
+              for d in fdel if d["normalized"] == "неон"), str(fdel))
+    check("H: ручной фрагмент НЕ попадает в deleted",
+          not any(d["normalized"] == "ручной-фрагмент" for d in fdel))
+    check("H: ручной фрагмент показан как не подлежащий удалению",
+          any(d["normalized"] == "ручной-фрагмент"
+              for d in rep_f["fragments"].get("manual_kept", [])))
+    ftxt = mb.format_sync_report(rep_f)
+    check("G2: preview показывает удалённые фрагменты",
+          "Удалённые фрагменты" in ftxt and "неон" in ftxt)
+    check("G2: preview показывает ручные фрагменты отдельно",
+          "Ручные фрагменты" in ftxt)
+    check("I: фрагмент НЕ архивирован до подтверждения",
+          all(f.get("active", True) for f in base.fragments(cat["id"])
+              if f.get("normalized") == "неон"))
+    rdel = mb.apply_fragment_deletions(base, fdel)
+    frag_neon = [f for f in base.fragments(cat["id"])
+                 if f.get("normalized") == "неон"]
+    check("J: после подтверждения фрагмент неактивен и в архиве",
+          bool(frag_neon) and not frag_neon[0].get("active")
+          and bool(frag_neon[0].get("archived")), str(frag_neon))
+    check("J: активными остались бетон и моветон",
+          {"бетон", "моветон"} <= {f["normalized"]
+                                   for f in base.fragments(cat["id"])
+                                   if f.get("active")})
+    check("K: удалённый фрагмент не исчез безвозвратно",
+          any(f.get("normalized") == "неон" and f.get("archived")
+              for f in base.fragments(cat["id"])))
+    check("K: ручной фрагмент остался активным",
+          any(f.get("normalized") == "ручной-фрагмент" and f.get("active")
+              for f in base.fragments(cat["id"])))
+    mb.rebuild_fragment_baseline(base)
+    rep_f2 = mb.build_sync_report(ds, base)
+    check("L: удаление фрагмента не показывается повторно",
+          not any(d["normalized"] == "неон"
+                  for d in rep_f2["fragments"].get("deleted", [])),
+          str(rep_f2["fragments"].get("deleted")))
+    # N: восстановление фрагмента
+    frag_file.write_text("бетон\nнеон\nмоветон\n", encoding="utf-8")
+    rep_f3 = mb.build_sync_report(ds, base)
+    check("N: вернувшийся фрагмент замечен как restored",
+          any(d["normalized"] == "неон"
+              for d in rep_f3["fragments"].get("restored", [])),
+          str(rep_f3["fragments"].get("restored")))
+    rrest = mb.apply_fragment_restores(base, rep_f3["fragments"]["restored"])
+    check("N: фрагмент снова активен",
+          rrest["count"] == 1
+          and any(f.get("normalized") == "неон" and f.get("active")
+                  for f in base.fragments(cat["id"])))
+    mb.rebuild_fragment_baseline(base)
+    check("N: после восстановления изменений нет",
+          not mb.build_sync_report(ds, base)["fragments"]["has_changes"])
+
+    # --- U: изменения фрагментов и текстов не смешиваются
+    (src_dir / "человек" / "song_005.txt").write_text("пятый\n",
+                                                      encoding="utf-8")
+    rep_u = mb.build_sync_report(ds, base)
+    check("U: изменение текста не создаёт изменений фрагментов",
+          rep_u["texts"]["has_changes"] and not rep_u["fragments"]["has_changes"])
+    mb.apply_text_scan(ds, mb.scan_text_source(ds, src["id"]))
+    frag_file.write_text("бетон\nмоветон\n", encoding="utf-8")
+    rep_u2 = mb.build_sync_report(ds, base)
+    check("U: изменение фрагментов не создаёт изменений текстов",
+          rep_u2["fragments"]["has_changes"]
+          and not rep_u2["texts"]["has_changes"])
+    mb.apply_fragment_deletions(base, rep_u2["fragments"]["deleted"])
+    mb.rebuild_fragment_baseline(base)
+
+    # --- P: разные источники имеют независимые baseline
+    src2_dir = root / "corpus2"
+    (src2_dir / "ИИ").mkdir(parents=True, exist_ok=True)
+    (src2_dir / "ИИ" / "ai_001.txt").write_text("ии текст\n", encoding="utf-8")
+    src2 = ds.add_source("ИИ-тексты", src2_dir, kind="folder")
+    rep_p1 = mb.scan_text_source(ds, src["id"])
+    rep_p2 = mb.scan_text_source(ds, src2["id"])
+    check("P: baseline источников независимы",
+          not rep_p1["has_changes"] and len(rep_p2["new"]) == 1)
+    mb.apply_text_scan(ds, rep_p2)
+    check("P: синхронизация второго источника не меняет первый",
+          not mb.scan_text_source(ds, src["id"])["has_changes"])
+    bl_p = mb.load_text_baseline(ds)
+    check("P: в baseline два независимых источника",
+          {src["id"], src2["id"]} <= set((bl_p.get("sources") or {}).keys()))
+
+    # --- V: уведомление не дублируется после подтверждённой синхронизации
+    rep_v = mb.build_sync_report(ds, base)
+    check("V: после подтверждённой синхронизации change_set применён",
+          not rep_v["has_changes"]
+          or mb.change_set_applied(ds, base, rep_v),
+          "texts=%s frags=%s" % (rep_v["texts"]["has_changes"],
+                                 rep_v["fragments"]["has_changes"]))
+
+    # --- R: baseline сохраняется атомарно
+    blf = mb.text_baseline_file(ds)
+    mb.save_text_baseline(ds, mb.load_text_baseline(ds))
+    check("R: временный файл не остался",
+          not blf.with_name(blf.name + ".tmp").exists())
+    check("R: резервная копия предыдущего baseline создана",
+          blf.with_name(blf.name + ".bak").exists())
+    check("R: baseline — валидный JSON",
+          isinstance(json.loads(blf.read_text(encoding="utf-8")), dict))
+
+    # --- Q: повреждённый baseline не приводит к массовому удалению
+    blf.write_text("{ это не json", encoding="utf-8")
+    rep_q = mb.scan_text_source(ds, src["id"])
+    check("Q: повреждённый baseline не даёт удалений",
+          not rep_q["missing"], str(rep_q["missing"]))
+    check("Q: повреждённый baseline сохранён для диагностики",
+          any(p.name.endswith(".corrupt.json")
+              for p in blf.parent.iterdir()))
+    check("Q: повреждённый baseline не удаляет файлы на диске",
+          (src_dir / "человек" / "song_001.txt").exists())
+
+    # --- S: реальная папка data/ не изменяется тестами
+    check("S: реальная data/datasets не изменена тестами",
+          sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) == real_ds
+          if _REAL_DATASETS_DIR.exists() else True)
+    check("S: рабочая область теста — во временной папке",
+          "mt_test_" in str(root))
+
+
+def gui_sync_baseline(tmp):
+    """GUI-часть задачи 12: уведомление не повторяется после перезапуска (B, T),
+    удаление файла в preview, архивирование, индикаторы (D, V)."""
+    print("\n[23] Baseline и уведомления после перезапуска (GUI)")
+    import tkinter as tk
+    import marker_base as mb
+
+    make_workspace()
+    real_ds = sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) \
+        if _REAL_DATASETS_DIR.exists() else []
+
+    def _make_app():
+        root = tk.Tk()
+        root.withdraw()
+        root.geometry("1200x800")
+        box = _AutoBox()
+        mt.messagebox.showinfo = box.showinfo
+        mt.messagebox.askyesno = box.askyesno
+        mt.messagebox.showerror = box.showerror
+        mt.simpledialog.askstring = lambda *a, **k: None
+        mt.filedialog.askdirectory = lambda *a, **k: ""
+        mt.filedialog.askopenfilename = lambda *a, **k: ""
+        mt.filedialog.askopenfilenames = lambda *a, **k: ()
+        mt.filedialog.asksaveasfilename = lambda *a, **k: ""
+        app = mt.App(root)
+        root.update()
+        app._open_base()
+        root.update()
+        return root, app
+
+    def _close(root):
+        for w in list(root.winfo_children()):
+            try:
+                if isinstance(w, tk.Toplevel):
+                    w.destroy()
+            except Exception:
+                pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    # --- первый запуск: источник с файлами
+    root, app = _make_app()
+    human_dir = mt.DATASETS_DIR.parent / "ext_human12"
+    (human_dir / "человек").mkdir(parents=True, exist_ok=True)
+    for n in ("s1", "s2", "s3"):
+        (human_dir / "человек" / (n + ".txt")).write_text(
+            "текст %s\n" % n, encoding="utf-8")
+    src = app.mb_dataset.add_source("Человеческие тексты", human_dir,
+                                    kind="folder")
+    app._sync_notice_seen = ""
+    app._data_check_now()
+    rep, win = app._sync_check("start")
+    root.update()
+    check("D(GUI): уведомление о новых файлах создаётся", win is not None
+          and rep["texts"]["new"] == 3)
+    if win is not None:
+        win.destroy()
+    # применяем синхронизацию (добавления)
+    app._apply_sync_report(rep, only_new=False, scope="all")
+    root.update()
+    rep_after = app._data_check_now()
+    check("A(GUI): после синхронизации diff пуст",
+          not rep_after["has_changes"], str(rep_after["texts"]["new"]))
+    rep_n, win_n = app._sync_check("start")
+    check("V(GUI): повторное уведомление не появляется",
+          win_n is None, str(win_n))
+    if win_n is not None:
+        win_n.destroy()
+    check("A(GUI): в панели индикатор 🟢 Актуально",
+          "🟢 Актуально" in app.data_src_text.get("1.0", "end"),
+          app.data_src_text.get("1.0", "end")[:400])
+    _close(root)
+
+    # --- перезапуск программы: новый App с теми же данными
+    root2, app2 = _make_app()
+    app2._sync_notice_seen = ""
+    rep2, win2 = app2._sync_check("start")
+    root2.update()
+    check("B(GUI): после перезапуска уведомление не появляется",
+          win2 is None, str(win2))
+    if win2 is not None:
+        win2.destroy()
+    check("T(GUI): новый объект приложения видит тот же источник",
+          any(s["id"] == src["id"] for s in app2.mb_dataset.sources()))
+    check("T(GUI): повторный scan нового App — без изменений",
+          not rep2["has_changes"])
+    check("B(GUI): baseline сохранён на диске",
+          mb.text_baseline_file(app2.mb_dataset).exists())
+
+    # --- новый файл после перезапуска снова создаёт уведомление
+    (human_dir / "человек" / "s4.txt").write_text("четвёртый\n",
+                                                  encoding="utf-8")
+    rep3, win3 = app2._sync_check("start")
+    root2.update()
+    check("D(GUI): новый файл снова создаёт уведомление", win3 is not None
+          and rep3["texts"]["new"] == 1)
+    if win3 is not None:
+        win3.destroy()
+    app2._apply_sync_report(rep3, only_new=False, scope="all")
+    root2.update()
+
+    # --- удаление файла: preview и «Оставить в архиве»
+    (human_dir / "человек" / "s2.txt").unlink()
+    rep4 = app2._data_check_now()
+    root2.update()
+    check("F(GUI): удалённый файл найден проверкой",
+          rep4["texts"]["missing"] == 1, str(rep4["texts"]["missing"]))
+    win_prev = app2._show_sync_preview(rep4, "all")
+    root2.update()
+    labels = _menu_labels_from_win(win_prev)
+    check("G(GUI): в preview есть кнопки удалений",
+          all(l in labels for l in ("Применить все изменения",
+                                    "Применить только новые",
+                                    "Применить удаления",
+                                    "Оставить удалённые в архиве",
+                                    "Отмена")), str(labels))
+    try:
+        win_prev.destroy()
+    except Exception:
+        pass
+    # удаления не применяются обычным «Применить все изменения»
+    app2._apply_sync_report(rep4, only_new=False, scope="all")
+    root2.update()
+    rep4b = app2._data_check_now()
+    check("I(GUI): обычное применение не применяет удаления",
+          rep4b["texts"]["missing"] == 1, str(rep4b["texts"]["missing"]))
+    check("O(GUI): индикатор 🟠 при неприменённых удалениях",
+          "🟠" in app2.data_src_text.get("1.0", "end"),
+          app2.data_src_text.get("1.0", "end")[:400])
+    # «Оставить удалённые в архиве»
+    app2._data_keep_deleted_in_archive(rep4b, scope="all")
+    root2.update()
+    rep4c = app2._data_check_now()
+    check("L(GUI): после архивирования удаление не показывается снова",
+          rep4c["texts"]["missing"] == 0, str(rep4c["texts"]["missing"]))
+    st = mb.get_source_sync_state(app2.mb_dataset, src["id"])
+    check("L(GUI): удалённый файл остался в архиве состояния",
+          any(str(a.get("relative_path")).endswith("s2.txt")
+              for a in (st.get("deleted_from_source") or [])), str(st))
+    check("L(GUI): файл пользователя не удалён приложением (s1 на месте)",
+          (human_dir / "человек" / "s1.txt").exists())
+    rep_n2, win_n2 = app2._sync_check("start")
+    check("L(GUI): уведомление после архивирования не появляется",
+          win_n2 is None, str(win_n2))
+    if win_n2 is not None:
+        win_n2.destroy()
+    _close(root2)
+
+    # --- перезапуск после архивирования: снова тишина
+    root3, app3 = _make_app()
+    app3._sync_notice_seen = ""
+    rep5, win5 = app3._sync_check("start")
+    root3.update()
+    check("B(GUI): после перезапуска и архивирования уведомления нет",
+          win5 is None, str(win5))
+    if win5 is not None:
+        win5.destroy()
+    _close(root3)
+
+    check("S(GUI): реальная data/datasets не изменена тестами",
+          sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) == real_ds
+          if _REAL_DATASETS_DIR.exists() else True)
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -4218,6 +4675,8 @@ def main():
         gui_autoanalysis(tmp)
         test_data_separation_and_sync(tmp)
         gui_data_sync(tmp)
+        test_sync_baseline_and_deletions(tmp)
+        gui_sync_baseline(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

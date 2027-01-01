@@ -8180,6 +8180,14 @@ class App:
                 return bool(s.get("has_changes"))
         return False
 
+    def _sync_source_scan(self, source_id):
+        """Отчёт сканирования одного источника из последней проверки."""
+        rep = getattr(self, "_sync_report", None) or {}
+        for s in (rep.get("texts", {}) or {}).get("sources", []):
+            if s.get("source_id") == source_id:
+                return s
+        return None
+
     def _data_refresh(self):
         """Заполнить три блока вкладки «Данные»: индикаторы источников,
         состояние базы фрагментов, обучающие экспорты, резервные копии."""
@@ -8202,6 +8210,18 @@ class App:
                 lines.append("%s %s" % (st["text"], s.get("name", "?")))
                 lines.append("   Путь: %s" % s.get("path", ""))
                 lines.append("   Файлов: %d" % n)
+                # индикатор синхронизации (ТЗ 12 раздел 16)
+                try:
+                    scan = self._sync_source_scan(s.get("id"))
+                    state = mb.get_source_sync_state(self.mb_dataset, s.get("id"))
+                    sinfo = mb.sync_status_info(s, scan, state)
+                    lines.append("   %s" % sinfo["text"])
+                    if scan and scan.get("missing"):
+                        for rec in scan.get("missing", [])[:5]:
+                            lines.append("      удалён: %s" % (
+                                rec.get("relative_path") or rec.get("file")))
+                except Exception:
+                    pass
         self._data_set_text(self.data_src_text, "\n".join(lines))
 
         # --- базы фрагментов
@@ -8219,9 +8239,19 @@ class App:
             blines.append("   Путь: %s" % self.mb_base.root_dir)
             blines.append("   Категорий: %d · Фрагментов: %d" % (len(cats), n_frag))
             frep = (getattr(self, "_sync_report", None) or {}).get("fragments", {})
-            if frep.get("new") or frep.get("duplicates"):
-                blines.append("   Новых после проверки: %d · Дубликатов: %d" % (
-                    frep.get("new", 0), frep.get("duplicates", 0)))
+            if frep.get("new") or frep.get("duplicates") or frep.get("deleted"):
+                blines.append("   Новых после проверки: %d · Дубликатов: %d"
+                              % (frep.get("new", 0), frep.get("duplicates", 0)))
+            if frep.get("deleted"):
+                blines.append("   🟠 Удалённых фрагментов: %d (требуется "
+                              "подтверждение)" % len(frep["deleted"]))
+            elif frep.get("new"):
+                blines.append("   🟡 Требуется синхронизация базы")
+            else:
+                st_b = mb.get_fragment_sync_state(self.mb_base)
+                if st_b.get("last_sync_at"):
+                    blines.append("   🟢 Актуально · Последняя синхронизация: %s"
+                                  % st_b.get("last_sync_at"))
         self._data_set_text(self.data_base_text, "\n".join(blines))
 
         # --- обучающие данные
@@ -8264,7 +8294,8 @@ class App:
         tr = report.get("training", {})
         return (t.get("new", 0) + t.get("modified", 0) + t.get("missing", 0)
                 + len(t.get("duplicates", [])) + f.get("new", 0)
-                + f.get("duplicates", 0) + len(tr.get("new", []))
+                + f.get("duplicates", 0) + len(f.get("deleted", []))
+                + len(tr.get("new", []))
                 + len(tr.get("modified", [])))
 
     def _data_check_now(self):
@@ -8344,6 +8375,8 @@ class App:
             txt.insert("end", "\n\nПодробности:\n" + "\n".join(details))
             txt.configure(state="disabled")
 
+        # удаления требуют отдельного подтверждения (ТЗ 12 разделы 5, 9)
+        n_deleted = self._sync_deleted_count(report)
         row = tk.Frame(win)
         row.pack(fill="x", padx=8, pady=(0, 8))
         for label, cb in (
@@ -8351,20 +8384,44 @@ class App:
              lambda: self._sync_apply_from_preview(win, report, scope, False)),
             ("Применить только новые",
              lambda: self._sync_apply_from_preview(win, report, scope, True)),
+            ("Применить удаления",
+             lambda: self._sync_apply_from_preview(
+                 win, report, scope, False, apply_deletions=True,
+                 only_deletions=True)),
+            ("Оставить удалённые в архиве",
+             lambda: self._sync_apply_from_preview(
+                 win, report, scope, False, apply_deletions=True,
+                 only_deletions=True)),
             ("Открыть список", lambda: self._data_show_list_window(report)),
             ("Пропустить", win.destroy),
             ("Отмена", win.destroy),
         ):
             b = tk.Button(row, text=label, command=cb)
             b.pack(side="left", padx=2)
+        if n_deleted:
+            warn = tk.Label(
+                win, fg="#B71C1C", justify="left", wraplength=600,
+                text=("Внимание: найдены удалённые объекты (%d). Удаления "
+                      "применяются только отдельной кнопкой — по умолчанию "
+                      "они остаются неприменёнными. Физические файлы "
+                      "приложения удаляться не будут." % n_deleted))
+            warn.pack(fill="x", padx=8, pady=(0, 4))
         return win
 
-    def _sync_apply_from_preview(self, win, report, scope, only_new):
+    def _sync_deleted_count(self, report):
+        t = report.get("texts", {}) or {}
+        f = report.get("fragments", {}) or {}
+        return int(t.get("missing", 0)) + len(f.get("deleted", []) or [])
+
+    def _sync_apply_from_preview(self, win, report, scope, only_new,
+                                 apply_deletions=False, only_deletions=False):
         try:
             win.destroy()
         except Exception:
             pass
-        return self._apply_sync_report(report, only_new=only_new, scope=scope)
+        return self._apply_sync_report(report, only_new=only_new, scope=scope,
+                                       apply_deletions=apply_deletions,
+                                       only_deletions=only_deletions)
 
     def _data_show_list_window(self, report):
         """Список изменений текстом (для кнопки «Открыть список»)."""
@@ -8389,36 +8446,92 @@ class App:
                 lines.append("+ [%s] %s" % (f.get("category_name"), v))
             for v in f.get("plan", {}).get("duplicates_inside", []):
                 lines.append("дубликат в файле [%s]: %s" % (f.get("category_name"), v))
+        for d in (report.get("fragments", {}) or {}).get("deleted", []) or []:
+            lines.append("- [%s] %s (удалён из файла %s, категория %s)" % (
+                d.get("category_name") or d.get("category_id"),
+                d.get("text") or d.get("normalized"),
+                d.get("source_file") or "?", d.get("category_name") or ""))
+        for d in (report.get("fragments", {}) or {}).get("manual_kept", []) or []:
+            lines.append("! [%s] %s — ручной фрагмент, не будет удалён" % (
+                d.get("category_name") or d.get("category_id"),
+                d.get("text") or d.get("normalized")))
         if not lines:
             lines = ["Изменений нет."]
         t.insert("1.0", "\n".join(lines))
         t.configure(state="disabled")
         return win
 
-    def _apply_sync_report(self, report, only_new=False, scope="all"):
+    def _apply_sync_report(self, report, only_new=False, scope="all",
+                           apply_deletions=None, only_deletions=False):
         """Применить изменения по подтверждённому отчёту. Файлы пользователя
         не удаляются и не переписываются; меняется только служебный индекс,
-        в базу добавляются только новые фрагменты."""
+        в базу добавляются только новые фрагменты.
+
+        Удаления по умолчанию НЕ применяются (ТЗ 12 раздел 9): для них нужна
+        отдельная кнопка «Применить удаления» / «Оставить в архиве»
+        (apply_deletions=True). После успешного применения baseline
+        перестраивается — повторное уведомление не появится."""
+        if apply_deletions is None:
+            apply_deletions = False
+        if only_new:
+            apply_deletions = False
         result = {"texts_indexed": 0, "fragments_added": 0, "training": False,
-                  "duplicates_cleaned": 0, "messages": []}
+                  "duplicates_cleaned": 0, "messages": [],
+                  "deleted_texts": 0, "deleted_fragments": 0,
+                  "manual_kept": 0, "change_set_id": report.get("change_set_id", "")}
         if scope in ("all", "texts") and self.mb_dataset is not None:
             try:
-                result["texts_indexed"] = mb.apply_dataset_scan(
-                    self.mb_dataset, report.get("texts", {}))
+                trep = report.get("texts", {}) or {}
+                n = 0
+                for s in trep.get("sources", []):
+                    n += mb.apply_text_scan(
+                        self.mb_dataset, s,
+                        apply_deletions=bool(apply_deletions))
+                    if apply_deletions:
+                        result["deleted_texts"] += len(s.get("missing", []))
+                result["texts_indexed"] = n
             except Exception as exc:
                 result["messages"].append("индекс текстов: %s" % exc)
         if scope in ("all", "fragments") and self.mb_base is not None:
-            for f in (report.get("fragments", {}) or {}).get("files", []):
-                plan = f.get("plan") or {}
-                if not plan.get("ok") or not plan.get("new"):
-                    continue
+            frep = report.get("fragments", {}) or {}
+            if not only_deletions:
+                for f in frep.get("files", []):
+                    plan = f.get("plan") or {}
+                    if not plan.get("ok") or not plan.get("new"):
+                        continue
+                    try:
+                        r = mb.apply_fragment_plan(
+                            self.mb_base, f["category_id"], plan,
+                            source="sync",
+                            apply_deletions=bool(apply_deletions))
+                        result["fragments_added"] += r.get("added", 0)
+                    except Exception as exc:
+                        result["messages"].append("фрагменты: %s" % exc)
+                if result["fragments_added"]:
+                    self._mb_after_fragment_saved()
+            if apply_deletions:
+                dels = frep.get("deleted", []) or []
                 try:
-                    r = mb.apply_fragment_plan(self.mb_base, f["category_id"],
-                                               plan, source="sync")
-                    result["fragments_added"] += r.get("added", 0)
+                    r = mb.apply_fragment_deletions(self.mb_base, dels)
+                    result["deleted_fragments"] = r.get("count", 0)
+                    result["manual_kept"] = len(r.get("skipped", []))
                 except Exception as exc:
-                    result["messages"].append("фрагменты: %s" % exc)
-            if result["fragments_added"]:
+                    result["messages"].append("удалённые фрагменты: %s" % exc)
+            # вернувшиеся в файл фрагменты снова активны (ТЗ 12 разделы 12, 13)
+            try:
+                rest = mb.apply_fragment_restores(
+                    self.mb_base, frep.get("restored", []) or [])
+                result["restored_fragments"] = rest.get("count", 0)
+            except Exception as exc:
+                result["messages"].append("восстановление фрагментов: %s" % exc)
+            if apply_deletions or result["fragments_added"] \
+                    or result.get("restored_fragments"):
+                try:
+                    mb.rebuild_fragment_baseline(
+                        self.mb_base, apply_deletions=bool(apply_deletions))
+                except Exception:
+                    pass
+            if result["deleted_fragments"]:
                 self._mb_after_fragment_saved()
         if scope == "all":
             try:
@@ -8426,11 +8539,19 @@ class App:
                 result["training"] = True
             except Exception:
                 pass
+        # отметить набор изменений применённым (ТЗ 12 раздел 14)
+        try:
+            mb.mark_report_applied(
+                self.mb_dataset if scope in ("all", "texts") else None,
+                self.mb_base if scope in ("all", "fragments") else None,
+                report, apply_deletions=bool(apply_deletions))
+        except Exception:
+            pass
         # индекс вхождений: автоматическая переиндексация — только по настройке
         try:
             if self.var_auto_reindex.get() and self.mb_base is not None:
                 self._mb_rebuild_index()
-            elif result["fragments_added"]:
+            elif result["fragments_added"] or result["deleted_fragments"]:
                 self._mb_mark_index_dirty()
         except Exception:
             pass
@@ -8443,11 +8564,49 @@ class App:
             pass
         self._data_refresh()
         self._update_counters()
-        self._data_set_status("Синхронизация завершена: фрагментов добавлено %d."
-                              % result["fragments_added"])
-        self._flash_status("Синхронизация завершена: фрагментов добавлено %d."
-                           % result["fragments_added"])
+        msg = ("Синхронизация завершена: фрагментов добавлено %d"
+               % result["fragments_added"])
+        if result["deleted_fragments"]:
+            msg += ", в архиве %d" % result["deleted_fragments"]
+        if result["deleted_texts"]:
+            msg += ", удалённых текстов %d" % result["deleted_texts"]
+        if result["manual_kept"]:
+            msg += ", ручных не тронуто %d" % result["manual_kept"]
+        self._data_set_status(msg + ".")
+        self._flash_status(msg + ".")
         return result
+
+    # --- удалённые файлы и фрагменты (ТЗ 12 разделы 5–7, 12, 13)
+
+    def _data_apply_deletions(self, report, scope="all"):
+        """«Применить удаления»: удалённые фрагменты уходят в архив
+        (active=False), удалённые тексты — в архив sync_state; физические
+        файлы не удаляются."""
+        return self._apply_sync_report(report, only_new=False, scope=scope,
+                                       apply_deletions=True,
+                                       only_deletions=True)
+
+    def _data_keep_deleted_in_archive(self, report, scope="all"):
+        """«Оставить удалённые записи в архиве»: то же, что применение
+        удалений — записи остаются в архиве и не считаются активными."""
+        return self._data_apply_deletions(report, scope=scope)
+
+    def _data_restore_deleted_fragment(self, cat_id, frag_id):
+        """Вернуть архивный фрагмент в активные (вручную из архива)."""
+        ok = False
+        try:
+            ok = mb.restore_fragment(self.mb_base, cat_id, frag_id)
+        except Exception:
+            ok = False
+        if ok:
+            try:
+                mb.rebuild_fragment_baseline(self.mb_base)
+            except Exception:
+                pass
+            self._mb_after_fragment_saved()
+            self._data_refresh()
+            self._flash_status("Фрагмент восстановлен из архива.")
+        return ok
 
     # --- уведомления об изменениях (старт программы и вкладка «База»)
 
@@ -8456,19 +8615,33 @@ class App:
         for s in (report.get("texts", {}) or {}).get("sources", []):
             n_new = len(s.get("new", []))
             n_mod = len(s.get("modified", []))
-            if not n_new and not n_mod:
+            n_del = len(s.get("missing", []))
+            if not n_new and not n_mod and not n_del:
                 continue
             lines.append("%s:" % (s.get("source_name") or s.get("source_id")))
             if n_new:
                 lines.append("+%d новых файлов" % n_new)
             if n_mod:
                 lines.append("~%d изменённых файлов" % n_mod)
+            if n_del:
+                lines.append("-%d удалённых файлов" % n_del)
+                for rec in s.get("missing", [])[:5]:
+                    lines.append("   - %s" % (rec.get("relative_path")
+                                              or rec.get("file")))
             lines.append("")
         frep = report.get("fragments", {}) or {}
-        if frep.get("new") or frep.get("duplicates"):
+        n_fdel = len(frep.get("deleted", []) or [])
+        if frep.get("new") or frep.get("duplicates") or n_fdel:
             name = (self.mb_base.meta.get("name") if self.mb_base else "База")
             lines.append("База «%s»:" % name)
-            lines.append("+%d новых фрагментов" % frep.get("new", 0))
+            if frep.get("new"):
+                lines.append("+%d новых фрагментов" % frep.get("new", 0))
+            if n_fdel:
+                lines.append("-%d удалённых фрагментов" % n_fdel)
+                for d in frep.get("deleted", [])[:5]:
+                    lines.append("   - %s (%s)" % (
+                        d.get("text") or d.get("normalized"),
+                        d.get("category_name") or d.get("category_id")))
             if frep.get("duplicates"):
                 lines.append("%d возможных дубликатов" % frep.get("duplicates"))
             lines.append("")
@@ -8480,26 +8653,44 @@ class App:
         return "\n".join(lines)
 
     def _sync_notice_signature(self, report):
-        """Подпись состояния изменений: одно и то же уведомление не
-        показывается повторно, пока не появятся новые изменения."""
+        """Идентификатор состояния изменений (change_set_id, ТЗ 12 раздел 14):
+        одно и то же уведомление не показывается повторно, пока не появятся
+        новые изменения. Fallback — счётчики отчёта."""
+        cid = report.get("change_set_id")
+        if cid:
+            return str(cid)
         t = report.get("texts", {}) or {}
         f = report.get("fragments", {}) or {}
         tr = report.get("training", {}) or {}
         parts = [str(t.get("new", 0)), str(t.get("modified", 0)),
                  str(t.get("missing", 0)), str(len(t.get("duplicates", []))),
                  str(f.get("new", 0)), str(f.get("duplicates", 0)),
+                 str(len(f.get("deleted", []))),
                  str(len(tr.get("new", [])))]
         return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
+    def _sync_changes_applied(self, report):
+        """True, если набор изменений уже применён (baseline актуален) —
+        повторное уведомление запрещено (ТЗ 12 разделы 1, 4, 14)."""
+        try:
+            return bool(mb.change_set_applied(self.mb_dataset, self.mb_base,
+                                              report))
+        except Exception:
+            return False
+
     def _sync_check(self, trigger="start"):
         """Проверка изменений при старте/открытии вкладки «База». Возвращает
-        (report, окно уведомления или None)."""
+        (report, окно уведомления или None). Уведомление показывается только
+        если текущее состояние отличается от последнего применённого
+        baseline и набор изменений ещё не подтверждён."""
         rep = self._data_build_report("all")
         self._sync_report = rep
         if not rep.get("has_changes"):
             return rep, None
+        if self._sync_changes_applied(rep):
+            return rep, None
         sig = self._sync_notice_signature(rep)
-        if trigger == "base" and sig == getattr(self, "_sync_notice_seen", ""):
+        if sig and sig == getattr(self, "_sync_notice_seen", ""):
             return rep, None
         win = self._sync_notice_window(rep, trigger)
         return rep, win
@@ -8816,6 +9007,12 @@ class App:
             return {"added": 0, "skipped": 0, "cancelled": True,
                     "duplicates": plan["duplicates_inside"]}
         res = mb.apply_fragment_plan(self.mb_base, cat_id, plan, source="file")
+        # файл фрагментов запоминается в baseline — удаление строки из него
+        # будет обнаружено при следующей проверке (ТЗ 12 раздел 7)
+        try:
+            mb.register_fragment_file(self.mb_base, cat_id, path)
+        except Exception:
+            pass
         self._mb_after_fragment_saved()
         self._mb_fill_categories()
         self._mb_fill_fragments()

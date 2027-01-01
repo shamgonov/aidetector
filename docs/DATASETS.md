@@ -141,4 +141,23 @@ data/datasets/<dataset-id>/
    кнопкой «Обновить индекс» или по настройке «Автоматически
    переиндексировать после синхронизации» (по умолчанию выключено).
 
+### Baseline и обнаружение удалений
+
+Для каждого датасета хранится baseline последнего применённого состояния:
+`data/datasets/<id>/index/baseline.json` (`files:{rel:{sha256,size,mtime_ns,
+status}}`) и `index/sync_state.json` (`pending_changes`, `pending_deletions`,
+`last_sync_at`, `sync_revision`, `last_applied_change_set_id`, архив
+`deleted_from_source`).
+
+- Сканирование сравнивает файлы с baseline по SHA-256 (не только по mtime).
+- Пустой diff → индикатор 🟢 и никаких уведомлений, в том числе после перезапуска.
+- Удалённый из подключённой папки файл показывается в preview «Удалённые файлы
+  (не удаляются с диска)»; по умолчанию удаления НЕ применяются.
+- При применении запись получает статус `deleted_from_source` (архив, исключена из
+  активного индекса), физические файлы приложения и отчёты не удаляются.
+- Вернувшийся файл автоматически возвращается из архива.
+- Запись baseline атомарная (tmp + fsync + `os.replace`, резервная `.bak`),
+  повреждённый файл сохраняется как `*.corrupt.json` и не вызывает массового
+  удаления.
+
 Схема: [diagrams/data-separation-and-sync.svg](diagrams/data-separation-and-sync.svg).
