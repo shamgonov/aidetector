@@ -1263,7 +1263,7 @@ def ranges_to_marks(ranges, words, spans):
     return out
 
 
-def review_facts(text, words, marks, pairs, cats, meta=None):
+def review_facts(text, words, marks, pairs, cats, meta=None, rhyme=None):
     """Факты для рецензии — только вычислимые из данных величины.
 
     chars, lines, words — объём; uniq, lex_ratio — уникальные словоформы;
@@ -1453,6 +1453,11 @@ def review_facts(text, words, marks, pairs, cats, meta=None):
         # Задача 14: полярность маркеров
         "polarity_stats": pol_stats,
         "category_meta": cat_meta,
+        # Задача 16: подтверждённые рифмовочные пары и одиночные совпадения
+        # групп (только из контекстного анализа; одиночное слово — не пара)
+        "rhyme_pairs": list((rhyme or {}).get("relations") or []),
+        "rhyme_unpaired": list((rhyme or {}).get("unpaired") or []),
+        "rhyme_mode": (rhyme or {}).get("mode") or mb.RHYME_MODE_STRICT,
     }
 
 
@@ -1649,6 +1654,45 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
     secs.append({"heading": "Разбор по категориям", "emoji": "🔍",
                  "social_title": "МАРКЕРЫ", "paragraphs": paras, "blocks": blocks,
                  "unmarked": unmarked})
+
+    # 2.1) Рифмовочные пары (задача 16) — ТОЛЬКО подтверждённые контекстом
+    # пары; одиночные совпадения группы перечисляются отдельно и НЕ
+    # показываются как рифмовочная пара. Секции нет, если связей нет.
+    rhyme_pairs = list(facts.get("rhyme_pairs") or [])
+    rhyme_unpaired = list(facts.get("rhyme_unpaired") or [])
+    if rhyme_pairs or rhyme_unpaired:
+        rparas, rblocks = [], []
+        if rhyme_pairs:
+            rparas.append("Рифмовочные пары:")
+            rblocks.append({"kind": "text", "text": "Рифмовочные пары:"})
+            for i, rel in enumerate(rhyme_pairs, start=1):
+                left, right = rel.get("left") or {}, rel.get("right") or {}
+                line1 = "%d. %s ↔ %s" % (i, left.get("text", ""),
+                                         right.get("text", ""))
+                rparas.append(line1)
+                rblocks.append({"kind": "text", "text": line1})
+                if not compact:
+                    det = ("    Строки: %d–%d; группа: %s; уверенность: %d%%"
+                           % (int(left.get("line_index", 0)) + 1,
+                              int(right.get("line_index", 0)) + 1,
+                              rel.get("group_name") or "",
+                              round(float(rel.get("confidence") or 0) * 100)))
+                    rparas.append(det)
+                    rblocks.append({"kind": "text", "text": det})
+        if rhyme_unpaired:
+            rparas.append("Отдельные совпадения группы (без подтверждённой "
+                          "пары):")
+            rblocks.append({"kind": "text",
+                            "text": "Отдельные совпадения группы (без "
+                                    "подтверждённой пары):"})
+            for u in rhyme_unpaired:
+                line = "- %s (%s)" % (u.get("text", ""),
+                                      u.get("group_name") or "")
+                rparas.append(line)
+                rblocks.append({"kind": "text", "text": line})
+        secs.append({"heading": "Рифмовочные пары", "emoji": "🎵",
+                     "social_title": "РИФМЫ", "paragraphs": rparas,
+                     "blocks": rblocks})
 
     # 2.2) Сильные стороны и зоны для внимания (задача 14) — ТОЛЬКО по
     # полярности категории из метаданных (не по названию). Секция есть,
@@ -2118,7 +2162,7 @@ def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
                      reviewer_info="", reviewer_info_pos=REVIEWER_INFO_BOTTOM,
                      view=REVIEW_VIEW_EXTENDED,
                      emoji_style=EMOJI_STYLE_STANDARD, use_emoji=True,
-                     meta=None, mark_filter=None):
+                     meta=None, mark_filter=None, rhyme=None):
     """Все формы отчёта из ОДНОГО набора фактов: review / social / html.
     comment — необязательный комментарий рецензента (пусто → блока нет);
     в «Рецензию» и HTML вставляется после «Вывода» с подписью рецензента,
@@ -2133,7 +2177,8 @@ def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
     emoji_style / use_emoji — смайлики версии для соцсетей.
     meta — mark_meta станка (источник метки в структуре фрагментов).
     """
-    facts = review_facts(text, words, marks, pairs, cats, meta=meta)
+    facts = review_facts(text, words, marks, pairs, cats, meta=meta,
+                         rhyme=rhyme)
     if mark_filter:
         # Задача 14: «Сформировать отчёт только по выбранным маркерам».
         # Исходная разметка (marks) и полный отчёт НЕ меняются — это
@@ -2901,6 +2946,21 @@ class App:
         self.mb_frag_status_var = None    # фильтр статуса фрагментов
         self.mb_frag_menu = None
         self._mb_last_save_prompt = False
+        # --- рифмовочные группы (задача 16) ----------------------------------
+        # Группа — справочник возможных участников; подтверждённая связь
+        # (relation) появляется только после контекстной проверки.
+        self.rhyme_mode = mb.RHYME_MODE_STRICT
+        self.rhyme_relations = []      # подтверждённые пары текущего текста
+        self.rhyme_unpaired = []       # одиночные совпадения группы
+        self.rhyme_exclusions = []     # ручные разрывы (manual_exclusion)
+        self.rhyme_manual = []         # ручные связи (source=manual)
+        self.rhyme_selected = None     # {"relation_id", "side", "word"}
+        self.rhyme_nav_index = 0
+        self._rhyme_link_first = None  # первое слово для ручной связи
+        self._rhyme_words = {}         # word_index -> [relation, ...]
+        self._rhyme_structure = None
+        self.rhyme_info_var = None     # строка «связанный фрагмент» (панель)
+        self.rhyme_groups_win = None
         # профилирование: только диагностика, пользователю не показывается
         try:
             perf.configure(enabled_flag=bool(st.get("profile_enabled", False))
@@ -3382,7 +3442,8 @@ class App:
         author = self.last_author or ""
         reviewer = self.var_reviewer.get()
         facts = review_facts(text, self.words, self.marks, self.pairs, self.cats,
-                             meta=getattr(self, "mark_meta", None))
+                             meta=getattr(self, "mark_meta", None),
+                             rhyme=self._rhyme_current())
         sections = build_review_sections(facts, verdict, title, author, reviewer,
                                          comment=self.last_comment, attach_text=False,
                                          reviewer_info=self._reviewer_info(),
@@ -3822,6 +3883,28 @@ class App:
         self.panel_copy_btn = tk.Button(right, text="Копировать",
                                         command=self._copy_panel_view)
         self.panel_copy_btn.pack(fill="x", pady=(2, 2))
+        # задача 16: режим контекстного анализа рифм (строгий по умолчанию)
+        self.rhyme_info_var = tk.StringVar(value="")
+        self.rhyme_info_label = tk.Label(right, textvariable=self.rhyme_info_var,
+                                         anchor="w", justify="left",
+                                         wraplength=260)
+        self.rhyme_info_label.pack(fill="x")
+        self.var_rhyme_mode = tk.StringVar(
+            value=mb.RHYME_MODE_LABELS[mb.RHYME_MODE_STRICT])
+        self.rhyme_mode_combo = ttk.Combobox(
+            right, textvariable=self.var_rhyme_mode, width=14,
+            state="readonly",
+            values=[mb.RHYME_MODE_LABELS[k] for k in
+                    (mb.RHYME_MODE_STRICT, mb.RHYME_MODE_NORMAL,
+                     mb.RHYME_MODE_EXTENDED)])
+        self.rhyme_mode_combo.pack(anchor="w")
+        self.rhyme_mode_combo.bind("<<ComboboxSelected>>",
+                                   lambda e: self._rhyme_mode_selected())
+        add_tooltip(self.rhyme_mode_combo,
+                    "Режим анализа рифмовочных групп: Строгий (конец строки, "
+                    "соседние строки, одна строфа), Обычный (до 2–3 строк), "
+                    "Расширенный (дальше и внутри строки — больше ложных "
+                    "срабатываний).")
         rv_wrap = tk.Frame(right)
         rv_wrap.pack(fill="both", expand=True)
         rv_ysb = tk.Scrollbar(rv_wrap, orient="vertical")
@@ -4880,6 +4963,11 @@ class App:
         w = self._word_at(event.x, event.y)
         if w is None:
             return
+        # задача 16: клик по участнику подтверждённой рифмовочной пары
+        # показывает связь и подсвечивает связанный фрагмент (related_hit)
+        if self._rhyme_relations_for_word(w):
+            self._rhyme_click_word(w)
+            return
         if self.opt_click_word.get():
             self._toggle_mark(w)
 
@@ -5520,11 +5608,44 @@ class App:
             menu.add_command(label="Показать использование",
                              command=lambda: self._show_fragment_usage(gtext))
         menu.add_separator()
+        # задача 16: ручная рифмовочная связь и разрыв связи
+        if w is not None:
+            menu.add_command(
+                label="Связать с рифмой…",
+                command=lambda: self._rhyme_menu_link(w))
+            rels_here = self._rhyme_relations_for_word(w)
+            if rels_here:
+                menu.add_command(
+                    label="Разорвать рифмовочную связь",
+                    command=lambda: self._rhyme_break_relation(
+                        rels_here[0].get("relation_id")))
         menu.add_command(
             label="Копировать текст",
             command=lambda: self._copy_text_selection(sel["text"] if sel else
                                                       (self.words[w] if w is not None else "")))
         return menu
+
+    def _rhyme_menu_link(self, word_index):
+        """Ручное связывание: первое слово → «Связать с рифмой» → второе
+        слово (раздел 17 ТЗ 16). source=manual."""
+        if getattr(self, "_rhyme_link_first", None) is None:
+            self._rhyme_link_first = int(word_index)
+            self._flash_status(
+                "Выбрано 1-е слово для рифмовочной связи: «%s» — выберите "
+                "второе слово (меню → «Связать с рифмой»)"
+                % self.words[word_index])
+            return None
+        first = self._rhyme_link_first
+        self._rhyme_link_first = None
+        if first == int(word_index):
+            self._flash_status("Ручная связь отменена")
+            return None
+        rel = self._rhyme_manual_link(first, int(word_index))
+        if rel is not None:
+            self._flash_status("Ручная рифмовочная связь: %s ↔ %s"
+                               % ((rel.get("left") or {}).get("text", ""),
+                                  (rel.get("right") or {}).get("text", "")))
+        return rel
 
     def _copy_text_selection(self, text):
         try:
@@ -5738,6 +5859,13 @@ class App:
                 if i < len(self.spans):
                     s, e = self.spans[i]
                     self.text.tag_add("pair", self._to_linecol(s), self._to_linecol(e))
+        # задача 16: подсветка подтверждённых рифмовочных пар (отдельные
+        # теги rhyme_<N>/related_hit; пользовательские категории не меняются)
+        try:
+            self._rhyme_analyze(text=text)
+            self._rhyme_apply_tags()
+        except Exception:
+            pass
         self._refresh_categories()
         # Задача 13.3: любая метка/изменение разметки → статус in_progress
         # (при загрузке текста статус не трогаем — _loading=True).
@@ -5746,6 +5874,402 @@ class App:
                 self._mark_in_progress()
             except Exception:
                 pass
+
+    # --- задача 16: контекстный анализ рифмовочных групп ------------------
+    # ГЛАВНОЕ ПРАВИЛО: слово входит в рифмовочную группу ≠ подтверждённая
+    # рифмовочная пара. Пара появляется только после контекстной проверки
+    # (конец строки, одна строфа, расстояние, разные строки, уверенность).
+    # Рифмовочная связь — отдельная сущность (relation), а не метка категории.
+
+    def _rhyme_groups_active(self):
+        """Активные (не архивные) рифмовочные группы текущей базы."""
+        if self.mb_base is None:
+            return []
+        try:
+            return [g for g in self.mb_base.rhyme_groups(include_archived=False)
+                    if g.get("active", True)]
+        except Exception:
+            return []
+
+    def _rhyme_groups_cache_key(self):
+        """Ключ кэша анализа рифм: база + группы + режим + исключения."""
+        base = self.mb_base
+        if base is None:
+            return None
+        try:
+            st = base.groups_file.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            sig = (0, 0)
+        return (str(base.root_dir), sig, self.rhyme_mode,
+                len(self.rhyme_exclusions))
+
+    def _rhyme_analyze(self, text=None, force=False):
+        """Пересчитать подтверждённые рифмовочные пары текущего текста.
+        Возвращает {"relations", "unpaired", "structure"}."""
+        if text is None:
+            text = self.text.get("1.0", "end-1c")
+        groups = self._rhyme_groups_active()
+        if not groups or not (text or "").strip():
+            self.rhyme_relations = []
+            self.rhyme_unpaired = []
+            self._rhyme_words = {}
+            self._rhyme_structure = None
+            self._rhyme_cache_key = None
+            return {"relations": [], "unpaired": [], "structure": None}
+        key = (self._rhyme_groups_cache_key(), text)
+        if (not force and getattr(self, "_rhyme_cache_key", None) == key
+                and getattr(self, "_rhyme_last_text", None) == text):
+            return {"relations": list(self.rhyme_relations),
+                    "unpaired": list(self.rhyme_unpaired),
+                    "structure": self._rhyme_structure}
+        try:
+            res = mb.analyze_rhyme_relations(
+                text, groups, mode=self.rhyme_mode,
+                exclusions=list(self.rhyme_exclusions or []))
+        except Exception:
+            res = {"relations": [], "unpaired": [], "structure": None}
+        self.rhyme_relations = list(res.get("relations") or [])
+        self.rhyme_unpaired = list(res.get("unpaired") or [])
+        self._rhyme_structure = res.get("structure")
+        # ручные связи (source=manual) сильнее автоматических: добавляем к
+        # подтверждённым, если оба слова есть в тексте
+        self._rhyme_apply_manual_links(text)
+        by_word = {}
+        for rel in self.rhyme_relations:
+            for side in ("left", "right"):
+                wi = (rel.get(side) or {}).get("word_index")
+                if wi is None:
+                    continue
+                by_word.setdefault(int(wi), []).append(rel)
+        self._rhyme_words = by_word
+        self._rhyme_cache_key = key
+        self._rhyme_last_text = text
+        return res
+
+    def _rhyme_current(self):
+        """Текущий снимок рифмового анализа для отчёта/рецензии."""
+        if not getattr(self, "rhyme_relations", None) and \
+                not getattr(self, "rhyme_unpaired", None):
+            try:
+                if self._rhyme_groups_active():
+                    self._rhyme_analyze()
+            except Exception:
+                pass
+        return {"relations": list(getattr(self, "rhyme_relations", []) or []),
+                "unpaired": list(getattr(self, "rhyme_unpaired", []) or []),
+                "mode": getattr(self, "rhyme_mode", mb.RHYME_MODE_STRICT)}
+
+    def _rhyme_apply_manual_links(self, text):
+        """Добавить ручные связи (source=manual) в список подтверждённых.
+        Ручная связь не возвращается автоанализом, если разорвана вручную
+        (manual_exclusion) — исключения уже учтены analyze_rhyme_relations."""
+        manual = getattr(self, "rhyme_manual", None) or []
+        if not manual:
+            return
+        st = self._rhyme_structure or mb.split_text_structure(text)
+        words = st.get("words") or []
+        if not words:
+            return
+        for rel in manual:
+            if not isinstance(rel, dict):
+                continue
+            lw = mb.normalize_fragment((rel.get("left") or {}).get("text"))
+            rw = mb.normalize_fragment((rel.get("right") or {}).get("text"))
+            li = int((rel.get("left") or {}).get("line_index", -1))
+            ri = int((rel.get("right") or {}).get("line_index", -1))
+            left = self._rhyme_find_word(words, lw, li)
+            right = self._rhyme_find_word(words, rw, ri)
+            if left is None or right is None or left is right:
+                continue
+            r = dict(rel)
+            r["left"] = dict(r.get("left") or {}, word_index=left["word_index"])
+            r["right"] = dict(r.get("right") or {}, word_index=right["word_index"])
+            r["source"] = "manual"
+            r["active"] = True
+            self.rhyme_relations.append(r)
+
+    def _rhyme_find_word(self, words, norm, line_index=-1):
+        """Найти вхождение слова по нормализованной форме (и строке)."""
+        for w in words:
+            if w.get("normalized") == norm and (
+                    line_index < 0 or w.get("line_index") == line_index):
+                return w
+        return None
+
+    def _rhyme_apply_tags(self):
+        """Подсветка подтверждённых рифмовочных пар в тексте.
+        Один общий цвет группы для обоих участников; связанный участник при
+        выборе подсвечивается тегом related_hit. Другие теги НЕ стираются."""
+        try:
+            for tag in list(self.text.tag_names()):
+                if tag.startswith("rhyme_") or tag == "related_hit":
+                    self.text.tag_delete(tag)
+        except Exception:
+            return
+        if not self.rhyme_relations:
+            return
+        colors = ["#ffe066", "#a5d8ff", "#b2f2bb", "#ffc9c9", "#d0bfff"]
+        group_color = {}
+        for rel in self.rhyme_relations:
+            gid = rel.get("group_id") or ""
+            if gid not in group_color:
+                group_color[gid] = colors[len(group_color) % len(colors)]
+            tag = "rhyme_%d" % (list(group_color).index(gid))
+            try:
+                self.text.tag_configure(tag, background=group_color[gid],
+                                        underline=True)
+                self.text.tag_configure("related_hit",
+                                        background="#ffa8a8",
+                                        underline=True)
+            except Exception:
+                continue
+            for side in ("left", "right"):
+                p = rel.get(side) or {}
+                s, e = p.get("start"), p.get("end")
+                if s is None or e is None:
+                    continue
+                try:
+                    self.text.tag_add(tag, self._to_linecol(int(s)),
+                                      self._to_linecol(int(e)))
+                except Exception:
+                    pass
+        self._rhyme_mark_related_hit()
+
+    def _rhyme_mark_related_hit(self):
+        """Подсветить ВТОРОЙ участник выбранной связи тегом related_hit."""
+        sel = getattr(self, "rhyme_selected", None)
+        if not sel:
+            return
+        rel = self._rhyme_relation_by_id(sel.get("relation_id"))
+        if rel is None:
+            return
+        other = "right" if sel.get("side") == "left" else "left"
+        p = rel.get(other) or {}
+        s, e = p.get("start"), p.get("end")
+        if s is None or e is None:
+            return
+        try:
+            self.text.tag_add("related_hit", self._to_linecol(int(s)),
+                              self._to_linecol(int(e)))
+        except Exception:
+            pass
+
+    def _rhyme_relation_by_id(self, relation_id):
+        for rel in self.rhyme_relations:
+            if rel.get("relation_id") == relation_id:
+                return rel
+        return None
+
+    def _rhyme_relations_for_word(self, word_index):
+        return list((self._rhyme_words or {}).get(int(word_index)) or [])
+
+    def _rhyme_click_word(self, word_index):
+        """Клик по участнику подтверждённой связи (раздел 13 ТЗ 16):
+        показать связь, подсветить второй участник (related_hit) и
+        сфокусировать его. Возвращает relation или None."""
+        rels = self._rhyme_relations_for_word(word_index)
+        if not rels:
+            return None
+        rel = rels[0]
+        left_wi = int((rel.get("left") or {}).get("word_index", -1))
+        side = "left" if left_wi == int(word_index) else "right"
+        self.rhyme_selected = {"relation_id": rel.get("relation_id"),
+                               "side": side, "word": int(word_index)}
+        self._rhyme_apply_tags()
+        self._rhyme_show_info(rel, side)
+        other = rel.get("right") if side == "left" else rel.get("left")
+        try:
+            s = int((other or {}).get("start"))
+            self.text.see(self._to_linecol(s))
+        except Exception:
+            pass
+        return rel
+
+    def _rhyme_show_info(self, rel, side):
+        """Показать информацию о связи (панель/статус + окно, если открыто)."""
+        if rel is None:
+            return
+        left, right = rel.get("left") or {}, rel.get("right") or {}
+        cur = left if side == "left" else right
+        other = right if side == "left" else left
+        lines = [
+            "Выбранный фрагмент: %s" % cur.get("text", ""),
+            "Связан с: %s" % other.get("text", ""),
+            "Группа: %s" % (rel.get("group_name") or rel.get("group_id") or ""),
+            "Тип: рифмовочная пара",
+            "Строки: %d и %d" % (int(left.get("line_index", 0)) + 1,
+                                 int(right.get("line_index", 0)) + 1),
+            "Расстояние: %d %s" % (
+                int(rel.get("line_distance") or 0),
+                "строка" if int(rel.get("line_distance") or 0) == 1
+                else "строк"),
+            "Уверенность: %d%%" % round(float(rel.get("confidence") or 0) * 100),
+        ]
+        info = "\n".join(lines)
+        self._rhyme_last_info = info
+        try:
+            self._flash_status("Рифмовочная пара: %s ↔ %s"
+                               % (cur.get("text", ""), other.get("text", "")))
+        except Exception:
+            pass
+        try:
+            if getattr(self, "rhyme_info_var", None) is not None:
+                self.rhyme_info_var.set("Рифма: %s ↔ %s · %s"
+                                        % (cur.get("text", ""),
+                                           other.get("text", ""),
+                                           rel.get("group_name") or ""))
+        except Exception:
+            pass
+        return info
+
+    def _rhyme_related_list(self, word_index):
+        """Все подтверждённые связи слова (только прошедшие контекст)."""
+        out = []
+        for rel in self._rhyme_relations_for_word(word_index):
+            left_wi = int((rel.get("left") or {}).get("word_index", -1))
+            other = rel.get("right") if left_wi == int(word_index) \
+                else rel.get("left")
+            out.append({"text": (other or {}).get("text", ""),
+                        "relation_id": rel.get("relation_id"),
+                        "group_name": rel.get("group_name")})
+        return out
+
+    def _rhyme_nav(self, delta):
+        """Навигация по связанным участникам выбранной связи."""
+        sel = getattr(self, "rhyme_selected", None)
+        if not sel:
+            return
+        rel = self._rhyme_relation_by_id(sel.get("relation_id"))
+        if rel is None:
+            return
+        other_side = "right" if sel.get("side") == "left" else "left"
+        other_wi = int((rel.get(other_side) or {}).get("word_index", -1))
+        self.rhyme_selected = {"relation_id": rel.get("relation_id"),
+                               "side": other_side, "word": other_wi}
+        self._rhyme_apply_tags()
+        self._rhyme_show_info(rel, other_side)
+
+    def _rhyme_group_info_for_word(self, word_index):
+        """К какой рифмовочной группе относится слово (без связи)."""
+        if word_index is None or word_index >= len(self.words):
+            return []
+        norm = mb.normalize_fragment(self.words[word_index])
+        out = []
+        for g in self._rhyme_groups_active():
+            for m in g.get("members") or []:
+                if mb.normalize_fragment(m.get("text")) == norm:
+                    out.append(g)
+                    break
+        return out
+
+    def _rhyme_manual_link(self, first_word, second_word, group_id=None):
+        """Ручная связь двух слов (раздел 17 ТЗ 16). source=manual."""
+        if first_word is None or second_word is None or first_word == second_word:
+            return None
+        if not (0 <= first_word < len(self.words)
+                and 0 <= second_word < len(self.words)):
+            return None
+        st = self._rhyme_structure or mb.split_text_structure(
+            self.text.get("1.0", "end-1c"))
+        words = st.get("words") or []
+        a = words[first_word] if first_word < len(words) else None
+        b = words[second_word] if second_word < len(words) else None
+        if a is None or b is None:
+            return None
+        if a["char_start"] > b["char_start"]:
+            a, b = b, a
+        group = None
+        if group_id:
+            group = self.mb_base.get_rhyme_group(group_id) if self.mb_base else None
+        if group is None:
+            groups = self._rhyme_groups_active()
+            group = groups[0] if groups else None
+        rel = {
+            "relation_id": "rel-manual-%d-%d" % (a["char_start"], b["char_start"]),
+            "relation_type": "rhyme_pair",
+            "group_id": (group or {}).get("group_id") or "manual",
+            "group_name": (group or {}).get("name") or "Ручная связь",
+            "category_id": (group or {}).get("category_id"),
+            "left": {"text": a["text"], "line_index": a["line_index"],
+                     "start": a["char_start"], "end": a["char_end"],
+                     "word_index": a["word_index"]},
+            "right": {"text": b["text"], "line_index": b["line_index"],
+                      "start": b["char_start"], "end": b["char_end"],
+                      "word_index": b["word_index"]},
+            "same_stanza": a["stanza_index"] == b["stanza_index"],
+            "line_distance": abs(b["line_index"] - a["line_index"]),
+            "confidence": 1.0, "source": "manual", "active": True,
+        }
+        self.rhyme_manual.append(rel)
+        self._rhyme_cache_key = None
+        self._rhyme_analyze(force=True)
+        self._rhyme_apply_tags()
+        return rel
+
+    def _rhyme_break_relation(self, relation_id):
+        """Ручной разрыв автоматической связи (manual_exclusion).
+        Не возвращается обычным повторным автоанализом."""
+        rel = self._rhyme_relation_by_id(relation_id)
+        if rel is None:
+            return False
+        if rel.get("source") == "manual":
+            self.rhyme_manual = [r for r in self.rhyme_manual
+                                 if r.get("relation_id") != relation_id]
+        else:
+            left, right = rel.get("left") or {}, rel.get("right") or {}
+            self.rhyme_exclusions.append({
+                "group_id": rel.get("group_id"),
+                "left_text": left.get("text"),
+                "right_text": right.get("text"),
+                "left_line": int(left.get("line_index", -1)),
+                "right_line": int(right.get("line_index", -1)),
+                "source": "manual_exclusion",
+            })
+        self.rhyme_selected = None
+        self._rhyme_cache_key = None
+        self._rhyme_analyze(force=True)
+        self._rhyme_apply_tags()
+        return True
+
+    def _rhyme_set_mode(self, mode):
+        """Строгий / Обычный / Расширенный (раздел 10 ТЗ 16)."""
+        if mode not in mb.RHYME_MODE_PARAMS:
+            return
+        self.rhyme_mode = mode
+        self._rhyme_cache_key = None
+        self._rhyme_analyze(force=True)
+        self._rhyme_apply_tags()
+        try:
+            self._flash_status("Режим анализа рифм: %s"
+                               % mb.RHYME_MODE_LABELS.get(mode, mode))
+        except Exception:
+            pass
+
+    def _rhyme_mode_selected(self):
+        """Выбор режима в комбобоксе окна."""
+        label = ""
+        try:
+            label = self.var_rhyme_mode.get()
+        except Exception:
+            return
+        for k, v in mb.RHYME_MODE_LABELS.items():
+            if v == label:
+                self._rhyme_set_mode(k)
+                return
+
+    def _rhyme_report_block(self):
+        """Текст отчёта по рифмам (раздел 15 ТЗ 16)."""
+        return mb.rhyme_report_text({
+            "relations": self.rhyme_relations,
+            "unpaired": self.rhyme_unpaired})
+
+    def _rhyme_relation_from_report(self, word_index):
+        """Клик по строке отчёта «рифма: a ↔ b» — выбрать связь."""
+        rels = self._rhyme_relations_for_word(word_index)
+        if not rels:
+            return None
+        return self._rhyme_click_word(word_index)
 
     # --- задача 14: фильтр просмотра разметки ---------------------------
     # ВАЖНО: фильтр влияет ТОЛЬКО на отображение. Он не меняет marks,
@@ -5997,6 +6521,21 @@ class App:
             wa = self.words[a] if a < len(self.words) else "?"
             wb = self.words[b] if b < len(self.words) else "?"
             items.append(("pair", (a, b), "пара: %s — %s" % (wa, wb)))
+        # задача 16: подтверждённые рифмовочные пары и отдельные совпадения
+        # групп — РАЗДЕЛЬНО (одиночное слово не показывается как пара)
+        for rel in getattr(self, "rhyme_relations", []) or []:
+            left, right = rel.get("left") or {}, rel.get("right") or {}
+            label = "рифма: %s ↔ %s (%s, %d%%)" % (
+                left.get("text", ""), right.get("text", ""),
+                rel.get("group_name") or "",
+                round(float(rel.get("confidence") or 0) * 100))
+            items.append(("rhyme", (int(left.get("word_index", 0)),
+                                    rel.get("relation_id")), label))
+        for u in getattr(self, "rhyme_unpaired", []) or []:
+            items.append(("rhyme_unpaired", (int(u.get("word_index", 0)),
+                                             u.get("group_id")),
+                          "группа без пары: %s (%s)"
+                          % (u.get("text", ""), u.get("group_name") or "")))
         for kind, key, label in items:
             self.report.insert("end", label)
             self.report_items.append((kind, key))
@@ -6022,6 +6561,13 @@ class App:
         if pos is None:
             return
         kind, key = self.report_items[pos]
+        if kind in ("rhyme", "rhyme_unpaired"):
+            # клик по строке рифмы — выбрать связь и подсветить пару
+            try:
+                self._rhyme_click_word(int(key[0]))
+            except Exception:
+                pass
+            return
         i = key[0] if kind == "mark" else key[0]
         if i < len(self.spans):
             s, e = self.spans[i]
@@ -6061,6 +6607,13 @@ class App:
         if pos is None:
             return
         kind, key = self.report_items[pos]
+        if kind == "rhyme":
+            # ручной разрыв рифмовочной связи (manual_exclusion)
+            self._rhyme_break_relation(key[1])
+            self._refresh_report()
+            return "break"
+        if kind == "rhyme_unpaired":
+            return "break"
         self._push_undo()
         if kind == "mark":
             self._report_del_word(key)
@@ -8311,7 +8864,15 @@ class App:
         b_imp = tk.Button(crow4, text="Импорт в категорию…",
                           command=self._mb_import_to_cat)
         b_imp.pack(side="left", padx=2)
-        add_tooltip(b_imp, "Загрузить список слов или фраз в выбранную категорию.")
+        add_tooltip(b_imp, "Загрузить список слов или фраз в выбранную "
+                           "категорию (TXT/CSV/JSONL, кодировки, рифмовочные "
+                           "группы — тип выбирается в диалоге).")
+        b_rg = tk.Button(crow4, text="Рифмовочные группы…",
+                         command=self._mb_rhyme_groups_window)
+        b_rg.pack(side="left", padx=2)
+        add_tooltip(b_rg, "Рифмовочные группы: участники — только справочник; "
+                          "подтверждённая пара появляется в контексте "
+                          "(конец строки, строфа, расстояние).")
 
         # --- центральная панель: фрагменты
         mid = tk.Frame(parent)
@@ -9070,30 +9631,485 @@ class App:
             messagebox.showerror("Экспорт", str(exc), parent=self.base_win)
 
     def _mb_import_to_cat(self):
+        """Импорт файла фрагментов (задача 16): выбор ТИПА импорта
+        (обычные фрагменты / рифмовочная группа / группа связанных слов),
+        предпросмотр отчёта, затем применение. Тип НЕ угадывается."""
         cat = self._mb_cat_by_sel()
-        if cat is None:
-            return
         path = filedialog.askopenfilename(
             title="Файл с фрагментами",
-            filetypes=[("Текст/данные", "*.txt *.csv *.json *.jsonl"),
+            filetypes=[("Текст/данные", "*.txt *.csv *.json *.jsonl *.tsv"),
                        ("Все файлы", "*.*")],
             parent=self.base_win)
         if not path:
             return
-        as_phrases = messagebox.askyesno(
-            "Импорт в категорию",
-            "Считать строки ФРАЗАМИ?\nДа — каждая строка = фраза;\nНет — split по запятым/строкам.",
-            parent=self.base_win)
+        self._mb_import_dialog(path, cat)
+
+    def _mb_import_dialog(self, path, cat=None):
+        """Диалог импорта: тип импорта + предпросмотр (база не меняется,
+        пока не нажата кнопка «Импортировать»)."""
+        if self.mb_base is None:
+            return None
+        win = tk.Toplevel(self.base_win or self.root)
+        win.title("Импорт фрагментов")
+        win.geometry("640x520")
+        self._mb_import_win = win
+        tk.Label(win, text="Файл: %s" % Path(path).name, anchor="w",
+                 font=("Segoe UI", 10, "bold")).pack(fill="x", padx=8, pady=(8, 2))
+        tk.Label(win, text="Тип импорта (не угадывается автоматически):",
+                 anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+        type_var = tk.StringVar(value=mb.IMPORT_TYPE_FRAGMENTS)
+        self._mb_import_type_var = type_var
+        for key in (mb.IMPORT_TYPE_FRAGMENTS, mb.IMPORT_TYPE_RHYME,
+                    mb.IMPORT_TYPE_RELATED):
+            tk.Radiobutton(win, text=mb.IMPORT_TYPE_LABELS[key],
+                           value=key, variable=type_var,
+                           command=lambda: self._mb_import_preview()).pack(
+                anchor="w", padx=14)
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=4)
+        tk.Label(row, text="Название группы:").pack(side="left")
+        name_var = tk.StringVar(value=Path(path).stem)
+        self._mb_import_name_var = name_var
+        tk.Entry(row, textvariable=name_var, width=30).pack(side="left", padx=4)
+        self._mb_import_filecat_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(win, text="Использовать категорию из файла (CSV/JSONL)",
+                       variable=self._mb_import_filecat_var).pack(anchor="w",
+                                                                  padx=14)
+        tk.Label(win, text="Отчёт импорта (предпросмотр):",
+                 anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+        box = tk.Text(win, height=16, wrap="word")
+        box.pack(fill="both", expand=True, padx=8, pady=4)
+        self._mb_import_report_box = box
+        btns = tk.Frame(win)
+        btns.pack(fill="x", padx=8, pady=6)
+        tk.Button(btns, text="Обновить предпросмотр",
+                  command=lambda: self._mb_import_preview()).pack(side="left")
+        tk.Button(btns, text="Импортировать",
+                  command=lambda: self._mb_import_apply(
+                      path, cat, type_var.get(), name_var.get(),
+                      self._mb_import_filecat_var.get(), win)).pack(side="left",
+                                                                    padx=4)
+        tk.Button(btns, text="Закрыть", command=win.destroy).pack(side="right")
+        self._mb_import_preview(path)
+        return win
+
+    def _mb_import_preview(self, path=None):
+        """Предпросмотр импорта: база НЕ меняется (apply=False)."""
+        if self.mb_base is None:
+            return None
+        if path is None:
+            path = getattr(self, "_mb_import_path", None)
+        self._mb_import_path = path
+        if not path:
+            return None
+        itype = getattr(self, "_mb_import_type_var", None)
+        itype = itype.get() if itype is not None else mb.IMPORT_TYPE_FRAGMENTS
+        cat = self._mb_cat_by_sel()
+        name = getattr(self, "_mb_import_name_var", None)
+        name = name.get() if name is not None else None
+        filecat = getattr(self, "_mb_import_filecat_var", None)
+        filecat = bool(filecat.get()) if filecat is not None else False
         try:
-            res = self.mb_base.import_file(cat["id"], path,
-                                           as_phrases=as_phrases)
-            self._mb_mark_index_dirty()
-            self._mb_fill_fragments()
-            self._mb_fill_categories()
-            self._flash_status("Импорт: +%d, дублей %d"
-                               % (res.get("added", 0), res.get("skipped", 0)))
+            rep = mb.import_fragment_file(
+                self.mb_base, (cat or {}).get("id"), path,
+                import_type=itype, apply=False, group_name=name,
+                use_file_categories=filecat)
+        except Exception as exc:
+            rep = {"ok": False, "error": str(exc)}
+        self._mb_import_last_report = rep
+        txt = self._mb_import_report_text(rep)
+        box = getattr(self, "_mb_import_report_box", None)
+        if box is not None:
+            try:
+                box.configure(state="normal")
+                box.delete("1.0", "end")
+                box.insert("1.0", txt)
+                box.configure(state="disabled")
+            except Exception:
+                pass
+        return rep
+
+    def _mb_import_report_text(self, rep):
+        """Текст отчёта импорта (раздел 3 ТЗ 16)."""
+        rep = rep or {}
+        lines = [
+            "Файл: %s" % (rep.get("file") or ""),
+            "Формат: %s" % (rep.get("format") or ""),
+            "Кодировка: %s" % (rep.get("encoding") or ""),
+            "Прочитано строк: %d" % int(rep.get("lines_read") or 0),
+            "Получено фрагментов: %d" % int(rep.get("fragments") or 0),
+            "Пустых значений: %d" % int(rep.get("empty") or 0),
+            "Дубликатов: %d" % int(rep.get("duplicates") or 0),
+            "Ошибок: %d" % int(rep.get("errors") or 0),
+        ]
+        grp = rep.get("group")
+        if grp:
+            lines.append("")
+            lines.append("Группа: %s" % (grp.get("name") or ""))
+            lines.append("Участников: %d" % len(grp.get("members") or []))
+            cname = ""
+            if grp.get("category_id") and self.mb_base is not None:
+                c = self.mb_base.get_category(grp["category_id"])
+                cname = (c or {}).get("name") or ""
+            lines.append("Категория: %s" % cname)
+            lines.append("Тип связи: %s" % mb.IMPORT_TYPE_LABELS.get(
+                rep.get("import_type") or mb.IMPORT_TYPE_RHYME, ""))
+            lines.append("Участники: %s" % ", ".join(
+                str(m.get("text") if isinstance(m, dict) else m)
+                for m in (grp.get("members") or [])[:40]))
+        if rep.get("category_mismatch"):
+            lines.append("")
+            lines.append("Категория в файле не совпадает с текущей: %d"
+                         % len(rep["category_mismatch"]))
+        for w in rep.get("warnings") or []:
+            lines.append("Предупреждение: %s" % w)
+        if rep.get("error"):
+            lines.append("ОШИБКА: %s" % rep["error"])
+        return "\n".join(lines)
+
+    def _mb_import_apply(self, path, cat, import_type, group_name=None,
+                         use_file_categories=False, win=None):
+        """Применить импорт (база изменяется ТОЛЬКО здесь)."""
+        if self.mb_base is None:
+            return None
+        try:
+            rep = mb.import_fragment_file(
+                self.mb_base, (cat or {}).get("id"), path,
+                import_type=import_type, apply=True,
+                group_name=group_name,
+                use_file_categories=bool(use_file_categories))
         except Exception as exc:
             messagebox.showerror("Импорт", str(exc), parent=self.base_win)
+            return None
+        self._mb_import_last_report = rep
+        if import_type == mb.IMPORT_TYPE_FRAGMENTS:
+            self._mb_mark_index_dirty()
+        self._mb_fill_fragments()
+        self._mb_fill_categories()
+        if import_type in (mb.IMPORT_TYPE_RHYME, mb.IMPORT_TYPE_RELATED):
+            self._rhyme_cache_key = None
+            try:
+                self._rhyme_analyze(force=True)
+                self._rhyme_apply_tags()
+            except Exception:
+                pass
+            self._flash_status(
+                "Рифмовочная группа: %s (участников %d)"
+                % ((rep.get("group") or {}).get("name", ""),
+                   len((rep.get("group") or {}).get("members") or [])))
+        else:
+            self._flash_status("Импорт: +%d, уже было %d, дублей %d"
+                               % (int(rep.get("added") or 0),
+                                  int(rep.get("existing") or 0),
+                                  int(rep.get("duplicates") or 0)))
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        return rep
+
+    # --- задача 16: рифмовочные группы в редакторе базы -------------------
+
+    def _mb_rhyme_groups_window(self):
+        """Окно «Рифмовочные группы»: список групп, участники, параметры
+        контекстного анализа, архивирование, использования, дубликаты."""
+        if self.mb_base is None:
+            messagebox.showinfo("Рифмовочные группы",
+                                "Активная база маркеров не подключена.",
+                                parent=self.base_win or self.root)
+            return None
+        win = getattr(self, "rhyme_groups_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        except Exception:
+            pass
+        win = tk.Toplevel(self.base_win or self.root)
+        win.title("Рифмовочные группы")
+        win.geometry("760x560")
+        self.rhyme_groups_win = win
+        tk.Label(win, anchor="w",
+                 text="Рифмовочная группа — справочник возможных участников. "
+                      "Подтверждённая пара появляется только в контексте "
+                      "(конец строки, одна строфа, расстояние).").pack(
+            fill="x", padx=8, pady=4)
+        lb = tk.Listbox(win, height=12, exportselection=False)
+        lb.pack(fill="both", expand=True, padx=8, pady=4)
+        self._rg_listbox = lb
+        self._rg_entries = []
+        self._rg_fill_list()
+        lb.bind("<<ListboxSelect>>", lambda e: self._rg_show_details())
+        det = tk.Text(win, height=10, wrap="word")
+        det.pack(fill="both", expand=True, padx=8, pady=4)
+        self._rg_details = det
+        btns = tk.Frame(win)
+        btns.pack(fill="x", padx=8, pady=6)
+        for label, cmd in (
+                ("Добавить группу (импорт)…", self._rg_import_new),
+                ("Добавить участника…", self._rg_add_member),
+                ("Удалить участника…", self._rg_remove_member),
+                ("Переименовать…", self._rg_rename),
+                ("Изменить параметры…", self._rg_edit_params),
+                ("Архивировать / Восстановить", self._rg_toggle_archive),
+                ("Дубликаты", self._rg_duplicates),
+                ("Использования", self._rg_usage),
+                ("Синхронизировать с файлом…", self._rg_sync_file)):
+            tk.Button(btns, text=label, command=cmd).pack(side="left", padx=2,
+                                                           pady=2)
+        tk.Button(win, text="Закрыть", command=win.destroy).pack(pady=4)
+        return win
+
+    def _rg_fill_list(self):
+        lb = getattr(self, "_rg_listbox", None)
+        if lb is None or self.mb_base is None:
+            return []
+        lb.delete(0, "end")
+        groups = self.mb_base.rhyme_groups(include_archived=True)
+        self._rg_entries = groups
+        for g in groups:
+            status = "архив" if g.get("archived") else (
+                "вкл" if g.get("active", True) else "выкл")
+            lb.insert("end", "%s [%s] · участников %d" % (
+                g.get("name") or g.get("group_id"),
+                status, len(g.get("members") or [])))
+        return groups
+
+    def _rg_selected(self):
+        lb = getattr(self, "_rg_listbox", None)
+        entries = getattr(self, "_rg_entries", None) or []
+        if lb is None:
+            return None
+        try:
+            sel = lb.curselection()
+        except Exception:
+            return None
+        if not sel or sel[0] >= len(entries):
+            return None
+        return entries[sel[0]]
+
+    def _rg_show_details(self):
+        det = getattr(self, "_rg_details", None)
+        if det is None:
+            return
+        g = self._rg_selected()
+        det.delete("1.0", "end")
+        if g is None:
+            return
+        prm = mb.rhyme_params_for(g, mb.RHYME_MODE_STRICT)
+        det.insert("end", "Название: %s\n" % (g.get("name") or ""))
+        cname = ""
+        if g.get("category_id") and self.mb_base is not None:
+            cname = (self.mb_base.get_category(g["category_id"])
+                     or {}).get("name") or ""
+        det.insert("end", "Категория: %s\n" % cname)
+        det.insert("end", "Тип группы: %s\n" % (g.get("group_type") or ""))
+        det.insert("end", "Участников: %d\n" % len(g.get("members") or []))
+        det.insert("end", "Источник: %s\n" % (g.get("source") or ""))
+        det.insert("end", "Активна: %s · Архив: %s\n" % (
+            "да" if g.get("active", True) else "нет",
+            "да" if g.get("archived") else "нет"))
+        det.insert("end", "Параметры (строгий режим): конец строки=%s, "
+                          "одна строфа=%s, расстояние=%s, одна строка=%s, "
+                          "мин. уверенность=%s\n" % (
+                              prm.get("line_end_only"),
+                              prm.get("same_stanza_only"),
+                              prm.get("max_line_distance"),
+                              prm.get("allow_same_line"),
+                              prm.get("min_confidence")))
+        det.insert("end", "Участники: %s\n" % ", ".join(
+            m.get("text") for m in (g.get("members") or [])))
+        det.insert("end", "Подтверждённых связей в текущем тексте: %d\n" % len(
+            [r for r in (getattr(self, "rhyme_relations", []) or [])
+             if r.get("group_id") == g.get("group_id")]))
+
+    def _rg_import_new(self):
+        path = filedialog.askopenfilename(
+            title="Файл рифмовочной группы",
+            filetypes=[("Текст", "*.txt"), ("Все файлы", "*.*")],
+            parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        if not path:
+            return None
+        try:
+            rep = mb.import_fragment_file(
+                self.mb_base, None, path,
+                import_type=mb.IMPORT_TYPE_RHYME, apply=True,
+                group_name=Path(path).stem)
+        except Exception as exc:
+            messagebox.showerror(
+                "Импорт группы", str(exc),
+                parent=getattr(self, "rhyme_groups_win", None) or self.root)
+            return None
+        self._rg_fill_list()
+        self._rhyme_cache_key = None
+        try:
+            self._rhyme_analyze(force=True)
+            self._rhyme_apply_tags()
+        except Exception:
+            pass
+        return rep
+
+    def _rg_add_member(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        from tkinter import simpledialog
+        text = simpledialog.askstring(
+            "Участник группы", "Слово или фраза:",
+            parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        if not text:
+            return None
+        res = self.mb_base.add_rhyme_member(g["group_id"], text)
+        self._rg_fill_list()
+        self._rg_show_details()
+        self._rhyme_cache_key = None
+        return res
+
+    def _rg_remove_member(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        members = [m.get("text") for m in (g.get("members") or [])]
+        if not members:
+            return None
+        from tkinter import simpledialog
+        text = simpledialog.askstring(
+            "Удалить участника",
+            "Какой участник? (только связь с группой; обычные категории "
+            "сохраняются)\n" + ", ".join(members),
+            parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        if not text:
+            return None
+        if not messagebox.askyesno(
+                "Удалить участника",
+                "Убрать «%s» из группы «%s»?\nОбычные категории и фрагмент "
+                "не изменяются." % (text, g.get("name") or ""),
+                parent=getattr(self, "rhyme_groups_win", None) or self.root):
+            return None
+        res = self.mb_base.remove_rhyme_member(g["group_id"], text=text)
+        self._rg_fill_list()
+        self._rg_show_details()
+        self._rhyme_cache_key = None
+        return res
+
+    def _rg_rename(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        from tkinter import simpledialog
+        name = simpledialog.askstring(
+            "Переименовать группу", "Название:",
+            initialvalue=g.get("name") or "",
+            parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        if not name:
+            return None
+        res = self.mb_base.update_rhyme_group(g["group_id"], name=name.strip())
+        self._rg_fill_list()
+        self._rg_show_details()
+        return res
+
+    def _rg_edit_params(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        from tkinter import simpledialog
+        prm = mb.rhyme_params_for(g, mb.RHYME_MODE_NORMAL)
+        dist = simpledialog.askinteger(
+            "Параметры группы", "Максимальное расстояние между строками:",
+            initialvalue=int(prm.get("max_line_distance") or 2), minvalue=0,
+            maxvalue=50,
+            parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        if dist is None:
+            return None
+        res = self.mb_base.update_rhyme_group(
+            g["group_id"], params={"max_line_distance": int(dist)})
+        self._rg_fill_list()
+        self._rg_show_details()
+        self._rhyme_cache_key = None
+        return res
+
+    def _rg_toggle_archive(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        res = self.mb_base.archive_rhyme_group(
+            g["group_id"], archived=not bool(g.get("archived")))
+        self._rg_fill_list()
+        self._rg_show_details()
+        self._rhyme_cache_key = None
+        try:
+            self._rhyme_analyze(force=True)
+            self._rhyme_apply_tags()
+        except Exception:
+            pass
+        return res
+
+    def _rg_duplicates(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        seen, dups = set(), []
+        for m in g.get("members") or []:
+            norm = mb.normalize_fragment(m.get("text"))
+            if norm in seen:
+                dups.append(m.get("text"))
+            seen.add(norm)
+        # межкатегорийные совпадения — НЕ дубликаты (задача 13.1)
+        msg = ("Дубликаты внутри группы: %s"
+               % (", ".join(dups) if dups else "нет"))
+        try:
+            messagebox.showinfo(
+                "Дубликаты группы", msg,
+                parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        except Exception:
+            pass
+        return dups
+
+    def _rg_usage(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        usage = self.mb_base.rhyme_group_usage(g["group_id"])
+        lines = ["%s — %s" % (u.get("text"),
+                              ", ".join(u.get("categories") or [])
+                              or "нет в категориях")
+                 for u in usage]
+        try:
+            messagebox.showinfo(
+                "Использования группы", "\n".join(lines) or "нет данных",
+                parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        except Exception:
+            pass
+        return usage
+
+    def _rg_sync_file(self):
+        g = self._rg_selected()
+        if g is None:
+            return None
+        path = filedialog.askopenfilename(
+            title="Файл группы для синхронизации",
+            filetypes=[("Текст", "*.txt"), ("Все файлы", "*.*")],
+            parent=getattr(self, "rhyme_groups_win", None) or self.root)
+        if not path:
+            return None
+        prev = mb.sync_rhyme_group(self.mb_base, g["group_id"], path,
+                                   apply=False)
+        msg = ("Добавлено: %s\nУдалено из файла (НЕ удаляется "
+               "автоматически): %s\nБез изменений: %d" % (
+                   ", ".join(prev.get("added") or []) or "нет",
+                   ", ".join(prev.get("removed") or []) or "нет",
+                   int(prev.get("unchanged") or 0)))
+        if not messagebox.askyesno(
+                "Синхронизация группы",
+                msg + "\n\nПрименить изменения? (будет создана резервная "
+                      "копия)",
+                parent=getattr(self, "rhyme_groups_win", None) or self.root):
+            return prev
+        res = mb.sync_rhyme_group(self.mb_base, g["group_id"], path, apply=True)
+        self._rg_fill_list()
+        self._rg_show_details()
+        self._rhyme_cache_key = None
+        return res
 
     # --- фрагменты: список и карточка ----------------------------------
 
@@ -10421,7 +11437,8 @@ class App:
             reviewer_info_pos=self._reviewer_info_pos(),
             view=view if view else self._report_view(),
             emoji_style=emoji_style, use_emoji=use_emoji,
-            meta=getattr(self, "mark_meta", None))
+            meta=getattr(self, "mark_meta", None),
+            rhyme=self._rhyme_current())
         if fmt == "html":
             return bundle["html"]
         return bundle["review"] if fmt == "review" else bundle["social"]
@@ -10451,7 +11468,8 @@ class App:
             reviewer_info_pos=self._reviewer_info_pos(),
             view=view if view else self._report_view(),
             emoji_style=emoji_style, use_emoji=use_emoji,
-            meta=getattr(self, "mark_meta", None))
+            meta=getattr(self, "mark_meta", None),
+            rhyme=self._rhyme_current())
         fallback = self.current_path.stem if self.current_path else "report"
         slug = report_slug(title, fallback=fallback)
         # mark_spans — объединённые ВИЗУАЛЬНЫЕ диапазоны (те же границы, что

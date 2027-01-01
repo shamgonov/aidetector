@@ -886,3 +886,44 @@ marker_base.py pdf_export.py` — без ошибок; `python audit_marker_tool
 **Документация.** `docs/FAQ.md` §18 (13 пунктов), `docs/MARKER_BASES.md`,
 `docs/DATASETS.md`, `docs/TROUBLESHOOTING.md`, `docs/USER_GUIDE.md`,
 `AGENTS.md` (6 правил), схема `docs/diagrams/marker-base-editor.svg`.
+
+## 2027-01-01 — Импорт фрагментов и контекстные рифмовочные группы
+
+Проблема: импорт фрагментов понимал только простой TXT и одну колонку CSV,
+не поддерживал кодировки; рифмующиеся слова нельзя было описать как группу,
+а связывать их «по всему тексту» нельзя — это даёт ложные пары.
+
+Что сделано:
+
+- улучшен импорт TXT/CSV/JSONL/JSON (одно значение в строке, запятая,
+  точка с запятой, смешанный формат, кавычки, колонки `text`/`fragment`/
+  `phrase`/`value`, поля `category`, `kind`, `note`, предупреждения о
+  неизвестных полях и несовпадении категории);
+- добавлено определение кодировок (UTF-8, UTF-8 BOM, UTF-16 LE/BE, cp1251)
+  и отчёт импорта; исходный файл не изменяется;
+- добавлены рифмовочные группы (`rhyme_groups.json`, `MarkerBase` API,
+  окно «Рифмовочные группы…», импорт через тире / запятую / построчно,
+  заголовки `# group:`, `# type:`, `# category:`, синхронизация с файлом
+  с preview и резервной копией);
+- добавлен контекстный анализ строк и строф (`split_text_structure`,
+  `analyze_rhyme_relations`): конец строки, одна строфа, расстояние между
+  строками, разные строки, минимальная уверенность — ложные связи слов по
+  всему тексту исключены;
+- добавлены `relation_id`, `confidence`, `line_distance`, позиции участников
+  и причина срабатывания;
+- добавлена подсветка пары одним цветом группы (`rhyme_<N>`) и связанного
+  участника (`related_hit`), переход к паре по клику;
+- добавлены режимы «Строгий» (по умолчанию), «Обычный», «Расширенный»;
+- добавлена ручная связь (`source=manual`) и ручной разрыв
+  (`manual_exclusion`, не возвращается автоанализом);
+- отчёт и рецензия: секция «Рифмовочные пары» и отдельно «Отдельные
+  совпадения группы» (одиночное слово — не пара);
+- обновлены FAQ (раздел 19), MARKER_BASES, IMPORT_EXPORT,
+  SEARCH_AND_STATISTICS, USER_GUIDE, TROUBLESHOOTING, AGENTS.md;
+- добавлены схемы `docs/diagrams/rhyme-group-import.svg`,
+  `rhyme-context-analysis.svg`, `related-fragment-navigation.svg`.
+
+Проверки: `python -m py_compile marker_tool.py convert_dataset_to_txt.py
+marker_base.py pdf_export.py` — без ошибок; `python audit_marker_tool.py` —
+0 ошибок; `python test_marker_tool_logic.py` — PASSED=1278 FAILED=0
+(новые тесты: A–O импорт, P–AK рифмовочные группы и контекст).

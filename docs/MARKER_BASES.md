@@ -250,3 +250,28 @@ categories/<category-id>/
 - физическое удаление — отдельная операция с двойным подтверждением, вводом
   слова УДАЛИТЬ и резервной копией в `data/backups/`;
 - старые отчёты не переписываются.
+
+## Рифмовочные группы (задача 16)
+
+- Хранилище: `data/marker_bases/<base>/rhyme_groups.json`
+  (`{"version": 1, "groups": [...]}`).
+- Запись группы: `group_id`, `name`, `group_type` (`rhyme_family` /
+  `related_group`), `category_id`, `members` (`fragment_id`, `text`,
+  `normalized`), `active`, `archived`, `source`, `created_at`, `updated_at`
+  и параметры: `max_line_distance`, `same_stanza_only`, `line_end_only`,
+  `min_confidence`, `require_distinct_lines`, `allow_same_line`.
+- API `MarkerBase`: `rhyme_groups`, `get_rhyme_group`, `create_rhyme_group`,
+  `update_rhyme_group`, `archive_rhyme_group`, `delete_rhyme_group`,
+  `add_rhyme_member`, `remove_rhyme_member`, `rhyme_group_usage`.
+- Контекстный анализ: `split_text_structure`, `rhyme_params_for`,
+  `analyze_rhyme_relations`, `rhyme_report_text` (режимы `strict` — по
+  умолчанию, `normal`, `extended`).
+- Участник группы НЕ становится обычным фрагментом. Удаление участника
+  убирает только связь с группой; обычные категории сохраняются.
+- Окно «Рифмовочные группы…» (вкладка «База»): список, участники, параметры,
+  архивирование/восстановление, дубликаты (только внутри группы), использования,
+  синхронизация с файлом (preview + подтверждение + резервная копия).
+
+Схемы: [diagrams/rhyme-group-import.svg](diagrams/rhyme-group-import.svg),
+[diagrams/rhyme-context-analysis.svg](diagrams/rhyme-context-analysis.svg),
+[diagrams/related-fragment-navigation.svg](diagrams/related-fragment-navigation.svg).

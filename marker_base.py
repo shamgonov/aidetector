@@ -291,6 +291,177 @@ class MarkerBase:
         self.cache_hits = 0
         self.cache_misses = 0
 
+    # --- Задача 16: рифмовочные группы (отдельная сущность, НЕ фрагменты) ---
+
+    @property
+    def groups_file(self):
+        """Файл рифмовочных групп базы (рядом с base.json)."""
+        return self.root_dir / "rhyme_groups.json"
+
+    def rhyme_groups(self, include_archived=True):
+        """Список рифмовочных групп базы. Группа — не набор обычных маркеров:
+        её участники НЕ становятся автоматически связанными словами."""
+        d = _read_json(self.groups_file, {})
+        groups = d.get("groups") if isinstance(d, dict) else d
+        if not isinstance(groups, list):
+            groups = []
+        out = []
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            ng = _rhyme_group_normalize(g)
+            if not include_archived and ng.get("archived"):
+                continue
+            out.append(ng)
+        return out
+
+    def _write_rhyme_groups(self, groups):
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        data = {"version": 1, "groups": [dict(g) for g in groups]}
+        _write_json(self.groups_file, data)
+
+    def get_rhyme_group(self, group_id):
+        for g in self.rhyme_groups(include_archived=True):
+            if g.get("group_id") == group_id:
+                return g
+        return None
+
+    def _new_group_id(self, name):
+        used = {g.get("group_id") for g in self.rhyme_groups(include_archived=True)}
+        base = "rg-%s" % (slugify(name or "group") or "group")
+        if base not in used:
+            return base
+        n = 2
+        while "%s-%d" % (base, n) in used:
+            n += 1
+        return "%s-%d" % (base, n)
+
+    def create_rhyme_group(self, name, members=None, category_id=None,
+                           group_type="rhyme_family", params=None,
+                           source="manual", group_id=None, active=True):
+        """Создать рифмовочную группу. members — строки или словари
+        {"text", "fragment_id"}. Возвращает запись группы."""
+        groups = self.rhyme_groups(include_archived=True)
+        gid = group_id or self._new_group_id(name)
+        if any(g.get("group_id") == gid for g in groups):
+            gid = self._new_group_id(name)
+        now = now_iso()
+        rec = _rhyme_group_normalize({
+            "group_id": gid,
+            "name": str(name or "Рифмовочная группа").strip(),
+            "group_type": group_type or "rhyme_family",
+            "category_id": category_id,
+            "members": [dict(m) if isinstance(m, dict) else {"text": m}
+                        for m in (members or [])],
+            "params": dict(params or {}),
+            "active": bool(active),
+            "archived": False,
+            "source": source or "manual",
+            "created_at": now,
+            "updated_at": now,
+        })
+        groups.append(rec)
+        self._write_rhyme_groups(groups)
+        return rec
+
+    def update_rhyme_group(self, group_id, **fields):
+        """Обновить поля группы (name, category_id, group_type, params,
+        active, archived, members). Возвращает запись или None."""
+        groups = self.rhyme_groups(include_archived=True)
+        out = None
+        for i, g in enumerate(groups):
+            if g.get("group_id") != group_id:
+                continue
+            g = dict(g)
+            if "params" in fields and fields["params"] is not None:
+                prm = dict(g.get("params") or {})
+                prm.update(fields.pop("params"))
+                g["params"] = prm
+            for k in ("name", "category_id", "group_type", "active",
+                      "archived", "members", "source", "note"):
+                if k in fields:
+                    g[k] = fields[k]
+            g["updated_at"] = now_iso()
+            g = _rhyme_group_normalize(g)
+            groups[i] = g
+            out = g
+            break
+        if out is not None:
+            self._write_rhyme_groups(groups)
+        return out
+
+    def archive_rhyme_group(self, group_id, archived=True):
+        return self.update_rhyme_group(group_id, archived=bool(archived))
+
+    def delete_rhyme_group(self, group_id):
+        """Удалить группу (связи группы, не обычные категории)."""
+        groups = self.rhyme_groups(include_archived=True)
+        keep = [g for g in groups if g.get("group_id") != group_id]
+        if len(keep) == len(groups):
+            return False
+        self._write_rhyme_groups(keep)
+        return True
+
+    def add_rhyme_member(self, group_id, text, fragment_id=None):
+        """Добавить участника в группу. Возвращает {"status", "member"}."""
+        text = str(text or "").strip()
+        if not text:
+            return {"status": "empty", "member": None}
+        g = self.get_rhyme_group(group_id)
+        if g is None:
+            return {"status": "missing_group", "member": None}
+        norm = normalize_fragment(text)
+        members = list(g.get("members") or [])
+        for m in members:
+            if normalize_fragment(m.get("text")) == norm:
+                return {"status": "exists", "member": m}
+        if fragment_id is None:
+            found = self.find_fragment_anywhere(text)
+            if found:
+                fragment_id = found[0][1].get("id")
+        rec = {"fragment_id": fragment_id, "text": text,
+               "normalized": norm}
+        members.append(rec)
+        self.update_rhyme_group(group_id, members=members)
+        return {"status": "added", "member": rec}
+
+    def remove_rhyme_member(self, group_id, text=None, fragment_id=None):
+        """Убрать участника ТОЛЬКО из группы. Обычные категории и фрагменты
+        не трогаются."""
+        g = self.get_rhyme_group(group_id)
+        if g is None:
+            return {"status": "missing_group", "member": None}
+        members = list(g.get("members") or [])
+        norm = normalize_fragment(text) if text is not None else None
+        removed = None
+        keep = []
+        for m in members:
+            hit = False
+            if fragment_id is not None and m.get("fragment_id") == fragment_id:
+                hit = True
+            elif norm is not None and normalize_fragment(m.get("text")) == norm:
+                hit = True
+            if hit and removed is None:
+                removed = m
+            else:
+                keep.append(m)
+        if removed is None:
+            return {"status": "missing", "member": None}
+        self.update_rhyme_group(group_id, members=keep)
+        return {"status": "removed", "member": removed}
+
+    def rhyme_group_usage(self, group_id):
+        """Где встречаются участники группы: [{text, categories: [имя, ...]}]."""
+        g = self.get_rhyme_group(group_id)
+        if g is None:
+            return []
+        out = []
+        for m in g.get("members") or []:
+            found = self.find_fragment_anywhere(m.get("text") or "")
+            out.append({"text": m.get("text") or "",
+                        "categories": [c.get("name") for c, f in found]})
+        return out
+
     def invalidate(self, cat_id=None):
         """Сбросить кэш базы (всю или одну категорию)."""
         with self._cache_lock:
@@ -2581,15 +2752,1012 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def read_text_any(path):
-    """Чтение текста: utf-8-sig -> utf-8 -> cp1251 -> latin-1."""
+def _write_json(path, data):
+    """Атомарная запись JSON (временный файл + замена)."""
     p = Path(path)
-    for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    try:
+        tmp.replace(p)
+    except Exception:
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                     encoding="utf-8")
         try:
-            return p.read_text(encoding=enc)
+            tmp.unlink()
         except Exception:
+            pass
+
+
+# ============================================================================
+# Задача 16: импорт фрагментов (TXT/CSV/JSONL, кодировки) и рифмовочные группы
+# ============================================================================
+
+IMPORT_TYPE_FRAGMENTS = "fragments"
+IMPORT_TYPE_RHYME = "rhyme_group"
+IMPORT_TYPE_RELATED = "related_group"
+IMPORT_TYPE_LABELS = {
+    IMPORT_TYPE_FRAGMENTS: "Обычные фрагменты",
+    IMPORT_TYPE_RHYME: "Рифмовочная группа",
+    IMPORT_TYPE_RELATED: "Группа связанных слов",
+}
+
+RHYME_MODE_STRICT = "strict"
+RHYME_MODE_NORMAL = "normal"
+RHYME_MODE_EXTENDED = "extended"
+RHYME_MODE_LABELS = {
+    RHYME_MODE_STRICT: "Строгий",
+    RHYME_MODE_NORMAL: "Обычный",
+    RHYME_MODE_EXTENDED: "Расширенный",
+}
+
+# Параметры контекстного анализа по умолчанию (раздел 6 ТЗ 16)
+RHYME_DEFAULT_PARAMS = {
+    "max_line_distance": 2,
+    "same_stanza_only": True,
+    "line_end_only": True,
+    "min_confidence": 0.7,
+    "require_distinct_lines": True,
+    "allow_same_line": False,
+}
+
+# Режимы анализа (раздел 10 ТЗ 16). Строгий — по умолчанию.
+RHYME_MODE_PARAMS = {
+    RHYME_MODE_STRICT: {
+        "max_line_distance": 1,
+        "same_stanza_only": True,
+        "line_end_only": True,
+        "min_confidence": 0.85,
+        "require_distinct_lines": True,
+        "allow_same_line": False,
+    },
+    RHYME_MODE_NORMAL: dict(RHYME_DEFAULT_PARAMS),
+    RHYME_MODE_EXTENDED: {
+        "max_line_distance": 6,
+        "same_stanza_only": False,
+        "line_end_only": False,
+        "min_confidence": 0.5,
+        "require_distinct_lines": False,
+        "allow_same_line": True,
+    },
+}
+
+FRAGMENT_VALUE_FIELDS = ("text", "fragment", "phrase", "value")
+CSV_TEXT_COLUMNS = ("text", "fragment", "phrase", "value",
+                    "фрагмент", "текст")
+CSV_KNOWN_COLUMNS = ("category", "category_id", "kind", "note",
+                     "group_id", "group_type", "relation")
+JSONL_KNOWN_FIELDS = set(FRAGMENT_VALUE_FIELDS) | set(CSV_KNOWN_COLUMNS)
+
+
+def detect_and_read_text(path, encoding=None):
+    """Чтение текста с определением кодировки (BOM -> utf-8 -> utf-16 ->
+    cp1251 -> latin-1). Никогда не падает: {"ok", "text", "encoding",
+    "error", "bytes"}. Исходный файл не изменяется."""
+    p = Path(path)
+    try:
+        raw = p.read_bytes()
+    except Exception as exc:
+        return {"ok": False, "text": "", "encoding": "", "error": str(exc),
+                "bytes": 0}
+    if encoding:
+        try:
+            return {"ok": True, "text": raw.decode(encoding),
+                    "encoding": encoding, "error": "", "bytes": len(raw)}
+        except Exception as exc:
+            return {"ok": False, "text": "", "encoding": encoding,
+                    "error": "Кодировка %s не подходит: %s" % (encoding, exc),
+                    "bytes": len(raw)}
+    text, enc = None, None
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            text, enc = raw.decode("utf-8-sig"), "utf-8-sig"
+        except Exception:
+            text, enc = None, None
+    elif raw.startswith(b"\xff\xfe"):
+        try:
+            text, enc = raw.decode("utf-16"), "utf-16-le"
+        except Exception:
+            text, enc = None, None
+    elif raw.startswith(b"\xfe\xff"):
+        try:
+            text, enc = raw.decode("utf-16"), "utf-16-be"
+        except Exception:
+            text, enc = None, None
+    if text is None and len(raw) >= 4 and raw.count(b"\x00") > len(raw) // 4:
+        for e in ("utf-16-le", "utf-16-be"):
+            try:
+                t = raw.decode(e)
+                if "\x00" not in t:
+                    text, enc = t, e
+                    break
+            except Exception:
+                continue
+    if text is None:
+        for e in ("utf-8", "cp1251", "latin-1"):
+            try:
+                text, enc = raw.decode(e), e
+                break
+            except Exception:
+                continue
+    if text is None:
+        return {"ok": False, "text": "", "encoding": "",
+                "error": "Не удалось определить кодировку файла",
+                "bytes": len(raw)}
+    return {"ok": True, "text": text, "encoding": enc, "error": "",
+            "bytes": len(raw)}
+
+
+def read_text_any(path):
+    """Чтение текста: BOM/utf-8/utf-16/cp1251/latin-1 (см. detect_and_read_text)."""
+    r = detect_and_read_text(path)
+    return r.get("text") if r.get("ok") else ""
+
+
+def _split_values_quoted(line, seps=",;\t"):
+    """Разбить строку на значения по разделителям ВНЕ кавычек.
+    Поддерживаются "..." и «...». Внутренние пробелы сохраняются."""
+    out, buf = [], []
+    quote = None
+    for ch in line:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
             continue
-    return ""
+        if ch in ('"', "'", "«", "»"):
+            if ch == "»":
+                quote = None
+            else:
+                quote = ch
+            continue
+        if ch in seps:
+            out.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    out.append("".join(buf))
+    return out
+
+
+def split_fragment_values(blob):
+    """Разбор смешанного формата фрагментов (раздел 2 ТЗ 16):
+    одна строка = значение, значения через запятую/точку с запятой/таб,
+    кавычки защищают запятую внутри фразы, пробелы внутри фразы
+    сохраняются. Возвращает список значений (пустые отброшены)."""
+    values = []
+    for line in str(blob or "").splitlines():
+        if not line.strip():
+            continue
+        for part in _split_values_quoted(line):
+            v = part.strip()
+            if v:
+                values.append(v)
+    return values
+
+
+def parse_fragment_source(path, column=None, encoding=None):
+    """Разбор файла фрагментов TXT/CSV/JSONL/JSON без изменения базы.
+    Возвращает {"ok","format","encoding","lines_read","values","records",
+    "duplicates_inside","empty","warnings","error","file","categories"}.
+    records — [{"text","category","category_id","kind","note","group_id",
+    "group_type","relation"}]."""
+    p = Path(path)
+    out = {"ok": False, "file": str(p), "format": "txt", "encoding": "",
+           "lines_read": 0, "values": [], "records": [],
+           "duplicates_inside": [], "empty": 0, "warnings": [],
+           "error": "", "categories": []}
+    if not p.exists() or not p.is_file():
+        out["error"] = "Файл не найден"
+        return out
+    rd = detect_and_read_text(p, encoding=encoding)
+    if not rd.get("ok"):
+        out["error"] = rd.get("error") or "Ошибка чтения файла"
+        out["encoding"] = rd.get("encoding") or ""
+        return out
+    out["encoding"] = rd.get("encoding") or ""
+    text = rd.get("text") or ""
+    out["lines_read"] = len(text.splitlines())
+    ext = p.suffix.lower()
+    fmt = "txt"
+    if ext in (".jsonl", ".ndjson"):
+        fmt = "jsonl"
+    elif ext == ".json":
+        fmt = "json"
+    elif ext in (".csv", ".tsv"):
+        fmt = "csv"
+    out["format"] = fmt
+    warnings = []
+    try:
+        if fmt == "jsonl":
+            unknown_seen = set()
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    out["empty"] += 1
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    warnings.append("Строка JSONL не разобрана: %s"
+                                    % line[:40])
+                    continue
+                if isinstance(rec, str):
+                    rec = {"text": rec}
+                if not isinstance(rec, dict):
+                    continue
+                for k in rec.keys():
+                    if k not in JSONL_KNOWN_FIELDS and k not in unknown_seen:
+                        unknown_seen.add(k)
+                        warnings.append("Неизвестное поле JSONL проигнорировано: "
+                                        "%s" % k)
+                val = ""
+                for k in FRAGMENT_VALUE_FIELDS:
+                    if str(rec.get(k) or "").strip():
+                        val = str(rec.get(k)).strip()
+                        break
+                if not val:
+                    out["empty"] += 1
+                    continue
+                out["records"].append({
+                    "text": val,
+                    "category": str(rec.get("category") or "").strip(),
+                    "category_id": str(rec.get("category_id") or "").strip(),
+                    "kind": rec.get("kind"),
+                    "note": str(rec.get("note") or ""),
+                    "group_id": rec.get("group_id"),
+                    "group_type": rec.get("group_type"),
+                    "relation": rec.get("relation"),
+                })
+        elif fmt == "json":
+            data = json.loads(text) if text.strip() else []
+            if isinstance(data, dict):
+                data = (data.get("fragments") or data.get("phrases")
+                        or data.get("records") or [])
+            for item in data or []:
+                if isinstance(item, str):
+                    if item.strip():
+                        out["records"].append({"text": item.strip(),
+                                               "category": "",
+                                               "category_id": "",
+                                               "kind": None, "note": "",
+                                               "group_id": None,
+                                               "group_type": None,
+                                               "relation": None})
+                    else:
+                        out["empty"] += 1
+                elif isinstance(item, dict):
+                    val = ""
+                    for k in FRAGMENT_VALUE_FIELDS:
+                        if str(item.get(k) or "").strip():
+                            val = str(item.get(k)).strip()
+                            break
+                    if not val:
+                        out["empty"] += 1
+                        continue
+                    out["records"].append({
+                        "text": val,
+                        "category": str(item.get("category") or "").strip(),
+                        "category_id": str(item.get("category_id") or "").strip(),
+                        "kind": item.get("kind"),
+                        "note": str(item.get("note") or ""),
+                        "group_id": item.get("group_id"),
+                        "group_type": item.get("group_type"),
+                        "relation": item.get("relation"),
+                    })
+        elif fmt == "csv":
+            delim = "\t" if ext == ".tsv" else ","
+            rows = list(csv.reader(text.splitlines(), delimiter=delim))
+            header = None
+            col_idx = None
+            if rows:
+                first = [str(c or "").strip().lower() for c in rows[0]]
+                if any(c in CSV_TEXT_COLUMNS for c in first):
+                    header = first
+                    rows = rows[1:]
+            if header is not None:
+                if column is not None:
+                    if isinstance(column, int):
+                        col_idx = column
+                    else:
+                        cl = str(column).strip().lower()
+                        col_idx = header.index(cl) if cl in header else None
+                        if col_idx is None:
+                            try:
+                                col_idx = int(cl)
+                            except Exception:
+                                col_idx = None
+                if col_idx is None:
+                    for name in CSV_TEXT_COLUMNS:
+                        if name in header:
+                            col_idx = header.index(name)
+                            break
+                if col_idx is None:
+                    col_idx = 0
+                    warnings.append("Колонка с текстом не определена — "
+                                    "используется первая колонка")
+            else:
+                col_idx = int(column) if isinstance(column, int) else 0
+            for row in rows:
+                if not row or not any(str(c or "").strip() for c in row):
+                    out["empty"] += 1
+                    continue
+                if col_idx >= len(row):
+                    out["empty"] += 1
+                    continue
+                val = str(row[col_idx] or "").strip()
+                if not val:
+                    out["empty"] += 1
+                    continue
+                rec = {"text": val, "category": "", "category_id": "",
+                       "kind": None, "note": "", "group_id": None,
+                       "group_type": None, "relation": None}
+                if header is not None:
+                    for name in CSV_KNOWN_COLUMNS:
+                        if name in header:
+                            idx = header.index(name)
+                            if idx < len(row) and str(row[idx] or "").strip():
+                                rec[name] = str(row[idx]).strip()
+                out["records"].append(rec)
+        else:
+            for line in text.splitlines():
+                if not line.strip():
+                    out["empty"] += 1
+                    continue
+                for part in _split_values_quoted(line):
+                    v = part.strip()
+                    if not v:
+                        out["empty"] += 1
+                        continue
+                    out["records"].append({"text": v, "category": "",
+                                           "category_id": "", "kind": None,
+                                           "note": "", "group_id": None,
+                                           "group_type": None,
+                                           "relation": None})
+    except Exception as exc:
+        out["error"] = "Ошибка разбора файла: %s" % exc
+        out["warnings"] = warnings
+        return out
+    values, dupes = [], []
+    seen = {}
+    cats = []
+    for rec in out["records"]:
+        v = rec["text"]
+        norm = normalize_fragment(v)
+        if not norm:
+            out["empty"] += 1
+            continue
+        if norm in seen:
+            dupes.append(v)
+            continue
+        seen[norm] = v
+        values.append(v)
+        cname = rec.get("category") or ""
+        if cname and cname not in cats:
+            cats.append(cname)
+    out["values"] = values
+    out["duplicates_inside"] = dupes
+    out["categories"] = cats
+    out["warnings"] = warnings
+    out["ok"] = True
+    return out
+
+
+def import_fragment_file(base, cat_id, path, import_type=IMPORT_TYPE_FRAGMENTS,
+                         column=None, encoding=None, apply=True,
+                         use_file_categories=False, group_name=None,
+                         group_params=None, source=None, group_id=None,
+                         note=""):
+    """Импорт файла в базу (раздел 2, 5, 19 ТЗ 16).
+
+    import_type: "fragments" — обычные фрагменты; "rhyme_group" — рифмовочная
+    группа; "related_group" — группа связанных слов (хранится так же, тип
+    группы другой). apply=False — только предпросмотр, база не меняется.
+    Исходный файл НИКОГДА не изменяется.
+
+    Возвращает отчёт импорта (раздел 3 ТЗ 16)."""
+    p = Path(path)
+    src = source or ("file:%s" % p.name)
+    if import_type in (IMPORT_TYPE_RHYME, IMPORT_TYPE_RELATED):
+        return _import_rhyme_group_file(
+            base, p, cat_id=cat_id, import_type=import_type,
+            group_name=group_name, group_params=group_params,
+            apply=apply, source=src, group_id=group_id, encoding=encoding)
+    parsed = parse_fragment_source(p, column=column, encoding=encoding)
+    report = {
+        "ok": bool(parsed.get("ok")), "file": p.name, "path": str(p),
+        "format": parsed.get("format"), "encoding": parsed.get("encoding"),
+        "import_type": import_type, "lines_read": parsed.get("lines_read", 0),
+        "fragments": len(parsed.get("values") or []),
+        "added": 0, "existing": 0, "duplicates": len(parsed.get("duplicates_inside") or []),
+        "empty": parsed.get("empty", 0), "errors": 0 if parsed.get("ok") else 1,
+        "warnings": list(parsed.get("warnings") or []),
+        "error": parsed.get("error") or "",
+        "new": [], "existing_list": [],
+        "duplicates_list": list(parsed.get("duplicates_inside") or []),
+        "category_mismatch": [], "group": None,
+    }
+    if not parsed.get("ok"):
+        return report
+    cat = base.get_category(cat_id) if cat_id else None
+    cat_name = (cat or {}).get("name") or ""
+    existing_norms = {}
+    if cat is not None:
+        existing_norms = {f.get("normalized"): f for f in base.fragments(cat["id"])}
+    for rec in parsed.get("records") or []:
+        cname = rec.get("category") or ""
+        if cname and cat_name and cname != cat_name and not use_file_categories:
+            report["category_mismatch"].append({"text": rec["text"],
+                                                "category": cname})
+    new_recs, existing_list = [], []
+    seen_new = set()
+    for rec in parsed.get("records") or []:
+        norm = normalize_fragment(rec["text"])
+        if norm in existing_norms:
+            existing_list.append(rec["text"])
+            continue
+        if norm in seen_new:
+            continue  # дубликат внутри файла — только в отчёте
+        seen_new.add(norm)
+        new_recs.append(rec)
+    report["new"] = [r["text"] for r in new_recs]
+    report["existing_list"] = existing_list
+    report["existing"] = len(existing_list)
+    if report["category_mismatch"]:
+        report["warnings"].append(
+            "Категория в файле не совпадает с текущей категорией «%s»"
+            % cat_name)
+    if not apply:
+        return report
+    added = 0
+    target_map = {}
+    if use_file_categories:
+        for rec in new_recs:
+            cname = (rec.get("category") or "").strip()
+            if not cname or not cat_name or cname == cat_name:
+                target_map[rec["text"]] = cat_id
+                continue
+            if cname not in target_map:
+                target_map[cname] = None
+        for cname in [k for k, v in target_map.items() if v is None]:
+            found = None
+            for c in base.categories(include_archived=True):
+                if (c.get("name") or "").strip() == cname:
+                    found = c.get("id")
+                    break
+            if found is None:
+                nc = base.add_category(cname)
+                found = (nc or {}).get("id")
+            target_map[cname] = found
+    for rec in new_recs:
+        target = cat_id
+        if use_file_categories:
+            cname = (rec.get("category") or "").strip()
+            if cname and cname in target_map and target_map[cname]:
+                target = target_map[cname]
+        if not target:
+            continue
+        res = base.add_fragment(target, rec["text"], kind=rec.get("kind"),
+                                source=src, note=rec.get("note") or note,
+                                source_file=p.name)
+        if res:
+            added += 1
+    report["added"] = added
+    return report
+
+
+def _import_rhyme_group_file(base, p, cat_id=None,
+                             import_type=IMPORT_TYPE_RHYME,
+                             group_name=None, group_params=None, apply=True,
+                             source="manual", group_id=None, encoding=None):
+    """Импорт рифмовочной группы из файла (раздел 5, 19 ТЗ 16)."""
+    report = {"ok": False, "file": p.name, "path": str(p), "format": "rhyme",
+              "encoding": "", "import_type": import_type, "lines_read": 0,
+              "fragments": 0, "added": 0, "existing": 0, "duplicates": 0,
+              "empty": 0, "errors": 0, "warnings": [], "error": "",
+              "new": [], "existing_list": [], "duplicates_list": [],
+              "category_mismatch": [], "group": None}
+    rd = detect_and_read_text(p, encoding=encoding)
+    if not rd.get("ok"):
+        report["errors"] = 1
+        report["error"] = rd.get("error") or "Ошибка чтения файла"
+        return report
+    report["encoding"] = rd.get("encoding") or ""
+    parsed = parse_rhyme_group_text(rd.get("text") or "")
+    report["lines_read"] = parsed.get("lines_read", 0)
+    report["fragments"] = len(parsed.get("members") or [])
+    report["duplicates"] = len(parsed.get("duplicates") or [])
+    report["duplicates_list"] = list(parsed.get("duplicates") or [])
+    report["empty"] = parsed.get("empty", 0)
+    report["warnings"] = list(parsed.get("warnings") or [])
+    report["ok"] = True
+    if not parsed.get("members"):
+        report["warnings"].append("В файле не найдено участников группы")
+        return report
+    name = group_name or parsed.get("name") or p.stem
+    prm = dict(RHYME_DEFAULT_PARAMS)
+    prm.update(parsed.get("params") or {})
+    prm.update(group_params or {})
+    gtype = parsed.get("group_type") or (
+        "rhyme_family" if import_type == IMPORT_TYPE_RHYME else "related_group")
+    cid = cat_id or None
+    if parsed.get("category"):
+        for c in base.categories(include_archived=True):
+            if (c.get("name") or "").strip() == parsed["category"].strip():
+                cid = c.get("id")
+                break
+    preview = {"group_id": group_id, "name": name, "group_type": gtype,
+               "category_id": cid, "members": list(parsed["members"]),
+               "params": prm, "source": source}
+    report["group"] = preview
+    if apply:
+        existing = None
+        if group_id:
+            existing = base.get_rhyme_group(group_id)
+        if existing is None:
+            existing = None
+            for g in base.rhyme_groups(include_archived=True):
+                if (g.get("name") or "") == name:
+                    existing = g
+                    break
+        if existing is None:
+            rec = base.create_rhyme_group(
+                name, parsed["members"], category_id=cid,
+                group_type=gtype, params=prm, source=source,
+                group_id=group_id)
+            report["group"] = rec
+            report["added"] = len(rec.get("members") or [])
+        else:
+            added = 0
+            for m in parsed["members"]:
+                r = base.add_rhyme_member(existing["group_id"], m)
+                if r.get("status") == "added":
+                    added += 1
+            report["group"] = base.get_rhyme_group(existing["group_id"])
+            report["added"] = added
+    return report
+
+
+def sync_rhyme_group(base, group_id, path, apply=False, encoding=None):
+    """Повторная синхронизация группы с файлом (раздел 19 ТЗ 16):
+    preview добавленных/удалённых участников, связи не удаляются
+    автоматически, изменения — только после подтверждения (apply=True)."""
+    g = base.get_rhyme_group(group_id)
+    out = {"ok": False, "group_id": group_id, "added": [], "removed": [],
+           "unchanged": 0, "applied": False, "error": "", "backup": ""}
+    if g is None:
+        out["error"] = "Группа не найдена"
+        return out
+    rd = detect_and_read_text(path, encoding=encoding)
+    if not rd.get("ok"):
+        out["error"] = rd.get("error") or "Ошибка чтения файла"
+        return out
+    parsed = parse_rhyme_group_text(rd.get("text") or "")
+    old = {normalize_fragment(m.get("text")): m for m in g.get("members") or []}
+    new = {normalize_fragment(m): m for m in parsed.get("members") or []}
+    out["added"] = [new[k] for k in new if k not in old]
+    out["removed"] = [old[k].get("text") for k in old if k not in new]
+    out["unchanged"] = len([k for k in new if k in old])
+    out["ok"] = True
+    if apply:
+        # резервная копия файла групп перед изменением
+        backup = ""
+        try:
+            bdir = Path(base.root_dir).parent / ".." / "backups"
+            bdir = (bdir / "rhyme_groups").resolve()
+            bdir.mkdir(parents=True, exist_ok=True)
+            if base.groups_file.exists():
+                ts = now_iso().replace(":", "").replace("-", "")
+                dst = bdir / ("rhyme_groups_%s.json" % ts)
+                dst.write_bytes(base.groups_file.read_bytes())
+                backup = str(dst)
+        except Exception:
+            backup = ""
+        for text in out["added"]:
+            base.add_rhyme_member(group_id, text)
+        # удалённые из файла участники НЕ удаляются автоматически: только
+        # показываются в preview (раздел 19 ТЗ 16)
+        out["applied"] = True
+        out["backup"] = backup
+    return out
+
+
+# --- рифмовочные группы: нормализация и разбор формата ---------------------
+
+def _rhyme_group_normalize(g):
+    """Привести запись группы к каноничному виду: params + зеркальные
+    ключи на верхнем уровне (формат раздела 6 ТЗ 16)."""
+    g = dict(g or {})
+    prm = dict(RHYME_DEFAULT_PARAMS)
+    for k in RHYME_DEFAULT_PARAMS:
+        if k in g and g[k] is not None:
+            prm[k] = g[k]
+    if isinstance(g.get("params"), dict):
+        prm.update({k: v for k, v in g["params"].items() if v is not None})
+    g["params"] = prm
+    for k, v in prm.items():
+        g[k] = v
+    members, seen = [], set()
+    for m in g.get("members") or []:
+        if isinstance(m, str):
+            m = {"text": m}
+        if not isinstance(m, dict):
+            continue
+        text = str(m.get("text") or "").strip()
+        if not text:
+            continue
+        norm = normalize_fragment(text)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        members.append({"fragment_id": m.get("fragment_id"), "text": text,
+                        "normalized": norm})
+    g["members"] = members
+    g.setdefault("group_id", "")
+    g.setdefault("name", "Рифмовочная группа")
+    g.setdefault("group_type", "rhyme_family")
+    g.setdefault("category_id", None)
+    g.setdefault("active", True)
+    g.setdefault("archived", False)
+    g.setdefault("source", "manual")
+    g.setdefault("created_at", "")
+    g.setdefault("updated_at", "")
+    return g
+
+
+def parse_rhyme_group_text(blob):
+    """Разбор текста рифмовочной группы (раздел 5, 19 ТЗ 16).
+
+    Поддерживаются:
+      нет — ответ — свет ...   (длинное тире, среднее тире, " - ")
+      нет, ответ, свет ...     (запятая/точка с запятой/таб)
+      построчно;
+      заголовки "# group: Имя", "# type: rhyme_family",
+      "# category: ...", "# max_line_distance: 2" и т.п.
+
+    Возвращает {"name","group_type","category","params","members",
+    "duplicates","empty","warnings","lines_read"}."""
+    text = str(blob or "")
+    name, gtype, category = "", "", ""
+    params, warnings = {}, []
+    body_lines = []
+    lines = text.splitlines()
+    for line in lines:
+        s = line.strip()
+        if s.startswith("#"):
+            hdr = s.lstrip("#").strip()
+            if ":" in hdr:
+                k, v = hdr.split(":", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if k in ("group", "name", "группа", "название"):
+                    name = v
+                elif k in ("type", "group_type", "тип"):
+                    gtype = v
+                elif k in ("category", "категория"):
+                    category = v
+                elif k in RHYME_DEFAULT_PARAMS:
+                    params[k] = _coerce_param(k, v)
+                else:
+                    warnings.append("Неизвестный заголовок: %s" % hdr)
+            continue
+        body_lines.append(line)
+    body = "\n".join(body_lines)
+    parts = re.split(r"\s+[—–]\s+|[—–,;\t\n]", body)
+    members, duplicates, empty = [], [], 0
+    seen = set()
+    for part in parts:
+        v = part.strip().strip('"').strip("'").strip()
+        if not v:
+            continue
+        norm = normalize_fragment(v)
+        if not norm:
+            empty += 1
+            continue
+        if norm in seen:
+            duplicates.append(v)
+            continue
+        seen.add(norm)
+        members.append(v)
+    return {"name": name, "group_type": gtype, "category": category,
+            "params": params, "members": members, "duplicates": duplicates,
+            "empty": empty, "warnings": warnings,
+            "lines_read": len(lines)}
+
+
+def _coerce_param(key, value):
+    """Привести значение параметра группы к bool/int/float."""
+    if isinstance(value, (bool, int, float)):
+        return value
+    s = str(value).strip().lower()
+    if s in ("да", "yes", "true", "1", "on", "вкл"):
+        return True
+    if s in ("нет", "no", "false", "0", "off", "выкл"):
+        return False
+    try:
+        return int(s)
+    except Exception:
+        pass
+    try:
+        return float(s)
+    except Exception:
+        return value
+
+
+# --- структура текста и контекстный анализ рифм (раздел 7-11 ТЗ 16) --------
+
+def split_text_structure(text):
+    """Разбить текст на строки, строфы и слова с позициями (раздел 8 ТЗ 16).
+    Слова = \\S+ (как App.words/spans). Пустая строка разделяет строфы.
+    Исходный текст не изменяется."""
+    text = str(text or "")
+    lines = []
+    words = []
+    pos = 0
+    stanza = 0
+    prev_blank = False
+    line_index = 0
+    for raw in text.splitlines():
+        start = pos
+        end = pos + len(raw)
+        pos = end + 1  # перевод строки
+        if not raw.strip():
+            prev_blank = True
+            continue
+        if prev_blank and lines:
+            stanza += 1
+        prev_blank = False
+        tokens = list(re.finditer(r"\S+", raw))
+        line_words = []
+        for k, m in enumerate(tokens):
+            ws, we = start + m.start(), start + m.end()
+            w = {"text": m.group(0),
+                 "normalized": normalize_fragment(m.group(0)),
+                 "line_index": line_index,
+                 "stanza_index": stanza,
+                 "word_index_in_line": k,
+                 "char_start": ws, "char_end": we,
+                 "is_line_end": k == len(tokens) - 1,
+                 "word_index": len(words)}
+            words.append(w)
+            line_words.append(w)
+        lines.append({"index": line_index, "start": start, "end": end,
+                      "text": raw, "stanza_index": stanza,
+                      "words": line_words})
+        line_index += 1
+    return {"lines": lines, "words": words, "text": text}
+
+
+def rhyme_params_for(group, mode=RHYME_MODE_STRICT):
+    """Итоговые параметры контекстного анализа для группы и режима.
+    Режим задаёт жёсткие рамки, параметры группы могут их только ужесточить
+    (кроме расширенного режима — там параметры группы берутся как есть)."""
+    mode = mode if mode in RHYME_MODE_PARAMS else RHYME_MODE_STRICT
+    prm = dict(RHYME_MODE_PARAMS[mode])
+    gp = dict(RHYME_DEFAULT_PARAMS)
+    if isinstance(group, dict):
+        if isinstance(group.get("params"), dict):
+            gp.update({k: v for k, v in group["params"].items()
+                       if v is not None})
+        for k in RHYME_DEFAULT_PARAMS:
+            if group.get(k) is not None:
+                gp[k] = group[k]
+    if mode == RHYME_MODE_STRICT:
+        prm["line_end_only"] = True
+        prm["same_stanza_only"] = True
+        prm["allow_same_line"] = False
+        prm["require_distinct_lines"] = True
+        prm["max_line_distance"] = min(
+            int(gp.get("max_line_distance") or 1), 1)
+        prm["min_confidence"] = max(
+            float(gp.get("min_confidence") or 0.0), 0.85)
+    elif mode == RHYME_MODE_NORMAL:
+        for k in RHYME_DEFAULT_PARAMS:
+            prm[k] = gp.get(k, prm[k])
+        prm["max_line_distance"] = int(prm.get("max_line_distance") or 2)
+        prm["min_confidence"] = float(prm.get("min_confidence") or 0.7)
+    else:  # extended: дальше, внутри строки, ниже уверенность
+        prm["line_end_only"] = False
+        prm["same_stanza_only"] = False
+        prm["max_line_distance"] = max(
+            int(gp.get("max_line_distance") or 0), 12)
+        prm["min_confidence"] = min(
+            float(gp.get("min_confidence") or 1.0), 0.55)
+        prm["allow_same_line"] = True
+        prm["require_distinct_lines"] = False
+    return prm
+
+
+def _rhyme_confidence(distance, line_end, same_stanza, same_line):
+    """Уверенность связи из контекста (только вычислимые признаки)."""
+    conf = 1.0
+    if not line_end:
+        conf -= 0.15
+    if distance > 1:
+        conf -= 0.05 * (distance - 1)
+    if not same_stanza:
+        conf -= 0.25
+    if same_line:
+        conf -= 0.35
+    return round(max(0.05, min(1.0, conf)), 2)
+
+
+def _rhyme_relation_key(rel):
+    """Ключ ручного исключения: группа + слова + строки."""
+    left = rel.get("left") or {}
+    right = rel.get("right") or {}
+    return (rel.get("group_id"),
+            normalize_fragment(left.get("text")),
+            normalize_fragment(right.get("text")),
+            int(left.get("line_index", -1)), int(right.get("line_index", -1)))
+
+
+def analyze_rhyme_relations(text, groups, mode=RHYME_MODE_STRICT,
+                            exclusions=None, structure=None):
+    """Контекстный анализ рифмовочных групп (раздел 7-11 ТЗ 16).
+
+    ГЛАВНОЕ ПРАВИЛО: слово из группы НЕ связывается с другими словами той же
+    группы только потому, что они есть в тексте. Пара создаётся лишь после
+    контекстной проверки: конец строки, одна строфа, расстояние между
+    строками, разные строки, минимальная уверенность.
+
+    Возвращает {"relations": [...], "unpaired": [...], "mode", "params",
+    "structure"}."""
+    text = str(text or "")
+    st = structure or split_text_structure(text)
+    words = st["words"]
+    excl_keys = set()
+    for ex in exclusions or []:
+        if not isinstance(ex, dict):
+            continue
+        excl_keys.add((ex.get("group_id"),
+                       normalize_fragment(ex.get("left_text")),
+                       normalize_fragment(ex.get("right_text")),
+                       int(ex.get("left_line", -1)),
+                       int(ex.get("right_line", -1))))
+    relations, unpaired = [], []
+    seq = 0
+    for g in groups or []:
+        if not isinstance(g, dict):
+            continue
+        if g.get("archived") or not g.get("active", True):
+            continue
+        gid = g.get("group_id") or ""
+        gname = g.get("name") or ""
+        members = {normalize_fragment(m.get("text")) for m in
+                   (g.get("members") or []) if isinstance(m, dict)}
+        members.discard("")
+        members.discard(None)
+        if not members:
+            continue
+        prm = rhyme_params_for(g, mode)
+        # 1) только реальные вхождения участников группы (один проход)
+        occ = [w for w in words if w["normalized"] in members]
+        if not occ:
+            continue
+        # 2) кандидаты по позиции в строке
+        if prm.get("line_end_only"):
+            cands = [w for w in occ if w["is_line_end"]]
+        else:
+            cands = list(occ)
+        paired = set()
+        for i, left in enumerate(cands):
+            if i in paired:
+                continue
+            best = None
+            for j in range(i + 1, len(cands)):
+                if j in paired:
+                    continue
+                right = cands[j]
+                if right["char_start"] <= left["char_start"]:
+                    continue
+                dist = abs(right["line_index"] - left["line_index"])
+                same_line = dist == 0
+                if same_line and not prm.get("allow_same_line"):
+                    continue
+                if same_line and prm.get("require_distinct_lines", True) \
+                        and not prm.get("allow_same_line"):
+                    continue
+                if dist > int(prm.get("max_line_distance") or 0):
+                    # слова дальше по тексту: дальше только больше
+                    break
+                same_stanza = right["stanza_index"] == left["stanza_index"]
+                if prm.get("same_stanza_only") and not same_stanza:
+                    continue
+                if (left["normalized"] == right["normalized"]
+                        and not prm.get("allow_same_line")):
+                    # одинаковые словоформы в соседних строках — это не
+                    # рифмовочная пара (повтор строки), связь не создаём
+                    continue
+                conf = _rhyme_confidence(dist, left["is_line_end"]
+                                         and right["is_line_end"],
+                                         same_stanza, same_line)
+                if conf < float(prm.get("min_confidence") or 0.0):
+                    continue
+                best = (j, right, dist, same_stanza, same_line, conf)
+                break
+            if best is None:
+                continue
+            j, right, dist, same_stanza, same_line, conf = best
+            rel = {
+                "relation_id": "rel-%s-%d-%d" % (gid, left["char_start"],
+                                                 right["char_start"]),
+                "relation_type": "rhyme_pair",
+                "group_id": gid, "group_name": gname,
+                "category_id": g.get("category_id"),
+                "left": {"fragment_id": g.get("fragment_id"),
+                         "text": left["text"],
+                         "line_index": left["line_index"],
+                         "start": left["char_start"],
+                         "end": left["char_end"],
+                         "word_index": left["word_index"]},
+                "right": {"fragment_id": None,
+                          "text": right["text"],
+                          "line_index": right["line_index"],
+                          "start": right["char_start"],
+                          "end": right["char_end"],
+                          "word_index": right["word_index"]},
+                "same_stanza": bool(same_stanza),
+                "line_distance": int(dist),
+                "confidence": conf,
+                "source": "auto", "active": True,
+                "reason": "line_end" if prm.get("line_end_only")
+                else "context",
+                "params": dict(prm),
+            }
+            if _rhyme_relation_key(rel) in excl_keys:
+                continue
+            seq += 1
+            rel["relation_id"] = "rel-%s-%d" % (gid, seq)
+            relations.append(rel)
+            paired.add(i)
+            paired.add(j)
+        # 3) отдельные совпадения группы без подтверждённой пары
+        for i, w in enumerate(cands):
+            if i in paired:
+                continue
+            unpaired.append({"group_id": gid, "group_name": gname,
+                             "text": w["text"],
+                             "normalized": w["normalized"],
+                             "line_index": w["line_index"],
+                             "start": w["char_start"], "end": w["char_end"],
+                             "word_index": w["word_index"]})
+    return {"relations": relations, "unpaired": unpaired,
+            "mode": mode, "structure": st}
+
+
+def rhyme_report_text(analysis):
+    """Текстовый отчёт по рифмам (раздел 15 ТЗ 16): подтверждённые пары
+    отдельно, одиночные совпадения группы — отдельно."""
+    out = []
+    rels = (analysis or {}).get("relations") or []
+    unpaired = (analysis or {}).get("unpaired") or []
+    out.append("Рифмовочные пары:")
+    if rels:
+        for i, r in enumerate(rels, start=1):
+            left, right = r.get("left") or {}, r.get("right") or {}
+            out.append("%d. %s ↔ %s" % (i, left.get("text"),
+                                        right.get("text")))
+            out.append("   Строки: %d–%d" % (
+                int(left.get("line_index", 0)) + 1,
+                int(right.get("line_index", 0)) + 1))
+            out.append("   Группа: %s" % (r.get("group_name") or ""))
+            out.append("   Уверенность: %d%%" % round(
+                float(r.get("confidence") or 0) * 100))
+    else:
+        out.append("подтверждённых пар нет.")
+    out.append("")
+    out.append("Отдельные совпадения группы:")
+    if unpaired:
+        for u in unpaired:
+            out.append("- %s" % u.get("text"))
+        out.append("Для них подтверждённая пара в текущем контексте "
+                   "не найдена.")
+    else:
+        out.append("нет.")
+    return "\n".join(out)
 
 
 def file_meta(path, root=None, with_hash=True):

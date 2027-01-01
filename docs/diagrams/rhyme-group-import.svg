@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="330" font-family="Segoe UI, Arial" font-size="13">
+  <rect width="820" height="330" fill="#ffffff"/>
+  <text x="16" y="24" font-size="15" font-weight="bold">Схематичная иллюстрация: импорт рифмовочной группы</text>
+  <rect x="16" y="44" width="170" height="56" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
+  <text x="26" y="68">Файл группы</text>
+  <text x="26" y="86" font-size="11">нет — ответ — свет</text>
+  <line x1="186" y1="72" x2="236" y2="72" stroke="#555" marker-end="url(#a)"/>
+  <rect x="236" y="44" width="170" height="56" rx="8" fill="#fff8e1" stroke="#f9a825"/>
+  <text x="246" y="68">Определение кодировки</text>
+  <text x="246" y="86" font-size="11">BOM → utf-8 → utf-16 → cp1251</text>
+  <line x1="406" y1="72" x2="456" y2="72" stroke="#555" marker-end="url(#a)"/>
+  <rect x="456" y="44" width="170" height="56" rx="8" fill="#e8f5e9" stroke="#388e3c"/>
+  <text x="466" y="68">Разбор участников</text>
+  <text x="466" y="86" font-size="11">тире / запятая / строки</text>
+  <line x1="626" y1="72" x2="676" y2="72" stroke="#555" marker-end="url(#a)"/>
+  <rect x="676" y="44" width="128" height="56" rx="8" fill="#f3e5f5" stroke="#7b1fa2"/>
+  <text x="686" y="68">Выбор типа</text>
+  <text x="686" y="86" font-size="11">не угадывается</text>
+  <line x1="740" y1="100" x2="740" y2="140" stroke="#555" marker-end="url(#a)"/>
+  <rect x="330" y="140" width="360" height="64" rx="8" fill="#eceff1" stroke="#455a64"/>
+  <text x="344" y="164">Предпросмотр отчёта (база не меняется)</text>
+  <text x="344" y="184" font-size="11">участников, пустых, дубликатов, предупреждений</text>
+  <line x1="330" y1="172" x2="236" y2="172" stroke="#555" marker-end="url(#a)"/>
+  <rect x="16" y="140" width="220" height="64" rx="8" fill="#e8f5e9" stroke="#388e3c"/>
+  <text x="26" y="164">Подтверждение → rhyme_groups.json</text>
+  <text x="26" y="184" font-size="11">связи создаются только в контексте</text>
+  <rect x="16" y="230" width="788" height="76" rx="8" fill="#fafafa" stroke="#bdbdbd"/>
+  <text x="28" y="254" font-weight="bold">Правило</text>
+  <text x="28" y="274">Участник группы — это справочник возможных слов, а не подтверждённая рифма.</text>
+  <text x="28" y="292">Пара появляется только после контекстной проверки строк и строф.</text>
+  <defs><marker id="a" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#555"/></marker></defs>
+</svg>

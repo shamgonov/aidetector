@@ -6686,6 +6686,376 @@ def mb_mod():
     return _mb
 
 
+def test_task16_import(tmp):
+    """Задача 16 (A–O): импорт фрагментов — форматы, кодировки, дубликаты,
+    предпросмотр, исходный файл не изменяется."""
+    print("\n[29] Задача 16: импорт фрагментов (A–O)")
+    import marker_base as mb
+
+    d = tmp / "t16_import"
+    d.mkdir(parents=True, exist_ok=True)
+
+    # A: построчный TXT
+    p = d / "lines.txt"
+    p.write_text("клише\nмоветон\nнеон\nсерые здания\n", encoding="utf-8")
+    vals = mb.split_fragment_values(p.read_text(encoding="utf-8"))
+    check("A: построчный TXT импортируется",
+          vals == ["клише", "моветон", "неон", "серые здания"], str(vals))
+
+    # B: через запятую
+    p2 = d / "comma.txt"
+    p2.write_text("клише, моветон, неон, серые здания", encoding="utf-8")
+    check("B: файл через запятую разбирается",
+          mb.split_fragment_values(p2.read_text(encoding="utf-8"))
+          == ["клише", "моветон", "неон", "серые здания"])
+
+    # C: через точку с запятой
+    p3 = d / "semi.txt"
+    p3.write_text("клише; моветон; неон", encoding="utf-8")
+    check("C: файл через точку с запятой разбирается",
+          mb.split_fragment_values(p3.read_text(encoding="utf-8"))
+          == ["клише", "моветон", "неон"])
+
+    # D: смешанный формат
+    p4 = d / "mixed.txt"
+    p4.write_text("клише, моветон\nнеон; серые здания\nплохая строка\n",
+                  encoding="utf-8")
+    check("D: смешанный формат разбирается",
+          mb.split_fragment_values(p4.read_text(encoding="utf-8"))
+          == ["клише", "моветон", "неон", "серые здания", "плохая строка"])
+    check("D2: пробелы внутри фразы сохраняются",
+          "серые здания" in mb.split_fragment_values(
+              "клише, серые здания"))
+
+    # E/F: CSV с колонкой text / phrase
+    pcsv = d / "frag.csv"
+    pcsv.write_text("text,category,kind,note\nнеон,Клише,word,пример\n"
+                    "серые здания,Клише,phrase,пример\n", encoding="utf-8")
+    r = mb.parse_fragment_source(pcsv)
+    check("E: CSV с колонкой text импортируется",
+          r["ok"] and r["values"] == ["неон", "серые здания"], str(r))
+    check("E2: поля CSV (category/kind/note) читаются",
+          r["records"][0]["category"] == "Клише"
+          and r["records"][0]["kind"] == "word"
+          and r["records"][0]["note"] == "пример")
+    pcsv2 = d / "frag2.csv"
+    pcsv2.write_text("phrase\nмоветон\nклише\n", encoding="utf-8")
+    r2 = mb.parse_fragment_source(pcsv2)
+    check("F: CSV с колонкой phrase импортируется",
+          r2["ok"] and r2["values"] == ["моветон", "клише"], str(r2))
+
+    # G/H: JSONL с text / fragment
+    pj = d / "f.jsonl"
+    pj.write_text('{"text": "неон"}\n{"fragment": "серые здания"}\n'
+                  '{"phrase": "моветон", "category": "Клише", '
+                  '"unknown_field": 1}\n', encoding="utf-8")
+    r3 = mb.parse_fragment_source(pj)
+    check("G: JSONL с text импортируется",
+          r3["ok"] and "неон" in r3["values"], str(r3))
+    check("H: JSONL с fragment импортируется",
+          "серые здания" in r3["values"], str(r3))
+    check("H2: неизвестное поле JSONL — предупреждение, без падения",
+          any("unknown_field" in w for w in r3["warnings"]), str(r3["warnings"]))
+    check("H3: JSONL phrase + category читаются",
+          "моветон" in r3["values"] and r3["categories"] == ["Клише"])
+
+    # I–L: кодировки
+    def _rd_bytes(data, enc=None):
+        fp = d / ("enc_%s.txt" % (enc or "auto"))
+        fp.write_bytes(data)
+        return mb.detect_and_read_text(fp, encoding=enc)
+
+    check("I: UTF-8 читается",
+          _rd_bytes("неон".encode("utf-8"))["text"] == "неон")
+    b = _rd_bytes("\ufeffнеон".encode("utf-8"))
+    check("J: UTF-8 BOM читается", b["text"] == "неон"
+          and b["encoding"] == "utf-8-sig", str(b))
+    u16 = _rd_bytes("неон, ответ".encode("utf-16"))
+    check("K: UTF-16 читается", u16["text"] == "неон, ответ", str(u16))
+    cp = _rd_bytes("неон, ответ".encode("cp1251"))
+    check("L: CP1251 читается", cp["text"] == "неон, ответ"
+          and cp["encoding"] == "cp1251", str(cp))
+
+    # M: пустые строки пропускаются
+    pm = d / "empty.txt"
+    pm.write_text("неон\n\n\n,,\nмоветон\n", encoding="utf-8")
+    rm = mb.parse_fragment_source(pm)
+    check("M: пустые строки пропускаются",
+          rm["values"] == ["неон", "моветон"] and rm["empty"] >= 3, str(rm))
+
+    # N: дубликаты показываются до применения
+    base = mb.MarkerBase.create(d / "base_imp", name="Импорт")
+    cat = base.add_category("Клише", "#EF5350")
+    pn = d / "dup.txt"
+    pn.write_text("неон, моветон, неон\n", encoding="utf-8")
+    before = len(base.fragments(cat["id"]))
+    rn = mb.import_fragment_file(base, cat["id"], pn, apply=False)
+    check("N: дубликаты показываются до применения",
+          rn["duplicates"] == 1 and rn["new"] == ["неон", "моветон"]
+          and len(base.fragments(cat["id"])) == before, str(rn))
+
+    # O: исходный файл не меняется без подтверждения
+    orig = pn.read_bytes()
+    rep = mb.import_fragment_file(base, cat["id"], pn, apply=True)
+    check("O: исходный файл не изменяется импортом",
+          pn.read_bytes() == orig and rep["added"] == 2, str(rep))
+    # отчёт импорта содержит поля раздела 3
+    check("O2: отчёт импорта содержит счётчики",
+          all(k in rep for k in ("encoding", "lines_read", "fragments",
+                                 "empty", "duplicates", "errors")))
+    # отчёт с категорией из файла — предупреждение при несовпадении
+    pcsv3 = d / "frag3.csv"
+    pcsv3.write_text("text,category\nнеон,Другая категория\n", encoding="utf-8")
+    r4 = mb.import_fragment_file(base, cat["id"], pcsv3, apply=False)
+    check("O3: несовпадение категории CSV — предупреждение",
+          r4["category_mismatch"] and any("Категория" in w
+                                          for w in r4["warnings"]), str(r4))
+    # пустой/нечитаемый файл — понятная ошибка, без падения
+    r5 = mb.parse_fragment_source(d / "нет_такого.txt")
+    check("O4: отсутствующий файл — ошибка без падения",
+          r5["ok"] is False and r5["error"])
+    # CSV без известных колонок — выбор колонки (column=0 по умолчанию)
+    pcsv4 = d / "frag4.csv"
+    pcsv4.write_text("a,b\nнеон,x\n", encoding="utf-8")
+    r6 = mb.parse_fragment_source(pcsv4, column=0)
+    check("O5: CSV без известной колонки — используется выбранная",
+          r6["values"] == ["a", "неон"], str(r6))
+
+
+def test_task16_rhyme(tmp):
+    """Задача 16 (P–AK): рифмовочные группы и контекстный анализ рифм."""
+    print("\n[30] Задача 16: рифмовочные группы и контекст (P–AK)")
+    import marker_base as mb
+
+    d = tmp / "t16_rhyme"
+    d.mkdir(parents=True, exist_ok=True)
+    base = mb.MarkerBase.create(d / "base_rg", name="Рифмы")
+    cat = base.add_category("Глагольные рифмы", "#AB47BC")
+
+    # P: группа через тире
+    gp = d / "g_dash.txt"
+    gp.write_text("нет — ответ — свет — привет — лет — след — бед — побед — "
+                  "бред — портрет — поэт", encoding="utf-8")
+    par = mb.parse_rhyme_group_text(gp.read_text(encoding="utf-8"))
+    check("P: группа импортируется через тире",
+          par["members"] == ["нет", "ответ", "свет", "привет", "лет",
+                             "след", "бед", "побед", "бред", "портрет",
+                             "поэт"], str(par["members"]))
+    # Q: через запятую
+    parq = mb.parse_rhyme_group_text("нет, ответ, свет")
+    check("Q: группа импортируется через запятую",
+          parq["members"] == ["нет", "ответ", "свет"])
+    # R: построчно
+    parr = mb.parse_rhyme_group_text("нет\nответ\nсвет\n")
+    check("R: группа импортируется построчно",
+          parr["members"] == ["нет", "ответ", "свет"])
+    # заголовки файла группы
+    parh = mb.parse_rhyme_group_text(
+        "# group: Рифмы на -ет\n# type: rhyme_family\n"
+        "# category: Глагольные рифмы\nнет — ответ\n")
+    check("R2: заголовки файла группы читаются",
+          parh["name"] == "Рифмы на -ет"
+          and parh["group_type"] == "rhyme_family"
+          and parh["category"] == "Глагольные рифмы", str(parh))
+
+    rep = mb.import_fragment_file(base, cat["id"], gp,
+                                  import_type=mb.IMPORT_TYPE_RHYME,
+                                  group_name="Рифмы на -ет")
+    grp = base.get_rhyme_group(rep["group"]["group_id"])
+    check("S: участники получают один group_id",
+          grp is not None and len(grp["members"]) == 11
+          and all(m.get("normalized") for m in grp["members"]), str(rep))
+    check("S2: тип импорта не угадывается (обычный импорт ≠ группа)",
+          len(base.rhyme_groups()) == 1
+          and mb.import_fragment_file(
+              base, cat["id"], gp,
+              import_type=mb.IMPORT_TYPE_FRAGMENTS, apply=False)["group"]
+          is None)
+    check("S3: участники группы не становятся обычными фрагментами",
+          len(base.fragments(cat["id"])) == 0)
+    # параметры по умолчанию
+    check("S4: параметры группы по умолчанию (раздел 6)",
+          grp["params"]["max_line_distance"] == 2
+          and grp["params"]["same_stanza_only"] is True
+          and grp["params"]["line_end_only"] is True
+          and grp["params"]["allow_same_line"] is False
+          and abs(grp["params"]["min_confidence"] - 0.7) < 1e-6, str(grp["params"]))
+
+    groups = base.rhyme_groups()
+
+    # T/U: соседние строки, одна строфа
+    res = mb.analyze_rhyme_relations("Я вижу свет\nИ слышу ответ\n", groups,
+                                     mode=mb.RHYME_MODE_STRICT)
+    check("T: слова одной группы в соседних строках связываются",
+          len(res["relations"]) == 1
+          and res["relations"][0]["left"]["text"] == "свет"
+          and res["relations"][0]["right"]["text"] == "ответ",
+          str(res["relations"]))
+    check("U: слова в одной строфе связываются",
+          res["relations"] and res["relations"][0]["same_stanza"] is True)
+
+    # V: далёкие места не связываются
+    far = ("Я вижу свет\n" + "он ушёл\n" * 6 + "и слышу ответ\n")
+    res_far = mb.analyze_rhyme_relations(far, groups,
+                                         mode=mb.RHYME_MODE_STRICT)
+    check("V: слова группы в далёких местах не связываются",
+          len(res_far["relations"]) == 0, str(res_far["relations"]))
+    check("V2: одиночные совпадения показаны отдельно",
+          len(res_far["unpaired"]) == 2, str(res_far["unpaired"]))
+    res_ext = mb.analyze_rhyme_relations(far, groups,
+                                         mode=mb.RHYME_MODE_EXTENDED)
+    check("V3: расширенный режим разрешает дальние связи",
+          len(res_ext["relations"]) >= 1, str(res_ext["relations"]))
+
+    # W: разные строфы в строгом режиме не связываются
+    two_st = "Я вижу свет\n\nИ слышу ответ\n"
+    res_w = mb.analyze_rhyme_relations(two_st, groups,
+                                       mode=mb.RHYME_MODE_STRICT)
+    check("W: разные строфы в строгом режиме не связываются",
+          len(res_w["relations"]) == 0, str(res_w["relations"]))
+
+    # X: не в конце строки — не пара в строгом режиме
+    mid = "Я вижу свет и тьму\nИ слышу ответ вновь\n"
+    res_x = mb.analyze_rhyme_relations(mid, groups,
+                                       mode=mb.RHYME_MODE_STRICT)
+    check("X: слова не в конце строки не пара в строгом режиме",
+          len(res_x["relations"]) == 0, str(res_x["relations"]))
+    res_xe = mb.analyze_rhyme_relations(mid, groups,
+                                        mode=mb.RHYME_MODE_EXTENDED)
+    check("X2: расширенный режим допускает внутренние совпадения",
+          len(res_xe["relations"]) >= 1, str(res_xe["relations"]))
+
+    # Y/Z/AA: relation_id, confidence, line_distance
+    rel = res["relations"][0]
+    check("Y: у пары сохраняется relation_id",
+          bool(rel.get("relation_id")) and rel.get("relation_type") == "rhyme_pair")
+    check("Z: у пары сохраняется confidence",
+          0.0 < float(rel.get("confidence")) <= 1.0, str(rel.get("confidence")))
+    check("AA: у пары сохраняется line_distance",
+          rel.get("line_distance") == 1, str(rel.get("line_distance")))
+    check("AA2: позиции и строки участников сохранены",
+          rel["left"]["start"] < rel["left"]["end"]
+          and rel["right"]["line_index"] == 1)
+
+    # AE: одиночный участник не подтверждённая рифма
+    single = "Я вижу свет\nИ слышу тишину\n"
+    res_ae = mb.analyze_rhyme_relations(single, groups,
+                                        mode=mb.RHYME_MODE_STRICT)
+    check("AE: одиночный участник группы не подтверждённая рифма",
+          len(res_ae["relations"]) == 0 and len(res_ae["unpaired"]) == 1,
+          str(res_ae))
+
+    # отчёт по рифмам: пары и одиночные совпадения раздельно
+    rep_txt = mb.rhyme_report_text(res)
+    check("AE2: отчёт разделяет пары и одиночные совпадения",
+          "Рифмовочные пары:" in rep_txt and "свет ↔ ответ" in rep_txt
+          and "Отдельные совпадения группы:" in rep_txt, rep_txt)
+
+    # AF: ручная связь (через GUI-методы приложения)
+    import tkinter as tk
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    _AutoBox.answer_ync = False
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update()
+    app.mb_base = base
+    app._load_text("Я вижу свет\nИ слышу ответ\n", None)
+    root.update()
+    app._rhyme_set_mode(mb.RHYME_MODE_STRICT)
+    check("AB: клик по участнику находит второго",
+          app._rhyme_click_word(2) is not None
+          and app.rhyme_selected is not None,
+          str(app.rhyme_selected))
+    tags = app.text.tag_names()
+    check("AC: связанный участник подсвечивается тегом related_hit",
+          "related_hit" in tags and any(t.startswith("rhyme_")
+                                        for t in tags), str(tags))
+    rel_id = app.rhyme_selected["relation_id"]
+    # AG: ручной разрыв не возвращается обычным автоанализом
+    app._rhyme_break_relation(rel_id)
+    app._rhyme_analyze(force=True)
+    check("AG: ручное исключение не возвращается автоанализом",
+          len(app.rhyme_relations) == 0
+          and any(e.get("source") == "manual_exclusion"
+                  for e in app.rhyme_exclusions),
+          str(app.rhyme_exclusions))
+    # AF: ручная связь сохраняется
+    app._rhyme_manual_link(2, 4)
+    check("AF: ручная связь сохраняется (source=manual)",
+          any(r.get("source") == "manual" for r in app.rhyme_relations),
+          str(app.rhyme_relations))
+    # AD: обычный фрагмент без связи не подсвечивает случайные слова
+    app._load_text("совсем другой текст без группы\n", None)
+    root.update()
+    check("AD: обычный фрагмент без связи не вызывает подсветку",
+          len(app.rhyme_relations) == 0
+          and not any(t.startswith("rhyme_") for t in app.text.tag_names()))
+    # отчёт содержит рифмовочную пару
+    app._load_text("Я вижу свет\nИ слышу ответ\n", None)
+    root.update()
+    labels = [lbl for lbl in getattr(app, "report_labels", []) or []]
+    check("AD2: отчёт содержит подтверждённую рифмовочную пару",
+          any(lbl.startswith("рифма:") for lbl in labels), str(labels))
+    # рецензия (факты) содержит рифмы
+    facts = mt.review_facts("Я вижу свет\nИ слышу ответ\n", app.words,
+                            app.marks, app.pairs, app.cats,
+                            rhyme=app._rhyme_current())
+    check("AD3: факты рецензии содержат рифмовочные пары",
+          len(facts.get("rhyme_pairs") or []) == 1, str(facts.get("rhyme_pairs")))
+    secs = mt.build_review_sections(facts, "на разбор", "Т", "А", "Р")
+    check("AD4: рецензия выводит секцию «Рифмовочные пары»",
+          any(s.get("heading") == "Рифмовочные пары" for s in secs))
+
+    # AH/AI: удаление участника удаляет только связь с группой
+    gid = grp["group_id"]
+    base.add_fragment_to_category(cat["id"], "свет")
+    r_rm = base.remove_rhyme_member(gid, text="свет")
+    g_after = base.get_rhyme_group(gid)
+    check("AH: удаление участника удаляет только связь с группой",
+          r_rm["status"] == "removed"
+          and all(m["text"] != "свет" for m in g_after["members"]))
+    check("AI: обычные категории участника сохраняются",
+          len(base.fragments(cat["id"])) == 1
+          and base.fragments(cat["id"])[0]["text"] == "свет")
+    # AJ: рифмовочная связь не дубликат обычного фрагмента
+    check("AJ: рифмовочная связь не считается дубликатом фрагмента",
+          len(base.fragments(cat["id"])) == 1
+          and len(base.rhyme_groups()) == 1)
+    # архивирование группы
+    base.archive_rhyme_group(gid, True)
+    check("AJ2: архивная группа не участвует в анализе",
+          len(base.rhyme_groups(include_archived=False)) == 0)
+    base.archive_rhyme_group(gid, False)
+    # синхронизация группы с файлом: preview и apply
+    sync_f = d / "sync.txt"
+    sync_f.write_text("нет — ответ — свет — новый", encoding="utf-8")
+    prev = mb.sync_rhyme_group(base, gid, sync_f, apply=False)
+    check("AJ3: синхронизация группы — preview без изменений",
+          "новый" in prev["added"] and not prev["applied"], str(prev))
+    app_sync = mb.sync_rhyme_group(base, gid, sync_f, apply=True)
+    check("AJ4: синхронизация добавляет участника после подтверждения",
+          app_sync["applied"]
+          and any(m["text"] == "новый"
+                  for m in base.get_rhyme_group(gid)["members"]))
+    try:
+        root.destroy()
+    except Exception:
+        pass
+    # AK: реальная папка data/ не изменяется тестами
+    check("AK: реальная папка data/ не изменена",
+          (sorted(p.name for p in _REAL_MARKER_BASES_DIR.iterdir())
+           == _REAL_MB_SNAPSHOT if _REAL_MARKER_BASES_DIR.exists() else True)
+          and (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir())
+               == _REAL_DS_SNAPSHOT if _REAL_DATASETS_DIR.exists() else True))
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -6729,6 +7099,8 @@ def main():
         gui_task14_filters(tmp)
         test_task15_perf(tmp)
         gui_task15_editor(tmp)
+        test_task16_import(tmp)
+        test_task16_rhyme(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

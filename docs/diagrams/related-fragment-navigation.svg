@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="300" font-family="Segoe UI, Arial" font-size="13">
+  <rect width="820" height="300" fill="#ffffff"/>
+  <text x="16" y="24" font-size="15" font-weight="bold">Схематичная иллюстрация: переход к связанному фрагменту</text>
+  <rect x="16" y="44" width="360" height="120" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
+  <text x="28" y="66">Текст</text>
+  <text x="28" y="92">Я вижу <tspan fill="#c62828">свет</tspan></text>
+  <text x="28" y="116">И слышу <tspan fill="#2e7d32">ответ</tspan></text>
+  <text x="28" y="146" font-size="11">оба участника — цвет группы rhyme_&lt;N&gt;</text>
+  <line x1="376" y1="104" x2="436" y2="104" stroke="#555" marker-end="url(#c)"/>
+  <rect x="436" y="44" width="368" height="120" rx="8" fill="#e8f5e9" stroke="#388e3c"/>
+  <text x="448" y="66">Клик по участнику</text>
+  <text x="448" y="88" font-size="11">Выбранный фрагмент: свет</text>
+  <text x="448" y="106" font-size="11">Связан с: ответ</text>
+  <text x="448" y="124" font-size="11">Группа: Рифмы на -ет</text>
+  <text x="448" y="142" font-size="11">Строки: 1 и 2 · расстояние 1 · 94%</text>
+  <line x1="620" y1="164" x2="620" y2="200" stroke="#555" marker-end="url(#c)"/>
+  <rect x="436" y="200" width="368" height="60" rx="8" fill="#fff8e1" stroke="#f9a825"/>
+  <text x="448" y="224">Связанный участник: тег related_hit</text>
+  <text x="448" y="244" font-size="11">текст прокручивается к нему</text>
+  <rect x="16" y="200" width="380" height="60" rx="8" fill="#fafafa" stroke="#bdbdbd"/>
+  <text x="28" y="224">Обычное слово без связи</text>
+  <text x="28" y="244" font-size="11">никакой подсветки других слов группы</text>
+  <defs><marker id="c" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#555"/></marker></defs>
+</svg>
