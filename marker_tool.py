@@ -2967,6 +2967,10 @@ class App:
         self._cat_sync_preview_box = None
         self._cat_sync_last = None
         self._cat_sync_notified = False
+        self._cat_scan_win = None
+        self._cat_scan_preview_box = None
+        self._cat_scan_last = None
+        self._cat_light_scan = None
         # профилирование: только диагностика, пользователю не показывается
         try:
             perf.configure(enabled_flag=bool(st.get("profile_enabled", False))
@@ -6925,6 +6929,10 @@ class App:
                     self._mb_cat_sync_notify()
                 except Exception:
                     pass
+                try:
+                    self._mb_cat_light_scan()
+                except Exception:
+                    pass
             except Exception:
                 pass
             return
@@ -6969,6 +6977,10 @@ class App:
             pass
         try:
             self._mb_cat_sync_notify()
+        except Exception:
+            pass
+        try:
+            self._mb_cat_light_scan()
         except Exception:
             pass
 
@@ -8869,6 +8881,13 @@ class App:
                                "стороны: переименование на диске, новые "
                                "папки, конфликты. Только с предпросмотром и "
                                "подтверждением; category_id не меняется.")
+        b_catscan = tk.Button(crow2b, text="Сканировать файлы фрагментов",
+                              command=self._mb_category_scan_window)
+        b_catscan.pack(side="left", padx=2)
+        add_tooltip(b_catscan, "Скан папок категорий (в т.ч. cat-…): новые "
+                               "папки, новые/изменённые/удалённые/переиме-"
+                               "нованные файлы фрагментов. Только "
+                               "предпросмотр и подтверждение.")
         b_catfrom = tk.Button(crow2b, text="Категория из папки…",
                               command=self._mb_cat_new_from_folder)
         b_catfrom.pack(side="left", padx=2)
@@ -9888,6 +9907,209 @@ class App:
             return None
         return self._mb_cat_sync_apply(create_new=True, direction="both")
 
+    # --- Задача 17.1: сканирование файлов фрагментов ------------------------
+
+    def _mb_cat_light_scan(self):
+        """Лёгкий scan только метаданных (без чтения файлов и хешей) при
+        открытии вкладки «База». Полный scan — по кнопке."""
+        self._cat_light_scan = None
+        if self.mb_base is None:
+            return None
+        try:
+            res = self.mb_base.light_scan_metadata()
+        except Exception:
+            return None
+        self._cat_light_scan = res
+        parts = []
+        if res.get("new_folders"):
+            parts.append("новых папок: %d" % len(res["new_folders"]))
+        if res.get("renames"):
+            parts.append("переименований: %d" % len(res["renames"]))
+        if res.get("missing"):
+            parts.append("отсутствующих папок: %d" % len(res["missing"]))
+        if parts:
+            try:
+                self._flash_status("Категории: " + ", ".join(parts)
+                                   + " — «Сканировать файлы фрагментов»")
+            except Exception:
+                pass
+        return res
+
+    def _mb_cat_scan_preview(self):
+        """Полный предпросмотр событий файлов фрагментов (ничего не меняет)."""
+        if self.mb_base is None:
+            return {"status": "error", "new_categories": [], "new_files": [],
+                    "changed_files": [], "removed_files": [],
+                    "renamed_files": [], "categories": [], "warnings": [],
+                    "errors": ["база маркеров не подключена"]}
+        try:
+            res = self.mb_base.detect_fragment_file_events()
+        except Exception as exc:
+            return {"status": "error", "new_categories": [], "new_files": [],
+                    "changed_files": [], "removed_files": [],
+                    "renamed_files": [], "categories": [], "warnings": [],
+                    "errors": [str(exc)]}
+        self._cat_scan_last = res
+        return res
+
+    def _mb_cat_scan_text(self, ev):
+        """Текст предпросмотра событий файлов фрагментов."""
+        lines = []
+        for item in ev.get("new_categories") or []:
+            lines.append("Новая папка категории: %s — файлов: %d, "
+                         "фрагментов: %s" % (
+                             item.get("folder"), len(item.get("files") or []),
+                             item.get("fragments")))
+            lines.append("  имя по умолчанию: %s (slug: %s)" % (
+                item.get("suggested_name"), item.get("slug")))
+            if item.get("unknown"):
+                lines.append("  неизвестные файлы: %s" % (
+                    ", ".join(item["unknown"])))
+        for key, label in (("new_files", "Новый файл фрагментов"),
+                           ("changed_files", "Файл фрагментов изменён")):
+            for item in ev.get(key) or []:
+                lines.append("%s: %s / %s — фрагментов: %s" % (
+                    label, item.get("category_name") or item.get("folder"),
+                    item.get("rel"), item.get("count")))
+        for item in ev.get("renamed_files") or []:
+            lines.append("Файл фрагментов переименован: %s / %s → %s" % (
+                item.get("category_name") or item.get("folder"),
+                item.get("old_rel"), item.get("rel")))
+        for item in ev.get("removed_files") or []:
+            lines.append("Файл фрагментов удалён: %s / %s "
+                         "(фрагменты НЕ удаляются)" % (
+                             item.get("category_name") or item.get("folder"),
+                             item.get("rel")))
+        if ev.get("errors"):
+            lines.append("")
+            lines.append("Ошибки:")
+            lines.extend("  %s" % e for e in ev["errors"])
+        if not lines:
+            lines.append("Изменений нет.")
+        return "\n".join(lines)
+
+    def _mb_cat_scan_refresh(self):
+        ev = self._mb_cat_scan_preview()
+        txt = self._mb_cat_scan_text(ev)
+        try:
+            if self._cat_scan_preview_box is not None:
+                self._cat_scan_preview_box.delete("1.0", "end")
+                self._cat_scan_preview_box.insert("1.0", txt)
+        except Exception:
+            pass
+        return ev
+
+    def _mb_cat_scan_apply(self, events=None, confirm=True, ask_names=True):
+        """Применить события файлов фрагментов (только после подтверждения).
+        Новая категория добавляется в левую панель, цвет назначается
+        автоматически, фрагменты импортируются, кэш обновляется без полной
+        переиндексации."""
+        if self.mb_base is None:
+            return None
+        ev = events if events is not None else self._mb_cat_scan_preview()
+        total = (len(ev.get("new_categories") or [])
+                 + len(ev.get("new_files") or [])
+                 + len(ev.get("changed_files") or [])
+                 + len(ev.get("renamed_files") or [])
+                 + len(ev.get("removed_files") or []))
+        if not total:
+            return {"status": "ok", "applied": [], "errors": [],
+                    "warnings": [], "imported": 0, "created": []}
+        if confirm:
+            parent = self._cat_scan_win or self.root
+            if not messagebox.askyesno(
+                    "Сканировать файлы фрагментов",
+                    "Применить изменения?\n\n%s\n\nФрагменты импортируются "
+                    "без дубликатов, существующие данные не удаляются." % (
+                        self._mb_cat_scan_text(ev)), parent=parent):
+                return None
+        names = {}
+        if ask_names:
+            parent = self._cat_scan_win or self.root
+            for item in ev.get("new_categories") or []:
+                nm = simpledialog.askstring(
+                    "Новая категория",
+                    "Отображаемое имя категории «%s»:" % item.get("folder"),
+                    initialvalue=item.get("suggested_name")
+                    or item.get("folder"), parent=parent)
+                if nm and str(nm).strip():
+                    names[item.get("folder")] = str(nm).strip()
+        res = self.mb_base.apply_fragment_file_events(
+            ev, name_for=lambda f: names.get(f))
+        try:
+            self._mb_sync_cats_from_base(add_missing=True)
+            self._mb_fill_categories()
+            self._mb_refresh_all()
+        except Exception:
+            pass
+        try:
+            if self._cat_scan_win is not None and \
+                    self._cat_scan_win.winfo_exists():
+                self._mb_cat_scan_refresh()
+        except Exception:
+            pass
+        if res.get("created") or res.get("imported"):
+            try:
+                self._flash_status("Файлы фрагментов: создано категорий %d, "
+                                   "импортировано фрагментов %d" % (
+                                       len(res.get("created") or []),
+                                       int(res.get("imported") or 0)))
+            except Exception:
+                pass
+        return res
+
+    def _mb_category_scan_window(self):
+        """Окно «Сканировать файлы фрагментов»: предпросмотр и применение."""
+        if self.mb_base is None:
+            messagebox.showwarning("Сканирование",
+                                   "База маркеров не подключена.",
+                                   parent=self.root)
+            return None
+        if self._cat_scan_win is not None:
+            try:
+                if self._cat_scan_win.winfo_exists():
+                    activate_window(self._cat_scan_win, self.root)
+                    self._mb_cat_scan_refresh()
+                    return self._cat_scan_win
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        win.title("Сканировать файлы фрагментов")
+        win.geometry("740x540")
+        self._cat_scan_win = win
+        activate_window(win, self.root)
+        tk.Label(win, text="События файлов фрагментов (предпросмотр):",
+                 anchor="w").pack(fill="x", padx=8, pady=(8, 2))
+        self._cat_scan_preview_box = tk.Text(win, height=18, wrap="word")
+        self._cat_scan_preview_box.pack(fill="both", expand=True,
+                                        padx=8, pady=6)
+        add_tooltip(self._cat_scan_preview_box,
+                    "Скан папок категорий: корень, phrases/ и одна вложенная "
+                    "папка. Файлы *.txt, *.csv, *.tsv, *.json, *.jsonl; "
+                    "служебные (category.json, .category_id, *.bak, *.tmp) "
+                    "пропускаются. Импорт — только после подтверждения.")
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=8, pady=(0, 8))
+        b_ref = tk.Button(row, text="Обновить предпросмотр",
+                          command=self._mb_cat_scan_refresh)
+        b_ref.pack(side="left")
+        add_tooltip(b_ref, "Пересчитать события файлов без применения.")
+        b_apply = tk.Button(row, text="Применить",
+                            command=self._mb_cat_scan_apply_confirm)
+        b_apply.pack(side="left", padx=4)
+        add_tooltip(b_apply, "Импортировать фрагменты из новых/изменённых "
+                             "файлов и добавить новые категории (после "
+                             "подтверждения).")
+        b_close = tk.Button(row, text="Отмена", command=win.destroy)
+        b_close.pack(side="right")
+        self._mb_cat_scan_refresh()
+        return win
+
+    def _mb_cat_scan_apply_confirm(self):
+        """Кнопка «Применить» в окне сканирования файлов фрагментов."""
+        ev = self._mb_cat_scan_preview()
+        return self._mb_cat_scan_apply(events=ev, confirm=True, ask_names=True)
+
     def _mb_cat_new_from_folder(self):
         """Создать категорию из выбранной папки (с предпросмотром)."""
         if self.mb_base is None:
@@ -9900,6 +10122,17 @@ class App:
         if not folder:
             return None
         res = self.mb_base.create_category_from_directory(folder, preview=True)
+        if res.get("status") != "error" and not res.get("has_meta_name"):
+            try:
+                nm = simpledialog.askstring(
+                    "Новая категория",
+                    "Отображаемое имя категории «%s»:" % res.get("folder"),
+                    initialvalue=res.get("suggested_name") or res.get("folder"),
+                    parent=self.base_win if self._base_alive() else self.root)
+                if nm and str(nm).strip():
+                    res["new_name"] = str(nm).strip()
+            except Exception:
+                pass
         if res.get("status") == "error":
             messagebox.showerror("Новая категория",
                                  "\n".join(res.get("errors") or ["ошибка"]),
@@ -9918,8 +10151,8 @@ class App:
                                    parent=self.base_win if self._base_alive()
                                    else self.root):
             return res
-        done = self.mb_base.create_category_from_directory(folder,
-                                                           preview=False)
+        done = self.mb_base.create_category_from_directory(
+            folder, preview=False, name=res.get("new_name"))
         self._mb_sync_cats_from_base(add_missing=True)
         try:
             self._mb_fill_categories()

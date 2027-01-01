@@ -7471,6 +7471,423 @@ def gui_task17_category_sync(tmp):
         pass
 
 
+def test_task171_fragment_files(tmp):
+    """Задача 17.1: обнаружение категорий и файлов фрагментов в реальной
+    структуре (cat-…, phrases/, вложенная папка, отсутствие category.json и
+    .category_id, новые/изменённые/удалённые/переименованные файлы)."""
+    print("\n[32] Задача 17.1: файлы фрагментов категории")
+    import time as _time
+    import marker_base as mb
+
+    d = tmp / "t171_files"
+    d.mkdir(parents=True, exist_ok=True)
+    base = mb.MarkerBase.create(d / "base171", name="База 17.1")
+
+    # --- A: папка cat-... — допустимая папка категории (с метаданными)
+    mov = base.cats_dir / "cat-moveton"
+    mov.mkdir()
+    (mov / "category.json").write_text(json.dumps({
+        "category_id": "cat-moveton-id", "id": "cat-moveton-id",
+        "name": "Моветон", "folder_name": "cat-moveton",
+        "color": "#EF5350"}, ensure_ascii=False), encoding="utf-8")
+    (mov / ".category_id").write_text("cat-moveton-id", encoding="utf-8")
+    (mov / "phrases.txt").write_text("моветон\n", encoding="utf-8")
+    (mov / "fragments.txt").write_text("штамп\n", encoding="utf-8")
+    (mov / "phrases").mkdir()
+    (mov / "phrases" / "phrases.txt").write_text("клише\n", encoding="utf-8")
+    (mov / "phrases" / "fragments.csv").write_text("шаблон,лишнее\n",
+                                                   encoding="utf-8")
+    (mov / "phrases" / "data.jsonl").write_text(
+        json.dumps({"text": "канцелярит"}, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    (mov / "nested").mkdir()
+    (mov / "nested" / "words.tsv").write_text("сухость\tлишнее\n",
+                                              encoding="utf-8")
+    (mov / "nested" / "list.json").write_text(
+        json.dumps(["нейтраль"], ensure_ascii=False), encoding="utf-8")
+    (mov / "category.json.bak").write_text("x", encoding="utf-8")
+    (mov / "cache.tmp").write_text("x", encoding="utf-8")
+    (mov / "profile.json").write_text("{}", encoding="utf-8")
+
+    scan = base.scan_category_directories()
+    mov_scan = [s for s in scan if s["folder"] == "cat-moveton"]
+    check("A: папка cat-... в scan_category_directories", len(mov_scan) == 1)
+    check("A: папка cat-... распознана (category_id из .category_id)",
+          bool(mov_scan) and mov_scan[0]["category_id"] == "cat-moveton-id"
+          and mov_scan[0]["recognized"] is True)
+    rels = sorted(x["rel"] for x in mov_scan[0]["fragment_files"])
+    check("D: файлы фрагментов: корень + phrases/ + вложенная папка",
+          rels == sorted(["phrases.txt", "fragments.txt",
+                          "phrases/phrases.txt", "phrases/fragments.csv",
+                          "phrases/data.jsonl", "nested/words.tsv",
+                          "nested/list.json"]), str(rels))
+    check("D: поддержаны *.txt, *.csv, *.tsv, *.json, *.jsonl",
+          {x["ext"] for x in mov_scan[0]["fragment_files"]}
+          == {".txt", ".csv", ".tsv", ".json", ".jsonl"})
+    check("E: служебные файлы не считаются фрагментами",
+          not any(x["rel"].endswith((".bak", ".tmp")) or
+                  x["name"] in ("category.json", ".category_id", "profile.json")
+                  for x in mov_scan[0]["fragment_files"]))
+    check("C: .category_id не импортирован как фрагмент",
+          all(f.get("text") not in ("cat-moveton-id", "x")
+              for f in base.fragments("cat-moveton-id")))
+    check("A: cat-... как техническое имя/slug",
+          mov_scan[0]["slug"] == "cat-moveton"
+          and mov_scan[0]["suggested_name"] == "Moveton")
+
+    # --- B: папка без category.json → preview новой категории
+    newf = base.cats_dir / "cat-tupaya-rifma"
+    newf.mkdir()
+    (newf / "phrases.txt").write_text("рифма\n", encoding="utf-8")
+    newcat = base.detect_new_category_directories()
+    item = [n for n in newcat if n["folder"] == "cat-tupaya-rifma"]
+    check("B: папка без category.json → preview новой категории",
+          len(item) == 1 and item[0]["action"] == "create")
+    check("B: slug = имя папки, отображаемое имя — fallback",
+          bool(item) and item[0]["slug"] == "cat-tupaya-rifma"
+          and item[0]["suggested_name"] == "Tupaya rifma")
+    check("B: фрагменты в preview посчитаны",
+          bool(item) and item[0]["fragments"] == 1)
+    check("C: отсутствие .category_id не игнорируется (папка в preview)",
+          bool(item) and item[0].get("has_meta") is False)
+    check("B: до подтверждения категории нет",
+          base.find_category_by_name("Tupaya rifma") is None)
+    light = base.light_scan_metadata()
+    check("L: лёгкий scan метаданных видит новую папку без чтения файлов",
+          any(n["folder"] == "cat-tupaya-rifma"
+              for n in light["new_folders"])
+          and all(n.get("fragments") is None
+                  for n in light["new_folders"]))
+
+    # --- K: preview и отмена ничего не меняют
+    ev = base.detect_fragment_file_events()
+    check("K: preview новых категорий",
+          any(n["folder"] == "cat-tupaya-rifma"
+              for n in ev["new_categories"]))
+    cancel = base.apply_fragment_file_events(ev, selected=[])
+    check("K: отмена (пустой выбор) ничего не создаёт",
+          cancel.get("created") == []
+          and base.find_category_by_name("Tupaya rifma") is None)
+
+    # --- F: подтверждение → категория, цвет, фрагменты, source_file
+    done = base.apply_fragment_file_events(
+        ev, selected=["cat-tupaya-rifma"],
+        name_for=lambda f: "Тупая рифма")
+    cat_t = base.find_category_by_name("Тупая рифма")
+    check("F: новая категория создана после подтверждения",
+          cat_t is not None and done.get("created"))
+    check("F: slug = имя папки cat-...",
+          bool(cat_t) and cat_t.get("slug") == "cat-tupaya-rifma"
+          and cat_t.get("folder_name") == "cat-tupaya-rifma")
+    check("F: цвет назначен автоматически",
+          bool(cat_t) and str(cat_t.get("color", "")).startswith("#"))
+    frags_t = base.fragments(cat_t["id"]) if cat_t else []
+    check("F: фрагменты импортированы", len(frags_t) == 1)
+    check("F: source_file и source_type сохранены",
+          bool(frags_t) and frags_t[0].get("source_file") == "phrases.txt"
+          and frags_t[0].get("source_type") == "external_file")
+    check("F: категория есть в списке базы (левая панель)",
+          any(c["id"] == cat_t["id"] for c in base.categories()))
+    check("F: новая категория в реестре",
+          cat_t["id"] in base._cats_index())
+
+    # --- F2: импорт существующих файлов cat-moveton (после подтверждения)
+    ev0 = base.detect_fragment_file_events()
+    sel0 = [e["path"] for e in ev0["new_files"]
+            if e["category_id"] == "cat-moveton-id"]
+    base.apply_fragment_file_events(ev0, selected=sel0)
+    check("F2: файлы существующей категории cat-moveton импортированы",
+          "канцелярит" in [f["text"] for f in base.fragments("cat-moveton-id")])
+    check("F2: файл из phrases/data.jsonl сохранён как источник",
+          any((f.get("source_file") or "") == "phrases/data.jsonl"
+              for f in base.fragments("cat-moveton-id")))
+
+    # --- G: новый файл в уже известной категории
+    sub = mov / "phrases"
+    (sub / "extra.txt").write_text("новый фрагмент\n", encoding="utf-8")
+    ev2 = base.detect_fragment_file_events()
+    new_files = [e for e in ev2["new_files"]
+                 if e["rel"] == "phrases/extra.txt"]
+    check("G: событие «Новый файл фрагментов»",
+          len(new_files) == 1 and new_files[0]["label"] == "Новый файл фрагментов")
+    check("G: событие привязано к категории",
+          bool(new_files) and new_files[0]["category_id"] == "cat-moveton-id")
+    base.apply_fragment_file_events(ev2, selected=[
+        e["path"] for e in new_files])
+    texts = [f["text"] for f in base.fragments("cat-moveton-id")]
+    check("G: фрагмент нового файла импортирован",
+          "новый фрагмент" in texts)
+    rec = [f for f in base.fragments("cat-moveton-id")
+           if f["text"] == "новый фрагмент"]
+    check("G: source_file относительный путь файла",
+          bool(rec) and rec[0].get("source_file") == "phrases/extra.txt"
+          and rec[0].get("source_type") == "external_file")
+    st = base.fragment_sources().get("cat-moveton-id") or {}
+    src_extra = [v for k, v in st.items() if k.endswith("extra.txt")]
+    check("G: источник сохранён (путь, mtime, размер, hash)",
+          bool(src_extra) and all(k in src_extra[0]
+                                  for k in ("path", "mtime", "size", "hash"))
+          and len(src_extra[0].get("hash") or "") == 64)
+    check("G: повторный скан не показывает это событие снова",
+          not any(e["rel"] == "phrases/extra.txt"
+                  for e in base.detect_fragment_file_events()["new_files"]))
+
+    # --- H: изменённый файл
+    _time.sleep(0.02)
+    (sub / "extra.txt").write_text("новый фрагмент\nвторой фрагмент\n",
+                                   encoding="utf-8")
+    ev3 = base.detect_fragment_file_events()
+    changed = [e for e in ev3["changed_files"]
+               if e["rel"] == "phrases/extra.txt"]
+    check("H: событие «Файл фрагментов изменён»",
+          len(changed) == 1 and changed[0]["label"] == "Файл фрагментов изменён")
+    check("H: preview не импортирует до подтверждения",
+          "второй фрагмент" not in [f["text"]
+                                    for f in base.fragments("cat-moveton-id")])
+    base.apply_fragment_file_events(ev3, selected=[
+        e["path"] for e in changed])
+    check("H: новый фрагмент изменённого файла импортирован",
+          "второй фрагмент" in [f["text"] for f in base.fragments("cat-moveton-id")])
+    check("H: дубликаты не созданы",
+          len([f for f in base.fragments("cat-moveton-id")
+               if f["text"] == "новый фрагмент"]) == 1)
+
+    # --- J: переименованный файл (тот же hash)
+    (sub / "extra.txt").rename(sub / "extra2.txt")
+    ev4 = base.detect_fragment_file_events()
+    ren = [e for e in ev4["renamed_files"]
+           if e["rel"] == "phrases/extra2.txt"]
+    check("J: событие «переименованный файл»",
+          len(ren) == 1 and ren[0].get("old_rel") == "phrases/extra.txt")
+    check("J: переименование не считается новым/удалённым",
+          not any(e["rel"] == "phrases/extra2.txt" for e in ev4["new_files"])
+          and not any(e["rel"] == "phrases/extra.txt"
+                      for e in ev4["removed_files"]))
+    base.apply_fragment_file_events(ev4, selected=[
+        e["path"] for e in ren])
+    st2 = base.fragment_sources().get("cat-moveton-id") or {}
+    check("J: состояние источника переехало на новый путь",
+          any(k.endswith("extra2.txt") for k in st2)
+          and not any(k.endswith("extra.txt") for k in st2))
+
+    # --- I: удалённый файл
+    (mov / "fragments.txt").unlink()
+    ev5 = base.detect_fragment_file_events()
+    rem = [e for e in ev5["removed_files"] if e["rel"] == "fragments.txt"]
+    check("I: событие «Файл фрагментов удалён»", len(rem) == 1)
+    before_n = len(base.fragments("cat-moveton-id"))
+    base.apply_fragment_file_events(ev5, selected=[
+        e["path"] for e in rem])
+    check("I: удаление файла не удаляет фрагменты",
+          len(base.fragments("cat-moveton-id")) == before_n)
+    st3 = base.fragment_sources().get("cat-moveton-id") or {}
+    check("I: источник помечен removed",
+          any(v.get("removed") for v in st3.values()))
+
+    # --- M: реальная папка data/ тестами не изменяется
+    ok_real = True
+    if _REAL_MARKER_BASES_DIR.exists():
+        ok_real = ok_real and sorted(
+            p.name for p in _REAL_MARKER_BASES_DIR.iterdir()) == _REAL_MB_SNAPSHOT
+    if _REAL_DATASETS_DIR.exists():
+        ok_real = ok_real and sorted(
+            p.name for p in _REAL_DATASETS_DIR.iterdir()) == _REAL_DS_SNAPSHOT
+    check("M: реальная папка data/ не изменена тестами", ok_real)
+
+
+def gui_task171_fragment_files(tmp):
+    """Задача 17.1 GUI: новая папка cat-moveton, phrases.txt в корне,
+    fragments.txt в phrases/, новый и изменённый файл, отсутствие
+    category.json и .category_id, отмена импорта, лёгкий scan при открытии."""
+    print("\n[33] Задача 17.1 GUI: сканирование файлов фрагментов")
+    import time as _time
+    import tkinter as tk
+    import marker_base as mb
+
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    _AutoBox.answer_ync = False
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update()
+    app._open_base()
+    root.update()
+
+    app.mb_base = mb.MarkerBase.create(tmp / "marker_bases" / "base_171gui",
+                                       name="База 17.1 GUI")
+    base = app.mb_base
+    app._mb_fill_categories()
+    root.update()
+
+    # --- новая папка cat-moveton без category.json и .category_id
+    mov = base.cats_dir / "cat-moveton"
+    mov.mkdir()
+    (mov / "phrases.txt").write_text("моветон\nштамп\n", encoding="utf-8")
+
+    # --- лёгкий scan при открытии «Базы» (только метаданные)
+    app._mb_cat_light_scan()
+    check("GUI: лёгкий scan метаданных при открытии",
+          bool(app._cat_light_scan)
+          and any(n["folder"] == "cat-moveton"
+                  for n in app._cat_light_scan["new_folders"]))
+    check("GUI: лёгкий scan не читает файлы (фрагменты не посчитаны)",
+          all(n.get("fragments") is None
+              for n in app._cat_light_scan["new_folders"]))
+
+    # --- окно сканирования и предпросмотр
+    win = app._mb_category_scan_window()
+    root.update()
+    check("GUI: окно «Сканировать файлы фрагментов» открыто", win is not None)
+    txt = app._cat_scan_preview_box.get("1.0", "end")
+    check("GUI: preview показывает новую папку cat-moveton",
+          "cat-moveton" in txt and "Новая папка категории" in txt)
+    check("GUI: preview показывает имя по умолчанию Moveton",
+          "Moveton" in txt)
+    check("GUI: до подтверждения категории нет",
+          base.find_category_by_name("Moveton") is None)
+
+    # --- отмена импорта
+    _AutoBox.answer = False
+    FakeDialog.answer = ""
+    app._mb_cat_scan_apply_confirm()
+    root.update()
+    check("GUI: отмена импорта не создаёт категорию",
+          base.find_category_by_name("Moveton") is None)
+    check("GUI: отмена импорта не меняет папку",
+          not (mov / "category.json").exists())
+
+    # --- подтверждение (имя не задано → безопасный fallback)
+    _AutoBox.answer = True
+    FakeDialog.answer = ""
+    res = app._mb_cat_scan_apply_confirm()
+    root.update()
+    cat_m = base.find_category_by_name("Moveton")
+    check("GUI: подтверждение создаёт категорию из cat-moveton",
+          cat_m is not None and bool(res and res.get("created")))
+    check("GUI: категория в левой панели базы",
+          any("Moveton" in (app.mb_cat_list.item(i, "text") or "")
+              for i in app.mb_cat_list.get_children()))
+    check("GUI: категория добавлена в станок (автоанализ)",
+          any(c.get("id") == cat_m["id"] for c in app.cats))
+    check("GUI: цвет назначен автоматически",
+          str(cat_m.get("color", "")).startswith("#"))
+    check("GUI: slug = cat-moveton",
+          cat_m.get("slug") == "cat-moveton"
+          and cat_m.get("folder_name") == "cat-moveton")
+    check("GUI: фрагменты phrases.txt в корне импортированы",
+          sorted(f["text"] for f in base.fragments(cat_m["id"]))
+          == ["моветон", "штамп"])
+    check("GUI: category.json и .category_id созданы",
+          (mov / "category.json").exists() and (mov / ".category_id").exists())
+    check("GUI: .category_id не стал фрагментом",
+          all(f["text"] != cat_m["id"] for f in base.fragments(cat_m["id"])))
+
+    # --- fragments.txt в папке phrases/ (новый файл существующей категории)
+    (mov / "phrases").mkdir()
+    (mov / "phrases" / "fragments.txt").write_text("фраза из phrases\n",
+                                                   encoding="utf-8")
+    ev = app._mb_cat_scan_refresh()
+    txt = app._cat_scan_preview_box.get("1.0", "end")
+    check("GUI: событие «Новый файл фрагментов» в предпросмотре",
+          "Новый файл фрагментов" in txt
+          and "phrases/fragments.txt" in txt)
+    check("GUI: preview не импортирует до подтверждения",
+          "фраза из phrases" not in [f["text"]
+                                     for f in base.fragments(cat_m["id"])])
+    _AutoBox.answer = True
+    FakeDialog.answer = ""
+    app._mb_cat_scan_apply_confirm()
+    root.update()
+    check("GUI: fragments.txt в phrases/ импортирован",
+          "фраза из phrases" in [f["text"] for f in base.fragments(cat_m["id"])])
+    rec = [f for f in base.fragments(cat_m["id"])
+           if f["text"] == "фраза из phrases"]
+    check("GUI: source_file = phrases/fragments.txt",
+          bool(rec) and rec[0].get("source_file") == "phrases/fragments.txt")
+
+    # --- изменённый файл
+    _time.sleep(0.02)
+    (mov / "phrases" / "fragments.txt").write_text(
+        "фраза из phrases\nещё фраза\n", encoding="utf-8")
+    ev = app._mb_cat_scan_refresh()
+    txt = app._cat_scan_preview_box.get("1.0", "end")
+    check("GUI: событие «Файл фрагментов изменён» в предпросмотре",
+          "Файл фрагментов изменён" in txt)
+    _AutoBox.answer = True
+    FakeDialog.answer = ""
+    app._mb_cat_scan_apply_confirm()
+    root.update()
+    check("GUI: фрагмент изменённого файла импортирован",
+          "ещё фраза" in [f["text"] for f in base.fragments(cat_m["id"])])
+    check("GUI: после применения событий нет",
+          "Изменений нет." in app._cat_scan_preview_box.get("1.0", "end"))
+
+    # --- отсутствие category.json у новой папки (без .category_id)
+    nd = base.cats_dir / "Сильные образы"
+    nd.mkdir()
+    (nd / "phrases.txt").write_text("образ\n", encoding="utf-8")
+    ev = app._mb_cat_scan_refresh()
+    check("GUI: папка без category.json и без .category_id → preview",
+          any(n["folder"] == "Сильные образы"
+              for n in ev.get("new_categories") or []))
+    _AutoBox.answer = True
+    FakeDialog.answer = "Сильные образы"
+    app._mb_cat_scan_apply_confirm()
+    root.update()
+    cat_s = base.find_category_by_name("Сильные образы")
+    check("GUI: категория из папки без category.json создана",
+          cat_s is not None
+          and "образ" in [f["text"] for f in base.fragments(cat_s["id"])])
+
+    # --- отсутствие .category_id у существующей категории (не игнор, не фрагмент)
+    cat_x = base.add_category("Без ID файла", "#4FC3F7")
+    xd = base._cat_dir(base.get_category(cat_x["id"]))
+    try:
+        (xd / ".category_id").unlink()
+    except Exception:
+        pass
+    (xd / "fragments.txt").write_text("слово без id\n", encoding="utf-8")
+    ev = app._mb_cat_scan_refresh()
+    check("GUI: папка без .category_id не игнорируется",
+          any(c["category_id"] == cat_x["id"]
+              for c in ev.get("categories") or []))
+    nf = [e for e in ev.get("new_files") or []
+          if e["category_id"] == cat_x["id"]]
+    check("GUI: новый файл в папке без .category_id виден",
+          len(nf) == 1 and nf[0]["rel"] == "fragments.txt")
+    _AutoBox.answer = True
+    FakeDialog.answer = ""
+    app._mb_cat_scan_apply_confirm()
+    root.update()
+    check("GUI: файл импортирован, .category_id не фрагмент",
+          "слово без id" in [f["text"] for f in base.fragments(cat_x["id"])]
+          and all(f["text"] != cat_x["id"]
+                  for f in base.fragments(cat_x["id"])))
+
+    # --- реальная data/ не тронута
+    ok_real = True
+    if _REAL_MARKER_BASES_DIR.exists():
+        ok_real = ok_real and sorted(
+            p.name for p in _REAL_MARKER_BASES_DIR.iterdir()) == _REAL_MB_SNAPSHOT
+    check("GUI: реальная папка data/ не изменена тестами", ok_real)
+
+    try:
+        win.destroy()
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -7518,6 +7935,8 @@ def main():
         test_task16_rhyme(tmp)
         test_task17_category_sync(tmp)
         gui_task17_category_sync(tmp)
+        test_task171_fragment_files(tmp)
+        gui_task171_fragment_files(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

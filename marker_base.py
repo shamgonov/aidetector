@@ -306,6 +306,109 @@ def safe_category_folder_name(name, existing=None):
     return s
 
 
+# ==================== Задача 17.1: файлы фрагментов в папке категории
+
+FRAGMENT_FILE_EXTS = (".txt", ".csv", ".tsv", ".json", ".jsonl")
+FRAGMENT_SERVICE_NAMES = {
+    "category.json", ".category_id", "fragment_sources.json",
+    "sync_state.json", "index.json", "profile.json", "stats.json",
+    "settings.json", "manifest.json",
+}
+
+
+def is_fragment_file_name(name):
+    """True, если файл можно считать источником фрагментов. Служебные файлы
+    (category.json, .category_id, скрытые, *.bak, *.tmp, профили) — False."""
+    n = str(name or "").strip()
+    if not n or n.startswith("."):
+        return False
+    low = n.lower()
+    if low in FRAGMENT_SERVICE_NAMES:
+        return False
+    if low.endswith(".bak") or low.endswith(".tmp"):
+        return False
+    if ".bak." in low or ".tmp." in low:
+        return False
+    return low.endswith(FRAGMENT_FILE_EXTS)
+
+
+def suggest_category_name(folder_name):
+    """Безопасное отображаемое имя по имени папки (fallback, если
+    пользователь не задал имя): cat-tupaya-rifma → «Tupaya rifma»."""
+    s = str(folder_name or "").strip()
+    if s.lower().startswith("cat-"):
+        s = s[4:]
+    s = re.sub(r"[-_]+", " ", s).strip()
+    if not s:
+        s = str(folder_name or "Категория").strip() or "Категория"
+    return s[:1].upper() + s[1:]
+
+
+def _file_sha256(path):
+    """SHA-256 файла (для сравнения источника по содержимому)."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def _values_from_fragment_file(path):
+    """Значения фрагментов из одного файла (*.txt, *.csv, *.tsv, *.json,
+    *.jsonl). Возвращает список непустых строк."""
+    f = Path(path)
+    ext = f.suffix.lower()
+    out = []
+    try:
+        if ext == ".jsonl":
+            for line in f.read_text(encoding="utf-8-sig",
+                                    errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(rec, dict):
+                    val = (rec.get("text") or rec.get("fragment")
+                           or rec.get("phrase") or rec.get("value"))
+                else:
+                    val = rec if isinstance(rec, str) else None
+                if val and str(val).strip():
+                    out.append(str(val).strip())
+        elif ext == ".json":
+            data = _read_json(f, [])
+            if isinstance(data, dict):
+                data = (data.get("fragments") or data.get("phrases")
+                        or data.get("items") or [])
+            for item in (data or []):
+                if isinstance(item, str) and item.strip():
+                    out.append(item.strip())
+                elif isinstance(item, dict):
+                    val = (item.get("text") or item.get("fragment")
+                           or item.get("phrase") or item.get("value"))
+                    if val and str(val).strip():
+                        out.append(str(val).strip())
+        elif ext in (".csv", ".tsv"):
+            delim = "\t" if ext == ".tsv" else ","
+            with f.open(encoding="utf-8-sig", newline="") as fh:
+                for row in csv.reader(fh, delimiter=delim):
+                    if row and row[0].strip():
+                        out.append(row[0].strip())
+        else:
+            for line in f.read_text(encoding="utf-8-sig",
+                                    errors="replace").splitlines():
+                if line.strip():
+                    out.append(line.strip())
+    except Exception:
+        return out
+    return out
+
+
 def _read_json(path, default):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -997,44 +1100,321 @@ class MarkerBase:
                 out.append(p.name)
         return out
 
+    # --- Задача 17.1: файлы фрагментов в реальной структуре категории ------
+
+    @property
+    def fragment_sources_file(self):
+        """Состояние источников фрагментов: путь, mtime, размер, hash."""
+        return self.root_dir / "fragment_sources.json"
+
+    def fragment_sources(self):
+        d = _read_json(self.fragment_sources_file, {})
+        cats = d.get("categories") if isinstance(d, dict) else {}
+        return cats if isinstance(cats, dict) else {}
+
+    def _save_fragment_sources(self, cats):
+        _write_json(self.fragment_sources_file,
+                    {"version": 1, "categories": dict(cats or {})})
+
+    def _set_fragment_source(self, cat_id, path, info):
+        cats = self.fragment_sources()
+        state = cats.setdefault(cat_id, {})
+        state[str(path)] = dict(info)
+        self._save_fragment_sources(cats)
+        return state[str(path)]
+
+    def scan_category_files(self, folder, skip_store=False):
+        """Файлы фрагментов папки категории: корень папки, подпапка phrases/
+        и одна вложенная папка. Служебные файлы (category.json, .category_id,
+        *.bak, *.tmp, скрытые, профили) пропускаются.
+        skip_store=True — не считать собственными файлами хранения категории
+        (phrases.jsonl и phrases.txt рядом с ним) источниками."""
+        folder = Path(folder)
+        out = []
+        if not folder.is_dir():
+            return out
+        has_store = (folder / "phrases.jsonl").exists()
+        for root, dirs, files in os.walk(str(folder)):
+            rp = Path(root)
+            try:
+                rel_dir = rp.relative_to(folder)
+            except Exception:
+                rel_dir = Path(".")
+            depth = 0 if str(rel_dir) == "." else len(rel_dir.parts)
+            if depth >= 2:
+                dirs[:] = []
+            dirs[:] = [d for d in sorted(dirs)
+                       if not d.startswith(".") and d != "_imported"]
+            if depth > 2:
+                continue
+            for fn in sorted(files):
+                if not is_fragment_file_name(fn):
+                    continue
+                if skip_store and depth == 0:
+                    if fn.lower() == "phrases.jsonl":
+                        continue
+                    if fn.lower() == "phrases.txt" and has_store:
+                        continue
+                f = rp / fn
+                try:
+                    st = f.stat()
+                except Exception:
+                    continue
+                rel = f.relative_to(folder).as_posix()
+                out.append({"path": str(f), "rel": rel, "name": fn,
+                            "ext": f.suffix.lower(), "depth": depth,
+                            "size": st.st_size, "mtime": st.st_mtime_ns})
+        out.sort(key=lambda x: x["rel"])
+        return out
+
+    def light_scan_metadata(self):
+        """Лёгкое сканирование только метаданных (без чтения файлов и
+        хешей) — при открытии вкладки «База»."""
+        res = {"status": "ok", "new_folders": [], "renames": [], "missing": [],
+               "categories": 0, "warnings": [], "errors": []}
+        try:
+            res["new_folders"] = self.detect_new_category_directories(count=False)
+            res["renames"] = self.detect_category_renames()
+            res["missing"] = self.detect_missing_category_directories()
+            res["categories"] = len(self.categories())
+        except Exception as exc:
+            res["status"] = "error"
+            res["errors"].append(str(exc))
+        return res
+
+    def detect_fragment_file_events(self, compute_hash=True):
+        """События файлов фрагментов (только чтение, ничего не меняется):
+        новая категория, новый файл, изменённый файл, удалённый файл,
+        переименованный файл. Сравнение источника: путь, mtime, размер, hash."""
+        out = {"status": "preview", "new_categories": [], "new_files": [],
+               "changed_files": [], "removed_files": [], "renamed_files": [],
+               "categories": [], "warnings": [], "errors": []}
+        if not self.cats_dir.exists():
+            return out
+        try:
+            out["new_categories"] = self.detect_new_category_directories(count=True)
+        except Exception as exc:
+            out["errors"].append(str(exc))
+        sources = self.fragment_sources()
+        for cat in self.categories():
+            if cat.get("unrecognized") or cat.get("missing"):
+                continue
+            cid = cat.get("id")
+            folder = self._cat_dir(cat)
+            if not cid or not folder.is_dir():
+                continue
+            state = sources.get(cid) or {}
+            files = self.scan_category_files(folder, skip_store=True)
+            current = {f["path"]: f for f in files}
+            out["categories"].append({"category_id": cid,
+                                      "name": cat.get("name"),
+                                      "folder": folder.name,
+                                      "files": len(files)})
+            for f in files:
+                old = state.get(f["path"])
+                h = _file_sha256(f["path"]) if compute_hash else ""
+                count = len(_values_from_fragment_file(f["path"]))
+                base_info = {"category_id": cid,
+                             "category_name": cat.get("name"),
+                             "folder": folder.name,
+                             "path": f["path"], "rel": f["rel"],
+                             "name": f["name"], "size": f["size"],
+                             "mtime": f["mtime"], "hash": h,
+                             "count": count}
+                if old is None:
+                    renamed_from = None
+                    if h:
+                        for op, oi in state.items():
+                            if op in current or oi.get("removed"):
+                                continue
+                            if oi.get("hash") == h:
+                                renamed_from = (op, oi)
+                                break
+                    if renamed_from:
+                        info = dict(base_info)
+                        info["event"] = "renamed_file"
+                        info["action"] = "rename_file"
+                        info["old_path"] = renamed_from[0]
+                        info["old_rel"] = renamed_from[1].get("rel")
+                        info["label"] = "Файл фрагментов переименован"
+                        out["renamed_files"].append(info)
+                    elif count > 0:
+                        info = dict(base_info)
+                        info["event"] = "new_file"
+                        info["action"] = "import_file"
+                        info["label"] = "Новый файл фрагментов"
+                        out["new_files"].append(info)
+                else:
+                    changed = (old.get("mtime") != f["mtime"]
+                               or old.get("size") != f["size"]
+                               or bool(h and old.get("hash")
+                                       and old.get("hash") != h))
+                    if changed:
+                        info = dict(base_info)
+                        info["event"] = "changed_file"
+                        info["action"] = "reimport_file"
+                        info["label"] = "Файл фрагментов изменён"
+                        info["old_size"] = old.get("size")
+                        info["old_hash"] = old.get("hash")
+                        out["changed_files"].append(info)
+            renamed_old = {r.get("old_path") for r in out["renamed_files"]}
+            for op, oi in state.items():
+                if op in current or oi.get("removed") or op in renamed_old:
+                    continue
+                out["removed_files"].append({
+                    "category_id": cid, "category_name": cat.get("name"),
+                    "folder": folder.name, "path": op,
+                    "rel": oi.get("rel"), "name": oi.get("name"),
+                    "event": "removed_file", "action": "mark_removed",
+                    "label": "Файл фрагментов удалён"})
+        return out
+
+    def _import_from_fragment_file(self, cat_id, path, rel):
+        """Импорт значений из файла в категорию (дубликаты пропускаются).
+        Сохраняет source_file (относительный путь) и source_type."""
+        values = _values_from_fragment_file(path)
+        added = 0
+        for val in values:
+            rec = self.add_fragment(cat_id, val, source="file:%s" % rel,
+                                    source_file=rel,
+                                    source_type="external_file")
+            if rec is not None:
+                added += 1
+        return {"added": added, "total": len(values)}
+
+    def apply_fragment_file_events(self, events=None, selected=None,
+                                   name_for=None, create_categories=True):
+        """Применить события файлов фрагментов (только после подтверждения).
+        selected — набор ключей (path файла или папка новой категории),
+        None — применить все. name_for(folder) → имя новой категории.
+        Кэш обновляется только для затронутых категорий (без полной
+        переиндексации вхождений)."""
+        res = {"status": "ok", "applied": [], "errors": [], "warnings": [],
+               "imported": 0, "created": []}
+        ev = events if events is not None else self.detect_fragment_file_events()
+        sel = None if selected is None else set(str(s) for s in selected)
+
+        def _want(key):
+            return sel is None or str(key) in sel
+
+        if create_categories:
+            for item in ev.get("new_categories") or []:
+                if not (_want(item.get("folder")) or _want(item.get("path"))):
+                    continue
+                try:
+                    nm = None
+                    if callable(name_for):
+                        nm = name_for(item.get("folder"))
+                    r = self.create_category_from_directory(
+                        item["path"], preview=False, name=nm)
+                    if r.get("status") == "ok":
+                        res["created"].append({"category_id": r["category_id"],
+                                               "name": r.get("new_name"),
+                                               "folder": item.get("folder")})
+                        res["applied"].append({
+                            "action": "create_category",
+                            "folder": item.get("folder"),
+                            "category_id": r["category_id"],
+                            "name": r.get("new_name"),
+                            "added": r.get("added", 0)})
+                    else:
+                        res["errors"].extend(r.get("errors") or [])
+                except Exception as exc:
+                    res["errors"].append("%s: %s" % (item.get("folder"), exc))
+        for kind in ("new_files", "changed_files", "renamed_files"):
+            for info in ev.get(kind) or []:
+                if not _want(info.get("path")):
+                    continue
+                cid = info.get("category_id")
+                cat = self.get_category(cid)
+                if cat is None:
+                    res["warnings"].append("категория не найдена: %s" % cid)
+                    continue
+                try:
+                    imp = self._import_from_fragment_file(
+                        cid, info["path"], info.get("rel") or info.get("name"))
+                    res["imported"] += imp["added"]
+                    if kind == "renamed_files" and info.get("old_path"):
+                        cats = self.fragment_sources()
+                        st = cats.get(cid) or {}
+                        st.pop(info["old_path"], None)
+                        cats[cid] = st
+                        self._save_fragment_sources(cats)
+                    self._set_fragment_source(cid, info["path"], {
+                        "path": info["path"], "rel": info.get("rel"),
+                        "name": info.get("name"), "size": info.get("size"),
+                        "mtime": info.get("mtime"), "hash": info.get("hash"),
+                        "category_id": cid, "imported_at": now_iso(),
+                        "imported": imp["added"], "total": imp["total"],
+                        "removed": False})
+                    res["applied"].append({"action": info.get("action"),
+                                           "category_id": cid,
+                                           "path": info["path"],
+                                           "event": info.get("event"),
+                                           "added": imp["added"]})
+                    self.invalidate(cid)
+                except Exception as exc:
+                    res["errors"].append("%s: %s" % (info.get("path"), exc))
+        for info in ev.get("removed_files") or []:
+            if not _want(info.get("path")):
+                continue
+            cid = info.get("category_id")
+            try:
+                cats = self.fragment_sources()
+                st = cats.get(cid) or {}
+                rec = st.get(info["path"])
+                if rec is not None:
+                    rec = dict(rec)
+                    rec["removed"] = True
+                    rec["removed_at"] = now_iso()
+                    st[info["path"]] = rec
+                    cats[cid] = st
+                    self._save_fragment_sources(cats)
+                res["applied"].append({"action": "mark_removed",
+                                       "category_id": cid,
+                                       "path": info["path"],
+                                       "event": "removed_file"})
+            except Exception as exc:
+                res["errors"].append("%s: %s" % (info.get("path"), exc))
+        if res["errors"]:
+            res["status"] = "error"
+        return res
+
     def scan_category_directories(self):
-        """Список папок категорий с метаданными, файлами и счётчиком
-        фрагментов (только чтение)."""
+        """Список папок категорий с метаданными и файлами фрагментов
+        (только чтение). Папки cat-... — допустимые папки категорий;
+        отсутствие category.json или .category_id не игнорируется."""
         out = []
         if not self.cats_dir.exists():
             return out
         for p in sorted(self.cats_dir.iterdir()):
-            if not p.is_dir():
+            if not p.is_dir() or p.name.startswith("."):
                 continue
             cj = p / CATEGORY_META_FILE
             meta = _read_json(cj, {}) if cj.exists() else {}
             if not isinstance(meta, dict):
                 meta = {}
             cid = self._read_category_id_file(p) or meta.get("id")
-            files, frags, unknown = [], 0, []
+            fd = self.scan_category_files(p)
+            files = [x["rel"] for x in fd]
+            unknown = []
             for f in sorted(p.iterdir()):
-                if f.is_dir():
-                    files.append(f.name + "/")
-                    continue
-                files.append(f.name)
-                if f.name in (CATEGORY_META_FILE, CATEGORY_ID_FILE):
-                    continue
-                if f.name == "phrases.jsonl":
-                    frags += self._count_lines(f)
-                elif f.name == "phrases.txt":
-                    if not (p / "phrases.jsonl").exists():
-                        frags += self._count_lines(f)
-                elif f.suffix.lower() in (".txt", ".csv", ".jsonl", ".json"):
-                    frags += self._count_lines(f)
-                else:
+                if f.is_file() and not is_fragment_file_name(f.name) \
+                        and f.name not in (CATEGORY_META_FILE,
+                                           CATEGORY_ID_FILE) \
+                        and not f.name.startswith("."):
                     unknown.append(f.name)
+            frags = sum(len(_values_from_fragment_file(x["path"])) for x in fd)
             out.append({"folder": p.name, "path": str(p), "category_id": cid,
                         "has_meta": cj.exists(),
+                        "has_id_file": (p / CATEGORY_ID_FILE).exists(),
+                        "slug": p.name,
+                        "suggested_name": suggest_category_name(p.name),
                         "name": meta.get("name"),
                         "folder_name": meta.get("folder_name"),
                         "files": files, "unknown": unknown,
-                        "fragments": frags,
-                        "recognized": bool(cj.exists() and cid)})
+                        "fragment_files": fd, "fragments": frags,
+                        "recognized": bool(cj.exists() or cid)})
         return out
 
     @staticmethod
@@ -1079,15 +1459,17 @@ class MarkerBase:
             })
         return out
 
-    def detect_new_category_directories(self):
+    def detect_new_category_directories(self, count=True):
         """Папки в categories/, не являющиеся известными категориями
-        (нет category.json / неизвестный ID)."""
+        (нет category.json / неизвестный ID). Папки cat-... — допустимые
+        папки категорий; отсутствие .category_id не мешает. count=False —
+        лёгкий скан без чтения файлов."""
         idx = self._cats_index()
         out = []
         if not self.cats_dir.exists():
             return out
         for p in sorted(self.cats_dir.iterdir()):
-            if not p.is_dir():
+            if not p.is_dir() or p.name.startswith("."):
                 continue
             cj = p / CATEGORY_META_FILE
             meta = _read_json(cj, {}) if cj.exists() else {}
@@ -1099,22 +1481,30 @@ class MarkerBase:
             known = self.get_category(cid) if cid else None
             if cid and (cid in idx or (known and not known.get("unrecognized"))):
                 continue
-            files, frags, unknown = [], 0, []
+            files, unknown, frags = [], [], 0
+            if count:
+                fd = self.scan_category_files(p)
+                files = [x["rel"] for x in fd]
+                frags = sum(len(_values_from_fragment_file(x["path"]))
+                            for x in fd)
+            else:
+                for f in sorted(p.iterdir()):
+                    if f.is_dir():
+                        files.append(f.name + "/")
+                    elif is_fragment_file_name(f.name):
+                        files.append(f.name)
             for f in sorted(p.iterdir()):
-                if f.is_dir():
-                    files.append(f.name + "/")
-                    continue
-                files.append(f.name)
-                if f.name in (CATEGORY_META_FILE, CATEGORY_ID_FILE):
-                    continue
-                if f.suffix.lower() in (".txt", ".csv", ".jsonl", ".json"):
-                    frags += self._count_lines(f)
-                else:
+                if f.is_file() and not is_fragment_file_name(f.name) \
+                        and f.name not in (CATEGORY_META_FILE,
+                                           CATEGORY_ID_FILE) \
+                        and not f.name.startswith("."):
                     unknown.append(f.name)
             out.append({"folder": p.name, "path": str(p), "category_id": cid,
-                        "has_meta": False, "name": p.name,
+                        "has_meta": False, "slug": p.name,
+                        "suggested_name": suggest_category_name(p.name),
+                        "name": p.name,
                         "files": files, "unknown": unknown,
-                        "fragments": frags,
+                        "fragments": frags if count else None,
                         "action": "create", "status": "preview"})
         return out
 
@@ -1395,67 +1785,31 @@ class MarkerBase:
         return res
 
     def _category_dir_values(self, folder):
-        """Значения фрагментов из файлов папки категории (без метаданных и
-        служебных файлов). Возвращает [(value, file_name)]."""
-        folder = Path(folder)
+        """Значения фрагментов из файлов папки категории (корень, phrases/,
+        одна вложенная папка; служебные файлы пропускаются).
+        Возвращает [(value, rel_path)]."""
         out = []
-        skip = {CATEGORY_META_FILE, CATEGORY_ID_FILE}
-        files = [f for f in sorted(folder.iterdir())
-                 if f.is_file() and f.name not in skip
-                 and f.suffix.lower() in (".txt", ".jsonl", ".json", ".csv")]
-        for f in files:
-            ext = f.suffix.lower()
-            try:
-                if ext == ".jsonl":
-                    for line in f.read_text(encoding="utf-8-sig",
-                                            errors="replace").splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            rec = json.loads(line)
-                        except Exception:
-                            continue
-                        if isinstance(rec, dict):
-                            val = rec.get("text") or rec.get("fragment") or \
-                                rec.get("phrase") or rec.get("value")
-                        else:
-                            val = rec if isinstance(rec, str) else None
-                        if val and str(val).strip():
-                            out.append((str(val).strip(), f.name))
-                elif ext == ".json":
-                    data = _read_json(f, [])
-                    if isinstance(data, dict):
-                        data = data.get("fragments") or data.get("phrases") or []
-                    for item in (data or []):
-                        if isinstance(item, str) and item.strip():
-                            out.append((item.strip(), f.name))
-                        elif isinstance(item, dict) and item.get("text"):
-                            out.append((str(item["text"]).strip(), f.name))
-                elif ext == ".csv":
-                    with f.open(encoding="utf-8-sig", newline="") as fh:
-                        for row in csv.reader(fh):
-                            if row and row[0].strip():
-                                out.append((row[0].strip(), f.name))
-                else:
-                    for line in f.read_text(encoding="utf-8-sig",
-                                            errors="replace").splitlines():
-                        if line.strip():
-                            out.append((line.strip(), f.name))
-            except Exception:
-                continue
+        for x in self.scan_category_files(folder):
+            for val in _values_from_fragment_file(x["path"]):
+                out.append((val, x["rel"]))
         return out
 
     def create_category_from_directory(self, path, preview=True, color=None,
                                        polarity=None, name=None, cat_id=None):
         """Создать категорию из папки на диске. preview=True — только
-        посчитать (ничего не создаётся без подтверждения)."""
+        посчитать (ничего не создаётся без подтверждения). Имя папки
+        (в т.ч. cat-...) — техническое имя/slug; отображаемое имя берётся из
+        category.json, от пользователя или безопасный fallback."""
         p = Path(path)
         res = {"status": "preview" if preview else "ok", "action": "create",
                "category_id": cat_id, "old_name": "", "new_name": name or "",
+               "slug": p.name, "folder": p.name,
+               "suggested_name": suggest_category_name(p.name),
+               "has_meta_name": False,
                "old_path": "", "new_path": str(p), "path": str(p),
                "fragments": 0, "unique": 0, "duplicates": 0, "files": [],
-               "unknown": [], "color": color, "polarity": polarity or "neutral",
+               "fragment_files": [], "unknown": [], "color": color,
+               "polarity": polarity or "neutral",
                "warnings": [], "errors": []}
         if not p.is_dir():
             res["status"] = "error"
@@ -1470,28 +1824,32 @@ class MarkerBase:
             res["status"] = "error"
             res["errors"].append("категория %s уже существует" % cid)
             return res
-        disp = str(name or meta.get("name") or p.name).strip() or p.name
+        disp = str(name or meta.get("name")
+                   or suggest_category_name(p.name)).strip() or p.name
+        res["has_meta_name"] = bool(meta.get("name"))
         res["new_name"] = disp
         res["category_id"] = cid or new_id("cat")
         res["color"] = color or meta.get("color") or self._next_category_color()
         res["polarity"] = polarity or meta.get("polarity") or "neutral"
-        files = []
+        fd = self.scan_category_files(p)
+        res["fragment_files"] = [x["rel"] for x in fd]
+        res["files"] = [x["rel"] for x in fd]
+        unknown = []
         for f in sorted(p.iterdir()):
-            if f.is_dir():
-                continue
-            if f.name in (CATEGORY_META_FILE, CATEGORY_ID_FILE):
-                continue
-            files.append(f)
-        res["files"] = [f.name for f in files]
-        res["unknown"] = [f.name for f in files
-                          if f.suffix.lower() not in (".txt", ".jsonl",
-                                                      ".json", ".csv")]
-        for u in res["unknown"]:
+            if f.is_file() and not is_fragment_file_name(f.name) \
+                    and f.name not in (CATEGORY_META_FILE, CATEGORY_ID_FILE) \
+                    and not f.name.startswith("."):
+                unknown.append(f.name)
+        res["unknown"] = unknown
+        for u in unknown:
             res["warnings"].append("неизвестный файл (не импортирован): %s" % u)
-        values = self._category_dir_values(p)
+        values = []
+        for x in fd:
+            for val in _values_from_fragment_file(x["path"]):
+                values.append((val, x["rel"]))
         res["fragments"] = len(values)
         seen, uniq = set(), []
-        for val, fname in values:
+        for val, rel in values:
             norm = normalize_fragment(val)
             if not norm:
                 continue
@@ -1499,7 +1857,7 @@ class MarkerBase:
                 res["duplicates"] += 1
                 continue
             seen.add(norm)
-            uniq.append((val, fname))
+            uniq.append((val, rel))
         res["unique"] = len(uniq)
         if preview:
             res["status"] = "preview"
@@ -1510,8 +1868,9 @@ class MarkerBase:
         now = now_iso()
         cat = {"id": res["category_id"], "category_id": res["category_id"],
                "name": disp, "folder_name": p.name,
-               "slug": slugify(disp), "color": res["color"],
-               "polarity": res["polarity"], "weight": float(meta.get("weight") or 1.0),
+               "slug": p.name, "color": res["color"],
+               "polarity": res["polarity"],
+               "weight": float(meta.get("weight") or 1.0),
                "description": meta.get("description") or "",
                "active": True, "archived": bool(meta.get("archived", False)),
                "name_revision": int(meta.get("name_revision") or 1),
@@ -1519,26 +1878,34 @@ class MarkerBase:
                "updated_at": now, "_dir": str(p)}
         self._write_category(cat)
         added = 0
-        for val, fname in uniq:
+        for val, rel in uniq:
             rec = self.add_fragment(cat["id"], val,
-                                    source="file:%s" % fname,
-                                    source_file=fname)
+                                    source="file:%s" % rel,
+                                    source_file=rel,
+                                    source_type="external_file")
             if rec is not None:
-                rec["source_type"] = "external_file"
                 added += 1
-        # фиксируем source_type в phrases.jsonl
-        try:
-            frags = self.fragments(cat["id"])
-            for f in frags:
-                if not f.get("source_type"):
-                    f["source_type"] = "external_file"
-            self._save_fragments(self.get_category(cat["id"]), frags)
-        except Exception:
-            pass
+        # состояние источников: путь, mtime, размер, hash (собственные файлы
+        # хранения категории не считаются источниками)
+        cats_state = self.fragment_sources()
+        st = {}
+        for x in fd:
+            if x["depth"] == 0 and x["name"].lower() in ("phrases.jsonl",
+                                                         "phrases.txt"):
+                continue
+            st[x["path"]] = {"path": x["path"], "rel": x["rel"],
+                             "name": x["name"], "size": x["size"],
+                             "mtime": x["mtime"],
+                             "hash": _file_sha256(x["path"]),
+                             "category_id": cat["id"],
+                             "imported_at": now, "removed": False}
+        cats_state[cat["id"]] = st
+        self._save_fragment_sources(cats_state)
         (p / "phrases.jsonl").touch(exist_ok=True)
+        frags_now = self.fragments(cat["id"])
         (p / "phrases.txt").write_text(
-            "\n".join(f.get("text", "") for f in self.fragments(cat["id"]))
-            + ("\n" if self.fragments(cat["id"]) else ""), encoding="utf-8")
+            "\n".join(f.get("text", "") for f in frags_now)
+            + ("\n" if frags_now else ""), encoding="utf-8")
         self._write_category(cat)
         # убираем из реестра случайную запись «нераспознанной папки»
         try:
@@ -1551,7 +1918,7 @@ class MarkerBase:
         self._append_cat_journal({"category_id": cat["id"], "old_name": "",
                                   "new_name": disp, "old_folder": "",
                                   "new_folder": p.name, "source": "directory"})
-        self.invalidate()
+        self.invalidate(cat["id"])
         res["added"] = added
         res["status"] = "ok"
         return res
@@ -1726,7 +2093,8 @@ class MarkerBase:
         perf.note("disk_reads", 2)
 
     def add_fragment(self, cat_id, text, kind=None, source="manual",
-                     note="", aliases=None, force=False, source_file=None):
+                     note="", aliases=None, force=False, source_file=None,
+                     source_type=None):
         """Добавить фрагмент. Дедупликация по (category_id, normalized) —
         при совпадении существующий НЕ меняется (если не force)."""
         text = str(text or "").strip()
@@ -1755,6 +2123,7 @@ class MarkerBase:
                "aliases": [str(a).strip() for a in (aliases or []) if str(a).strip()],
                "source": source,
                "source_file": src_file,
+               "source_type": source_type or ("external_file" if src_file else "manual"),
                "note": note or "",
                "active": True,
                "created_at": now_iso(),

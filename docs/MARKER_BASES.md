@@ -318,3 +318,45 @@ API `MarkerBase`:
 папки не удаляет категорию; одинаковый фрагмент в разных категориях — не
 дубликат; переименование сохраняет фрагменты, отчёты, polarity, цвет, вес и
 рифмовочные группы.
+
+## Файлы фрагментов категории (задача 17.1)
+
+Структура папки категории (допустимы оба варианта имён — `cat-moveton` и
+человекочитаемое имя):
+
+```
+categories/<folder>/
+    category.json        служебный (не фрагмент)
+    .category_id         служебный (не фрагмент)
+    phrases.jsonl        хранилище категории (не источник)
+    phrases.txt          читаемая копия хранилища
+    *.txt / *.csv / *.tsv / *.json / *.jsonl          — файлы фрагментов
+    phrases/...          подпапка с файлами фрагментов
+    <вложенная папка>/... один уровень вложенности
+```
+
+API `MarkerBase`:
+
+- `is_fragment_file_name(name)` — допустимый файл фрагментов (служебные
+  `category.json`, `.category_id`, `*.bak`, `*.tmp`, скрытые и профили —
+  False);
+- `suggest_category_name(folder)` — fallback имени: `cat-moveton` → «Moveton»;
+- `scan_category_files(folder, skip_store=False)` — список файлов фрагментов
+  (путь, относительный путь, размер, mtime);
+- `scan_category_directories()` — папки категорий с файлами и счётчиками
+  (папки `cat-…` допустимы, отсутствие `category.json`/`.category_id` не
+  игнорируется);
+- `detect_new_category_directories(count=True)` — новые папки (slug = имя
+  папки, `suggested_name` — fallback);
+- `light_scan_metadata()` — лёгкий scan только метаданных;
+- `detect_fragment_file_events()` — события: новая категория, новый файл,
+  изменённый, удалённый, переименованный файл;
+- `apply_fragment_file_events(events, selected, name_for)` — применение
+  после подтверждения (дубликаты пропускаются, `source_file` и
+  `source_type` сохраняются, кэш обновляется точечно);
+- `fragment_sources()` / `fragment_sources_file` — состояние источников
+  (`fragment_sources.json`: путь, mtime, размер, hash, `removed`).
+
+Правила: файлы не импортируются автоматически; удаление файла не удаляет
+фрагменты; собственные `phrases.jsonl`/`phrases.txt` категории источниками
+не считаются.

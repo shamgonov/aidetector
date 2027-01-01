@@ -976,3 +976,47 @@ marker_base.py pdf_export.py` — без ошибок; `python audit_marker_tool
 - `python audit_marker_tool.py` — «ИТОГ: ОШИБОК НЕТ»;
 - `python test_marker_tool_logic.py` — PASSED=1360 FAILED=0;
 - ручная проверка сценариев §25 выполнена по коду/тестам (см. отчёт).
+
+## 2027-01-01 — Обнаружение категорий и файлов фрагментов в реальной структуре (17.1)
+
+Проблема: категории в реальной структуре лежат в папках с именами `cat-…`,
+внутри могут быть `phrases.txt`, `fragments.txt`, `phrases/phrases.txt`,
+`phrases/fragments.csv`, `phrases/data.jsonl`; отсутствие `category.json`
+или `.category_id` приводило к игнорированию папки, файлы в `phrases/` и
+вложенных папках не находились, не было событий «новый/изменённый/удалённый/
+переименованный файл».
+
+Исправление:
+
+- `scan_category_directories()` и `detect_new_category_directories()`
+  переписаны: папки `cat-…` — допустимые папки категорий; отсутствие
+  `category.json` → preview новой категории; отсутствие `.category_id` не
+  мешает; имя папки — slug, отображаемое имя — fallback
+  (`suggest_category_name`: `cat-moveton` → «Moveton»);
+- `scan_category_files(folder)`: корень папки, `phrases/` и одна вложенная
+  папка; форматы `*.txt`, `*.csv`, `*.tsv`, `*.json`, `*.jsonl`; служебные
+  `category.json`, `.category_id`, `*.bak`, `*.tmp`, скрытые и профили
+  пропускаются (`is_fragment_file_name`);
+- `detect_fragment_file_events()`: новая категория, новый файл, изменённый,
+  удалённый, переименованный файл; сравнение источника по абсолютному пути,
+  mtime, размеру и SHA-256 (`fragment_sources.json`);
+- `apply_fragment_file_events()`: применение только после подтверждения;
+  категория добавляется в левую панель, цвет назначается автоматически,
+  фрагменты импортируются без дубликатов, сохраняются `source_file`
+  (относительный путь) и `source_type=external_file`, кэш обновляется
+  точечно (без полной переиндексации); удаление файла не удаляет фрагменты;
+- `light_scan_metadata()` — лёгкий scan метаданных при открытии вкладки
+  «База» (без чтения файлов и hash);
+- UI: кнопка «Сканировать файлы фрагментов», окно предпросмотра событий с
+  «Обновить предпросмотр» / «Применить» / «Отмена»; имя новой категории
+  запрашивается с fallback; «Категория из папки…» использует fallback имени;
+- `add_fragment(..., source_type=...)` — тип источника сохраняется в
+  фрагменте;
+- тесты: `test_task171_fragment_files` (A–M) и `gui_task171_fragment_files`.
+
+Проверки:
+
+- `python -m py_compile marker_tool.py convert_dataset_to_txt.py marker_base.py
+  pdf_export.py` — без ошибок;
+- `python audit_marker_tool.py` — «ИТОГ: ОШИБОК НЕТ»;
+- `python test_marker_tool_logic.py` — PASSED=1430 FAILED=0.
