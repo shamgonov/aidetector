@@ -1,5 +1,64 @@
 # Журнал фиксов
 
+## 2027-01-01 — Задача 13.1: мультикатегории, отчёты, рецензент, PDF и смайлики
+
+### Что сделано
+
+- **Мультикатегорийность в базе.** `marker_base.py`: `fragment_categories(base,
+  text)` → все категории фрагмента; `fragment_record(base, frag, start, end)` →
+  `{text, fragment_id, category_ids, categories: [{id, name}], start, end}`;
+  `fragment_duplicate_check(base, cat_id, text)` → `{duplicate, fragment,
+  other_categories}`. Дубликат — только одинаковый `normalized` внутри одной
+  категории; одинаковый фрагмент в разных категориях дубликатом не считается и
+  автоматически не удаляется. Связи — по `category_id`.
+- **Импорт фрагментов.** `import_fragment_summary(plan, cat_name)` — сводка
+  «Новых фрагментов / Уже существующих в категории «X» / Совпадений с другими
+  категориями / Дубликатов внутри файла / Пустых значений» и пояснение
+  ««неон» также есть в категории «ИИ-маркер». Это не считается дубликатом.».
+- **Отчёт: все категории фрагмента.** `review_facts` получил ключ `fragments`
+  (структура фрагмента: текст, `category_ids`, имена, позиции, источник метки,
+  число повторов); мультикатегорийная цитата подписывается «— Клише,
+  ИИ-маркер», повтор — «— тот же фрагмент: …»; в HTML — строка «Категории: …».
+  В `mark_spans` добавлены `category_ids` и `source`.
+- **Статичная подпись.** `DEFAULT_CRAFTED_BY = "crafted by ПараТел"`;
+  `brand_signature` всегда возвращает статичную часть; подпись всегда последняя
+  строка в «Рецензии», «Для соцсетей», «Списке меток», футере HTML и в PDF; поле
+  «crafted by» в настройках — статичная метка, не редактируется.
+- **Информация о рецензенте.** Поле `reviewer_info` (многострочное, в
+  настройках) + положение `reviewer_info_pos` (сверху / снизу, по умолчанию
+  снизу перед crafted by); не влияет на вердикт и не заменяет crafted by;
+  tooltip «Этот текст будет отображаться в экспортируемой рецензии.».
+- **Вид отчёта.** «Компактный / Расширенный» (`report_view`): компактный —
+  счётчики, краткий вердикт, список категорий, краткое основание (без цитат,
+  описаний и текста с пометками); расширенный — всё. Подсказка «Компактный —
+  короткий обзор. Расширенный — полный отчёт со всеми деталями.».
+- **Tooltip во всех окнах отчётов** (диалог экспорта, вкладка «Отчёты»):
+  `dlg.tooltip_widgets`, тексты в `widget._tooltip_text`.
+- **PDF.** Новый модуль `pdf_export.py` (без внешних зависимостей): `build_pdf`,
+  `extract_pdf_text`, `pdf_backend_info`, `find_cyrillic_font`, TrueType-шрифт
+  (Identity-H + ToUnicode CMap), A4, поля 18 мм, перенос по словам, много
+  страниц, кириллица, `crafted by ПараТел`. Кнопка «Экспорт PDF» в диалоге
+  экспорта и во вкладке «Отчёты»; при недоступном бэкенде — понятное сообщение
+  и HTML как альтернатива.
+- **Смайлики соцсетей.** `SOCIAL_EMOJI`, стили `EMOJI_STYLE_MINIMAL / STANDARD /
+  EXPRESSIVE / NONE`, настройки `social_emoji` (по умолчанию вкл) и
+  `social_emoji_style` (по умолчанию Стандартный); влияют только на «Для
+  соцсетей».
+- **Тесты A–S** (`test_task13_reports`, `gui_task13_reports`): 967 PASSED,
+  0 FAILED. Обновлены три старых теста бренд-подписи под новое поведение
+  (crafted by ПараТел присутствует всегда).
+- **Документация:** `docs/FAQ.md` (раздел 15), `docs/MARKER_BASES.md`,
+  `docs/IMPORT_EXPORT.md`, `docs/SEARCH_AND_STATISTICS.md`,
+  `docs/TROUBLESHOOTING.md`, `AGENTS.md`, схема
+  `docs/diagrams/multicategory-and-reports.svg`.
+
+### Проверки
+
+- `python -m py_compile marker_tool.py convert_dataset_to_txt.py marker_base.py
+  pdf_export.py` — OK.
+- `python audit_marker_tool.py` — 0 ошибок.
+- `python test_marker_tool_logic.py` — PASSED=967, FAILED=0.
+
 ## 2027-01-01 — Baseline синхронизации и обнаружение удалений
 
 ### Что сделано

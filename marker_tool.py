@@ -37,6 +37,10 @@ except Exception:
     _TRAY_OK = False
 
 import marker_base as mb  # база маркеров, датасеты, индекс вхождений (чистая логика)
+try:  # PDF-экспорт отчётов (собственный генератор, без внешних зависимостей)
+    import pdf_export as _pdf
+except Exception:  # noqa: BLE001 — без PDF станок работает, кнопка даст сообщение
+    _pdf = None
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -612,19 +616,95 @@ TEXT_VERDICT_COLORS = {
 SCORE_MIN_WORDS = 20  # меньше — формула оценки не осмысленна, оценку не выводим
 
 # Бренд-подпись: самая последняя строка всех выгрузок и панели.
-# brand_line — основная часть (пусто → подписи нет), crafted_by — вторая часть.
+# brand_line — основная часть (пусто → остаётся только статичная подпись),
+# crafted_by — СТАТИЧНАЯ вторая часть (задача 13.1): «crafted by ПараТел».
+# Подпись нельзя изменить настройками, заменить данными рецензента или
+# удалить очисткой полей.
 DEFAULT_BRAND_LINE = 'Рецензия создана в "SLOPOBLUD"'
-DEFAULT_CRAFTED_BY = "ПараТел"
+DEFAULT_CRAFTED_BY = "crafted by ПараТел"
 
 
 def brand_signature(brand_line, crafted_by=""):
-    """Итоговая строка бренд-подписи. Пустой brand_line → пустая строка
-    (подпись не выводится нигде)."""
+    """Итоговая строка бренд-подписи.
+
+    «crafted by ПараТел» — статичная часть: присутствует ВСЕГДА, не зависит
+    от автора, рецензента, датасета, категории и настроек. Аргумент
+    crafted_by оставлен для обратной совместимости вызовов и игнорируется.
+    Пустой brand_line → выводится только статичная подпись."""
     bl = (brand_line or "").strip()
     if not bl:
+        return DEFAULT_CRAFTED_BY
+    return "%s · %s" % (bl, DEFAULT_CRAFTED_BY)
+
+
+# --- Смайлики для версии «Для соцсетей» (задача 13.1) ----------------------
+# Встроенный набор Unicode-эмодзи: интернет и внешние зависимости не нужны.
+SOCIAL_EMOJI = {
+    "music": ["🎼", "🎵", "🎶", "🎤"],
+    "positive": ["✅", "👍", "✨", "🌟"],
+    "warning": ["⚠️", "🔍", "❗"],
+    "analysis": ["📋", "🔍", "💭", "📝"],
+    "ai": ["🤖", "🧠"],
+    "human": ["👤", "✍️"],
+    "comment": ["💬"],
+    "result": ["⚖️", "📊"],
+    "markers": ["🔴", "🔍"],
+}
+EMOJI_STYLE_MINIMAL = "минимальный"
+EMOJI_STYLE_STANDARD = "стандартный"
+EMOJI_STYLE_EXPRESSIVE = "выразительный"
+EMOJI_STYLE_NONE = "без смайликов"
+EMOJI_STYLES = (EMOJI_STYLE_MINIMAL, EMOJI_STYLE_STANDARD,
+                EMOJI_STYLE_EXPRESSIVE, EMOJI_STYLE_NONE)
+
+
+def social_emoji(key, style=EMOJI_STYLE_STANDARD, index=0):
+    """Эмодзи блока для версии «Для соцсетей».
+
+    style: минимальный (только 🎼/⚖️) / стандартный (первый эмодзи блока) /
+    выразительный (два эмодзи) / без смайликов (пусто)."""
+    st = str(style or EMOJI_STYLE_STANDARD).strip().lower()
+    if st == EMOJI_STYLE_NONE:
         return ""
-    cb = (crafted_by or "").strip()
-    return ("%s · crafted by %s" % (bl, cb)) if cb else bl
+    seq = SOCIAL_EMOJI.get(key) or []
+    if not seq:
+        return ""
+    if st == EMOJI_STYLE_MINIMAL:
+        if key not in ("music", "result", "comment"):
+            return ""
+        return seq[0]
+    if st == EMOJI_STYLE_EXPRESSIVE:
+        return "".join(seq[:2])
+    try:
+        return seq[index % len(seq)]
+    except Exception:
+        return seq[0]
+
+
+# --- Вид отчёта (задача 13.1): компактный / расширенный -------------------
+REVIEW_VIEW_COMPACT = "compact"
+REVIEW_VIEW_EXTENDED = "extended"
+REVIEW_VIEWS = (REVIEW_VIEW_COMPACT, REVIEW_VIEW_EXTENDED)
+REVIEW_VIEW_LABELS = {REVIEW_VIEW_COMPACT: "Компактный",
+                      REVIEW_VIEW_EXTENDED: "Расширенный"}
+REVIEW_VIEW_HINT = ("Компактный — короткий обзор.\n"
+                    "Расширенный — полный отчёт со всеми деталями.")
+REVIEW_VIEW_TOOLTIPS = {
+    REVIEW_VIEW_COMPACT: ("Компактный режим — краткое представление отчёта.\n"
+                          "Основные счётчики, краткий вердикт, список категорий "
+                          "и краткое основание, без длинных цитат и текста с "
+                          "пометками."),
+    REVIEW_VIEW_EXTENDED: ("Расширенный режим — полный отчёт со всеми деталями.\n"
+                           "Цитаты, мультикатегорийность, текст с пометками, "
+                           "комментарий рецензента, дата и подпись."),
+}
+
+# Положение информации о рецензенте (задача 13.1).
+REVIEWER_INFO_TOP = "top"
+REVIEWER_INFO_BOTTOM = "bottom"
+REVIEWER_INFO_POSITIONS = (REVIEWER_INFO_TOP, REVIEWER_INFO_BOTTOM)
+REVIEWER_INFO_LABELS = {REVIEWER_INFO_TOP: "Сверху рецензии",
+                        REVIEWER_INFO_BOTTOM: "Снизу рецензии"}
 
 
 def mix_hex(color_a, color_b, t):
@@ -1050,18 +1130,25 @@ def ranges_to_marks(ranges, words, spans):
     return out
 
 
-def review_facts(text, words, marks, pairs, cats):
+def review_facts(text, words, marks, pairs, cats, meta=None):
     """Факты для рецензии — только вычислимые из данных величины.
 
     chars, lines, words — объём; uniq, lex_ratio — уникальные словоформы;
     repeats — [(строка, сколько раз)] для строк, встречающихся > 1 раза;
     repeat_lines / repeat_max — сколько строк повторяются и максимум повторов;
-    cats — отмеченные категории: [{name, count, color, desc, quotes,
+    cats — отмеченные категории: [{id, name, count, color, desc, quotes,
     quote_items, idxs}]; quote_items — [{"text", "start", "end", "word"}]:
     цитата и офсеты размеченного слова внутри неё (для подсветки фрагмента);
+    fragments — структура фрагментов отчёта (задача 13.1): [{text, start,
+    end, category_ids, category_names, categories, source, multi,
+    repeat_count}] — все категории фрагмента (мультикатегорийность),
+    источник метки (manual/auto) и число повторов текста;
     unmarked — имена категорий без меток;
     marks_total, pairs_total — всего меток и пар;
     text_norm — текст со схлопнутыми пробелами (все цитаты проверены на вхождение).
+
+    meta — необязательный mark_meta станка (источник метки по слову и
+    категории); без него источник считается ручным.
     """
     text = text or ""
     text_norm = _norm_ws(text)
@@ -1144,6 +1231,7 @@ def review_facts(text, words, marks, pairs, cats):
                 desc = cat[key].strip()
                 break
         cat_items.append({
+            "id": cat.get("id") or "",
             "name": cat.get("name", "?"),
             # count — количество ЛОГИЧЕСКИХ ФРАГМЕНТОВ категории (не слов)
             "count": len(cat_groups),
@@ -1154,6 +1242,38 @@ def review_facts(text, words, marks, pairs, cats):
             "quote_items": quote_items,
             "idxs": idxs,
         })
+    # Структура фрагментов отчёта (задача 13.1): один и тот же фрагмент
+    # может относиться к НЕСКОЛЬКИМ категориям — сохраняем все category_ids,
+    # имена категорий, позиции, источник метки и число повторов.
+    fragments = []
+    frag_counts = {}
+    for seg in segments:
+        names = [cats[c2].get("name", "?") for c2 in seg["cats"]]
+        ids = [cats[c2].get("id") or "" for c2 in seg["cats"]]
+        src = SRC_MANUAL
+        if meta:
+            srcs = set()
+            for i in seg["word_indexes"]:
+                for c2 in seg["cats"]:
+                    m = (meta.get((i, cat_key(cats[c2]))) or {})
+                    srcs.add(m.get("source") or SRC_MANUAL)
+            if srcs == {SRC_AUTO}:
+                src = SRC_AUTO
+        key = _norm_ws(seg["text"])
+        frag_counts[key] = frag_counts.get(key, 0) + 1
+        fragments.append({
+            "text": seg["text"],
+            "start": int(seg["start"]),
+            "end": int(seg["end"]),
+            "category_ids": ids,
+            "category_names": names,
+            "categories": names,
+            "source": src,
+            "multi": len(names) > 1,
+            "repeat_count": 1,
+        })
+    for fr in fragments:
+        fr["repeat_count"] = frag_counts.get(_norm_ws(fr["text"]), 1)
     marked_names = {c["name"] for c in cat_items}
     unmarked = [c.get("name", "?") for c in cats if c.get("name") not in marked_names]
     text_marks = text_with_marks(text, words, wspans, marks, cats)
@@ -1166,6 +1286,7 @@ def review_facts(text, words, marks, pairs, cats):
         "repeat_lines": len(repeats),
         "repeat_max": repeats[0][1] if repeats else 0,
         "cats": cat_items,
+        "fragments": fragments,
         "unmarked": unmarked,
         # отмеченные слова/токены (пробелы и пунктуация сюда не попадают)
         "marks_total": len(marks),
@@ -1212,7 +1333,9 @@ def _verdict_tone(verdict):
 
 
 def build_review_sections(facts, verdict, title, author, reviewer, comment="",
-                          attach_text=True):
+                          attach_text=True, reviewer_info="",
+                          reviewer_info_pos=REVIEWER_INFO_BOTTOM,
+                          view=REVIEW_VIEW_EXTENDED):
     """Секции рецензии строго из фактов (facts = review_facts(...)).
 
     Секция: {heading, emoji, social_title, paragraphs, blocks, unmarked}.
@@ -1227,10 +1350,18 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
       {"kind": "comment", "text": ..., "signature": ...} — комментарий
                                           рецензента (только если непустой).
     comment — необязательный комментарий рецензента: если пуст, блока нет.
+
+    view: «extended» (расширенный, по умолчанию) / «compact» (компактный:
+    основные счётчики, список категорий, краткое основание; без цитат,
+    описаний категорий и полного текста с пометками).
+    reviewer_info — необязательная информация о рецензенте (многострочная);
+    reviewer_info_pos — «top» (сверху рецензии) / «bottom» (снизу, перед
+    подписью crafted by). Пустой текст — секции нет нигде.
     """
     secs = []
     words = facts["words"]
     lines = facts["lines"]
+    compact = str(view or REVIEW_VIEW_EXTENDED).strip().lower() == REVIEW_VIEW_COMPACT
 
     # 1) Общая характеристика — ТОЛЬКО числа
     p1 = [
@@ -1238,11 +1369,12 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
         "Уникальных словоформ: %d (%.0f%% от объёма)." % (
             facts["uniq"], facts["lex_ratio"] * 100),
     ]
-    if facts["repeat_lines"]:
-        p1.append("Повторяющихся строк: %d, максимум повторов одной строки: %d." % (
-            facts["repeat_lines"], facts["repeat_max"]))
-    else:
-        p1.append("Повторяющихся строк нет.")
+    if not compact:
+        if facts["repeat_lines"]:
+            p1.append("Повторяющихся строк: %d, максимум повторов одной строки: %d." % (
+                facts["repeat_lines"], facts["repeat_max"]))
+        else:
+            p1.append("Повторяющихся строк нет.")
     if facts["marks_total"]:
         detail = ", ".join("%s — %d" % (c["name"], c["count"]) for c in facts["cats"])
         p1.append("Меток разметки: %d (%s); пар: %d." % (
@@ -1255,20 +1387,38 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
 
     # 2) Разбор по категориям — по каждой категории с метками
     paras, blocks = [], []
+    seen_quotes = set()
     if facts["cats"]:
         for c in facts["cats"]:
             head = "%s — %d фрагм." % (c["name"], c["count"])
             paras.append(head)
+            q_items = list(c.get("quote_items") or [])
             blocks.append({"kind": "cat", "name": c["name"], "color": c["color"],
-                           "count": c["count"], "desc": c["desc"],
-                           "quotes": list(c["quotes"]),
-                           "quote_items": list(c.get("quote_items") or []),
+                           "count": c["count"],
+                           "desc": "" if compact else c["desc"],
+                           "quotes": [] if compact else list(c["quotes"]),
+                           "quote_items": [] if compact else q_items,
                            "text": head})
-            if c["desc"]:
+            if c["desc"] and not compact:
                 paras.append("    %s" % c["desc"])
                 blocks.append({"kind": "desc", "text": c["desc"]})
-            for q in c["quotes"]:
-                paras.append("    «%s»" % q)
+            if compact:
+                continue
+            # Цитаты. Мультикатегорийный фрагмент относится к нескольким
+            # категориям: в общем отчёте он не повторяется «молча» — при
+            # первом появлении перечисляются ВСЕ категории, при повторе в
+            # другой категории стоит пояснение «тот же фрагмент».
+            for it in q_items:
+                q = it.get("text", "")
+                names = [x for x in (it.get("categories") or []) if x]
+                note = ""
+                if len(names) > 1:
+                    if _norm_ws(q) in seen_quotes:
+                        note = " — тот же фрагмент: %s" % ", ".join(names)
+                    else:
+                        note = " — %s" % ", ".join(names)
+                seen_quotes.add(_norm_ws(q))
+                paras.append("    «%s»%s" % (q, note))
     else:
         paras.append("Отмеченных категорий нет.")
         blocks.append({"kind": "unmarked", "text": "Отмеченных категорий нет."})
@@ -1288,7 +1438,8 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
     # Полный текст произведения; размеченные фрагменты: >>фрагмент<< (Категория).
     # Управляется галочкой «Приложить текст с пометками» (attach_text).
     # В «Для соцсетей» не выводится (is_textmarks — пропуск в render_review_social).
-    if attach_text and facts.get("text_marks"):
+    # В компактном виде отчёта не выводится.
+    if attach_text and not compact and facts.get("text_marks"):
         tm_text = facts["text_marks"]
         secs.append({"heading": "Текст с пометками", "emoji": "📝",
                      "social_title": "ТЕКСТ", "paragraphs": [tm_text],
@@ -1326,6 +1477,27 @@ def build_review_sections(facts, verdict, title, author, reviewer, comment="",
                      "blocks": [{"kind": "comment", "text": comment,
                                  "signature": reviewer or ""}],
                      "is_comment": True})
+
+    # 5) Информация о рецензенте (необязательная настройка). Не заменяет
+    # вердикт и не заменяет статичную подпись crafted by ПараТел.
+    info = str(reviewer_info or "").strip()
+    if info:
+        info_lines = [ln.rstrip() for ln in info.splitlines()]
+        while info_lines and not info_lines[0].strip():
+            info_lines.pop(0)
+        while info_lines and not info_lines[-1].strip():
+            info_lines.pop()
+        info_sec = {
+            "heading": "Информация о рецензенте", "emoji": "👤",
+            "social_title": "РЕЦЕНЗЕНТ", "paragraphs": info_lines,
+            "blocks": [{"kind": "text", "text": ln} for ln in info_lines],
+            "is_reviewer_info": True,
+        }
+        if str(reviewer_info_pos or REVIEWER_INFO_BOTTOM).strip().lower() \
+                == REVIEWER_INFO_TOP:
+            secs.insert(0, info_sec)
+        else:
+            secs.append(info_sec)
     return secs
 
 
@@ -1355,7 +1527,9 @@ def _wrap_social(paragraph, limit=300):
 
 def render_review_md(sections, title, author, reviewer, verdict, brand=""):
     """Формат «Рецензия» — полный текст строго из фактов (секции + цитаты).
-    brand — бренд-подпись: самая последняя строка (пусто → не выводится)."""
+    brand — бренд-подпись: самая последняя строка; статичная часть
+    «crafted by ПараТел» выводится ВСЕГДА (даже при пустом brand)."""
+    brand = (brand or "").strip() or DEFAULT_CRAFTED_BY
     out = []
     out.append("Рецензия: «%s»" % (title or "без названия"))
     meta = []
@@ -1373,17 +1547,18 @@ def render_review_md(sections, title, author, reviewer, verdict, brand=""):
         out.extend(sec["paragraphs"])
         if sec.get("is_comment") and reviewer:
             out.append("— %s" % reviewer)
-    if reviewer and not (sections and sections[-1].get("is_comment")):
+    last = sections[-1] if sections else {}
+    if reviewer and not (last.get("is_comment") or last.get("is_reviewer_info")):
         out.append("")
         out.append("— %s" % reviewer)
-    if brand:
-        out.append("")
-        out.append(brand)
+    out.append("")
+    out.append(brand)
     return "\n".join(out).strip() + "\n"
 
 
 def render_review_social(sections, title, author, reviewer, verdict, length="средний",
-                         include_comment=False, brand=""):
+                         include_comment=False, brand="",
+                         emoji_style=EMOJI_STYLE_STANDARD, use_emoji=True):
     """Формат «Для соцсетей»: та же фактология, компактно; без markdown.
 
     Эмодзи-маркеры блоков (🎼 название, ⚖️ вердикт, 📋 счётчики, 🔴 маркеры,
@@ -1395,34 +1570,45 @@ def render_review_social(sections, title, author, reviewer, verdict, length="с�
     include_comment: блок «Комментарий рецензента» только по галочке (по умолч.
     ВЫКЛ); комментарий и вердикт не смешиваются.
     Ни одного утверждения сверх полной рецензии: те же блоки и числа.
+    emoji_style / use_emoji: смайлики версии для соцсетей (задача 13.1) —
+    «минимальный» / «стандартный» / «выразительный» / «без смайликов»;
+    отключение убирает эмодзи ТОЛЬКО из social-версии, факты не меняются.
     """
     short = length == "короткий"
     full = length == "полный"
     sep = "─────"
     tone = _verdict_tone(verdict)
+    style = emoji_style if use_emoji else EMOJI_STYLE_NONE
+
+    def _em(key, index=0):
+        return social_emoji(key, style, index)
+
+    def _line(emoji, text):
+        return ("%s %s" % (emoji, text)) if emoji else text
+
     out = []
-    head = "🎼 «%s»" % (title or "без названия")
+    head = _line(_em("music"), "«%s»" % (title or "без названия"))
     if author:
         head += " — %s" % author
     out.append(head)
-    out.append("⚖️ ВЕРДИКТ: %s" % (verdict or "не задан"))
+    out.append(_line(_em("result"), "ВЕРДИКТ: %s" % (verdict or "не задан")))
     for sec in sections:
         heading = sec["heading"]
         blocks = []
-        if sec.get("is_textmarks"):
-            continue  # «Текст с пометками» — только в «Рецензии»/HTML
+        if sec.get("is_textmarks") or sec.get("is_reviewer_info"):
+            continue  # «Текст с пометками» и «О рецензенте» — не для соцсетей
         if sec.get("is_comment"):
             if not include_comment:
                 continue
             paras = list(sec["paragraphs"])
             if short:
                 paras = paras[:1]
-            blocks.append(("💬", "КОММЕНТАРИЙ", paras))
+            blocks.append((_em("comment"), "КОММЕНТАРИЙ", paras))
         elif heading == "Общая характеристика":
             paras = list(sec["paragraphs"])
             if short:
                 paras = paras[:3]
-            blocks.append(("📋", "СЧЁТЧИКИ", paras))
+            blocks.append((_em("analysis"), "СЧЁТЧИКИ", paras))
         elif heading == "Разбор по категориям":
             marked = []
             for b in sec["blocks"]:
@@ -1438,15 +1624,16 @@ def render_review_social(sections, title, author, reviewer, verdict, length="с�
                     if full and b.get("desc"):
                         marked.append(b["desc"])
             if marked:
-                blocks.append(("🔴", "ИИ-МАРКЕРЫ" if tone == "ai" else "МАРКЕРЫ", marked))
+                blocks.append((_em("markers"),
+                               "ИИ-МАРКЕРЫ" if tone == "ai" else "МАРКЕРЫ", marked))
             unmarked = [b["text"] for b in sec["blocks"] if b["kind"] == "unmarked"]
             if unmarked:
-                blocks.append(("✅", "НЕ ОТМЕЧЕНЫ", unmarked))
+                blocks.append((_em("positive"), "НЕ ОТМЕЧЕНЫ", unmarked))
         else:  # Вывод
             paras = list(sec["paragraphs"])
             if short:
                 paras = paras[:1]
-            blocks.append(("💭", "ОСНОВАНИЕ", paras))
+            blocks.append((_em("analysis", 2), "ОСНОВАНИЕ", paras))
         for emoji, btitle, paras in blocks:
             body = []
             for p in paras:
@@ -1455,14 +1642,13 @@ def render_review_social(sections, title, author, reviewer, verdict, length="с�
                 continue
             out.append("")
             out.append(sep)
-            out.append("%s %s" % (emoji, btitle))
+            out.append(_line(emoji, btitle))
             out.extend(body)
     if reviewer:
         out.append("")
-        out.append("✍️ %s" % reviewer)
-    if brand:
-        out.append("")
-        out.append(brand)
+        out.append(_line(_em("human", 1), reviewer))
+    out.append("")
+    out.append((brand or "").strip() or DEFAULT_CRAFTED_BY)
     return "\n".join(out).strip() + "\n"
 
 
@@ -1524,7 +1710,9 @@ def _html_escape(s):
 def render_review_html(sections, title, author, reviewer, verdict, date="", brand=""):
     """Формат «Рецензия» в HTML: самодостаточный файл, inline-стили, utf-8.
     Тот же сборщик данных (sections/facts), другая обёртка — строго факты.
-    brand — бренд-подпись: футер мелким приглушённым шрифтом (пусто → нет)."""
+    brand — бренд-подпись: футер мелким приглушённым шрифтом; статичная
+    часть «crafted by ПараТел» выводится ВСЕГДА (даже при пустом brand)."""
+    brand = (brand or "").strip() or DEFAULT_CRAFTED_BY
     v = verdict or "не задан"
     vcolor = TEXT_VERDICT_COLORS.get(v, "#607D8B")
     e = _html_escape
@@ -1572,6 +1760,13 @@ def render_review_html(sections, title, author, reviewer, verdict, date="", bran
                                  'border-left:2px solid #d0d0d0;font-style:italic;'
                                  'color:#444">%s</blockquote>'
                                  % _html_quote(it, ccolor, it.get("cat_colors")))
+                    # мультикатегорийный фрагмент: перечисляем ВСЕ категории
+                    qcats = [x for x in (it.get("categories") or []) if x]
+                    if len(qcats) > 1:
+                        parts.append('<div style="margin:2px 0 0 12px;color:#777;'
+                                     'font-size:12px;font-family:system-ui,Arial,'
+                                     'sans-serif">Категории: %s</div>'
+                                     % e(", ".join(qcats)))
                 parts.append("</div>")
             elif kind == "textmarks":
                 parts.append('<div style="margin:14px 0;padding:12px 14px;background:#fafafa;'
@@ -1599,15 +1794,16 @@ def render_review_html(sections, title, author, reviewer, verdict, date="", bran
                 parts.append('<p style="margin:8px 0">%s</p>' % e(b.get("text", "")))
     parts.append('<hr style="border:none;border-top:1px solid #e0e0e0;margin:24px 0 14px">')
     sig = "— %s" % e(reviewer) if reviewer else "— рецензент не указан"
-    # если последняя секция — комментарий, подпись уже стоит под ним
-    if not (sections and sections[-1].get("is_comment")):
+    # если последняя секция — комментарий или информация о рецензенте,
+    # отдельная подпись не нужна (она уже есть в блоке)
+    last_sec = sections[-1] if sections else {}
+    if not (last_sec.get("is_comment") or last_sec.get("is_reviewer_info")):
         parts.append('<p style="margin:0;text-align:right;font-style:italic">%s</p>' % sig)
     if date:
         parts.append('<p style="margin:2px 0 0;text-align:right;color:#888;font-size:13px;'
                      'font-family:system-ui,Arial,sans-serif">%s</p>' % e(date))
-    if brand:
-        parts.append('<p style="margin:8px 0 0;text-align:right;color:#999;font-size:11px;'
-                     'font-family:system-ui,Arial,sans-serif">%s</p>' % e(brand))
+    parts.append('<p style="margin:8px 0 0;text-align:right;color:#999;font-size:11px;'
+                 'font-family:system-ui,Arial,sans-serif">%s</p>' % e(brand))
     parts.append("</div>")
     parts.append("</body>")
     parts.append("</html>")
@@ -1616,17 +1812,31 @@ def render_review_html(sections, title, author, reviewer, verdict, date="", bran
 
 def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
                      reviewer, length="средний", date="", comment="",
-                     include_comment=False, attach_text=True, brand=""):
+                     include_comment=False, attach_text=True, brand="",
+                     reviewer_info="", reviewer_info_pos=REVIEWER_INFO_BOTTOM,
+                     view=REVIEW_VIEW_EXTENDED,
+                     emoji_style=EMOJI_STYLE_STANDARD, use_emoji=True,
+                     meta=None):
     """Все формы отчёта из ОДНОГО набора фактов: review / social / html.
     comment — необязательный комментарий рецензента (пусто → блока нет);
     в «Рецензию» и HTML вставляется после «Вывода» с подписью рецензента,
     в «Для соцсетей» — только при include_comment=True.
     attach_text — блок «Текст с пометками» в «Рецензии» и HTML (между
     «Разбором» и «Выводом»); в соцсети не выводится.
-    brand — бренд-подпись (последняя строка во всех форматах)."""
-    facts = review_facts(text, words, marks, pairs, cats)
+    brand — бренд-подпись (последняя строка во всех форматах); статичная
+    часть «crafted by ПараТел» присутствует всегда.
+    reviewer_info / reviewer_info_pos — необязательная информация о
+    рецензенте (сверху/снизу рецензии, перед crafted by ПараТел).
+    view — «extended» (расширенный) / «compact» (компактный).
+    emoji_style / use_emoji — смайлики версии для соцсетей.
+    meta — mark_meta станка (источник метки в структуре фрагментов).
+    """
+    facts = review_facts(text, words, marks, pairs, cats, meta=meta)
     sections = build_review_sections(facts, verdict, title, author, reviewer,
-                                     comment=comment, attach_text=attach_text)
+                                     comment=comment, attach_text=attach_text,
+                                     reviewer_info=reviewer_info,
+                                     reviewer_info_pos=reviewer_info_pos,
+                                     view=view)
     return {
         "facts": facts,
         "sections": sections,
@@ -1634,7 +1844,8 @@ def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
                                    brand=brand),
         "social": render_review_social(sections, title, author, reviewer, verdict,
                                        length, include_comment=include_comment,
-                                       brand=brand),
+                                       brand=brand, emoji_style=emoji_style,
+                                       use_emoji=use_emoji),
         "html": render_review_html(sections, title, author, reviewer, verdict, date,
                                    brand=brand),
     }
@@ -1642,12 +1853,12 @@ def build_review_all(text, words, marks, pairs, cats, verdict, title, author,
 
 def build_review_texts(text, words, marks, pairs, cats, verdict, title, author,
                        reviewer, length="средний", comment="", include_comment=False,
-                       attach_text=True, brand=""):
+                       attach_text=True, brand="", **kwargs):
     """Возвращает (рецензия_текст, соцсети_текст) из одного набора фактов."""
     bundle = build_review_all(text, words, marks, pairs, cats, verdict, title,
                               author, reviewer, length, comment=comment,
                               include_comment=include_comment,
-                              attach_text=attach_text, brand=brand)
+                              attach_text=attach_text, brand=brand, **kwargs)
     return bundle["review"], bundle["social"]
 
 
@@ -1924,6 +2135,38 @@ def set_placeholder_overlay(text_widget, text, color="#9A9A9A"):
     return update
 
 
+def import_fragment_summary(plan, cat_name=""):
+    """Текст предпросмотра импорта фрагментов (задача 13.1).
+
+    Дубликат — только одинаковый фрагмент ВНУТРИ одной категории. Тот же
+    фрагмент в другой категории — НЕ дубликат (мультикатегорийность):
+    показывается отдельно с пояснением."""
+    plan = plan or {}
+    cat_name = cat_name or "?"
+    summary = ("Файл содержит: %d значений\n"
+               "Новых фрагментов: %d\n"
+               "Уже существующих в категории «%s»: %d\n"
+               "Совпадений с другими категориями: %d\n"
+               "Дубликатов внутри файла: %d\n"
+               "Пустых значений: %d\n"
+               "Разделитель: %s" % (
+                   plan.get("total", 0), len(plan.get("new") or []), cat_name,
+                   len(plan.get("existing") or []),
+                   len(plan.get("other_categories") or []),
+                   len(plan.get("duplicates_inside") or []),
+                   plan.get("empty", 0), plan.get("separator", "none")))
+    if plan.get("other_categories"):
+        lines = []
+        for item in plan["other_categories"][:10]:
+            lines.append("«%s» также есть в категории «%s»." % (
+                item.get("text", ""), "», «".join(item.get("categories") or [])))
+        lines.append("Это не считается дубликатом: одинаковый фрагмент в "
+                     "разных категориях — допустимое состояние.")
+        lines.append("Межкатегорийные совпадения не удаляются автоматически.")
+        summary += "\n\n" + "\n".join(lines)
+    return summary
+
+
 def _drop_topmost(win):
     """Снять временный topmost (окно не должно оставаться поверх навсегда)."""
     try:
@@ -2101,13 +2344,31 @@ class App:
         self.var_font_size = tk.IntVar(value=_int("font_size", 12, 8, 28))
         self.var_warmth = tk.IntVar(value=_int("warmth", 50, 0, 100))
         self.var_reviewer = tk.StringVar(value=str(st.get("reviewer") or ""))
-        # бренд-подпись: brand_line (пусто → подписи нет) + crafted_by
+        # бренд-подпись: brand_line (пусто → только статичная часть) +
+        # СТАТИЧНАЯ часть «crafted by ПараТел» (не изменяется настройками)
         self.var_brand_line = tk.StringVar(
             value=str(st.get("brand_line") if st.get("brand_line") is not None
                       else DEFAULT_BRAND_LINE))
-        self.var_crafted_by = tk.StringVar(
-            value=str(st.get("crafted_by") if st.get("crafted_by") is not None
-                      else DEFAULT_CRAFTED_BY))
+        self.var_crafted_by = tk.StringVar(value=DEFAULT_CRAFTED_BY)
+        # Информация о рецензенте (многострочная, необязательная) и её
+        # положение в рецензии (сверху / снизу, перед crafted by ПараТел).
+        self.var_reviewer_info = tk.StringVar(value=str(st.get("reviewer_info") or ""))
+        _ri_pos = str(st.get("reviewer_info_pos") or "").strip().lower()
+        if _ri_pos not in REVIEWER_INFO_POSITIONS:
+            _ri_pos = REVIEWER_INFO_BOTTOM
+        self.var_reviewer_info_pos = tk.StringVar(value=_ri_pos)
+        # Вид отчёта: компактный / расширенный (совместимость: «короткий»,
+        # «средний», «полный» — это длина версии для соцсетей, она сохранена).
+        _view = str(st.get("report_view") or "").strip().lower()
+        if _view not in REVIEW_VIEWS:
+            _view = REVIEW_VIEW_EXTENDED
+        self.var_report_view = tk.StringVar(value=_view)
+        # Смайлики версии для соцсетей: вкл/выкл + стиль.
+        self.var_social_emoji = tk.BooleanVar(value=bool(st.get("social_emoji", True)))
+        _emoji_style = str(st.get("social_emoji_style") or "").strip().lower()
+        if _emoji_style not in EMOJI_STYLES:
+            _emoji_style = EMOJI_STYLE_STANDARD
+        self.var_social_emoji_style = tk.StringVar(value=_emoji_style)
         self.var_dataset_dir = tk.StringVar(
             value=str(st.get("dataset_dir") or DEFAULT_DATASET_DIR))
         self.var_tray = tk.BooleanVar(value=bool(st.get("tray", False)))
@@ -2367,7 +2628,13 @@ class App:
             "warmth": int(self.var_warmth.get()),
             "reviewer": self.var_reviewer.get(),
             "brand_line": self.var_brand_line.get(),
-            "crafted_by": self.var_crafted_by.get(),
+            # статичная часть бренд-подписи: не читается из настроек
+            "crafted_by": DEFAULT_CRAFTED_BY,
+            "reviewer_info": self.var_reviewer_info.get(),
+            "reviewer_info_pos": self.var_reviewer_info_pos.get(),
+            "report_view": self.var_report_view.get(),
+            "social_emoji": bool(self.var_social_emoji.get()),
+            "social_emoji_style": self.var_social_emoji_style.get(),
             "dataset_dir": self.var_dataset_dir.get(),
             "tray": bool(self.var_tray.get()),
             "auto_add_fragments": bool(self.var_auto_add_fragments.get()),
@@ -2410,11 +2677,63 @@ class App:
         return (fam, max(8, size - 2))
 
     def _brand(self):
-        """Текущая бренд-подпись (пусто, если brand_line пуст)."""
+        """Текущая бренд-подпись. Статичная часть «crafted by ПараТел»
+        присутствует всегда; пустой brand_line её не убирает."""
         try:
-            return brand_signature(self.var_brand_line.get(), self.var_crafted_by.get())
+            return brand_signature(self.var_brand_line.get(), DEFAULT_CRAFTED_BY)
+        except Exception:
+            return DEFAULT_CRAFTED_BY
+
+    def _reviewer_info(self):
+        """Информация о рецензенте (настройка, может быть пустой)."""
+        try:
+            return str(self.var_reviewer_info.get() or "")
         except Exception:
             return ""
+
+    def _reviewer_info_pos(self):
+        try:
+            v = str(self.var_reviewer_info_pos.get() or "").strip().lower()
+        except Exception:
+            v = REVIEWER_INFO_BOTTOM
+        return v if v in REVIEWER_INFO_POSITIONS else REVIEWER_INFO_BOTTOM
+
+    def _report_view(self):
+        try:
+            v = str(self.var_report_view.get() or "").strip().lower()
+        except Exception:
+            v = REVIEW_VIEW_EXTENDED
+        return v if v in REVIEW_VIEWS else REVIEW_VIEW_EXTENDED
+
+    def _social_emoji_opts(self):
+        """(стиль, использовать ли смайлики) из настроек."""
+        try:
+            style = str(self.var_social_emoji_style.get() or "").strip().lower()
+        except Exception:
+            style = EMOJI_STYLE_STANDARD
+        if style not in EMOJI_STYLES:
+            style = EMOJI_STYLE_STANDARD
+        try:
+            use = bool(self.var_social_emoji.get())
+        except Exception:
+            use = True
+        return style, use
+
+    def _pdf_available(self):
+        """(доступен ли PDF-экспорт, причина/путь к шрифту)."""
+        if _pdf is None:
+            return False, ("PDF недоступен: модуль pdf_export не загружен. "
+                           "Используйте «Сохранить HTML» и печать в PDF (Ctrl+P).")
+        try:
+            return _pdf.pdf_backend_info()
+        except Exception as exc:  # noqa: BLE001
+            return False, "PDF недоступен: %s" % exc
+
+    def _build_pdf_bytes(self, content, title=""):
+        """PDF (bytes) из текста отчёта: A4, поля, перенос строк, кириллица."""
+        if _pdf is None:
+            raise RuntimeError("модуль pdf_export недоступен")
+        return _pdf.build_pdf(content, title=title)
 
     def _apply_fonts(self):
         f, lf = self._text_font(), self._list_font()
@@ -2679,9 +2998,13 @@ class App:
         title = self.current_path.stem if self.current_path else "без названия"
         author = self.last_author or ""
         reviewer = self.var_reviewer.get()
-        facts = review_facts(text, self.words, self.marks, self.pairs, self.cats)
+        facts = review_facts(text, self.words, self.marks, self.pairs, self.cats,
+                             meta=getattr(self, "mark_meta", None))
         sections = build_review_sections(facts, verdict, title, author, reviewer,
-                                         comment=self.last_comment, attach_text=False)
+                                         comment=self.last_comment, attach_text=False,
+                                         reviewer_info=self._reviewer_info(),
+                                         reviewer_info_pos=self._reviewer_info_pos(),
+                                         view=self._report_view())
         cat_tag = {c.get("name"): "rv_cat_%d" % k for k, c in enumerate(self.cats)}
         cat_hl = {c.get("name"): "rv_hl_%d" % k for k, c in enumerate(self.cats)}
         try:
@@ -2719,6 +3042,10 @@ class App:
                             if hl and 0 <= a < z <= len(q):
                                 rv.tag_add(hl, "%s + %dc" % (line_start, 1 + a),
                                            "%s + %dc" % (line_start, 1 + z))
+                            # мультикатегорийный фрагмент: все категории рядом
+                            qcats = [x for x in (it.get("categories") or []) if x]
+                            if len(qcats) > 1:
+                                rv.insert("end", " — %s" % ", ".join(qcats), "rv_meta")
                             rv.insert("end", "\n")
                     elif kind == "quote":
                         rv.insert("end", "«%s»" % b["text"], "rv_quote")
@@ -4677,13 +5004,27 @@ class App:
                                             font=self._list_font())
         self.base_reports_list.pack(side="left", fill="y")
         self.base_reports_list.bind("<<ListboxSelect>>", lambda e: self._reports_show())
+        add_tooltip(self.base_reports_list,
+                    "Сохранённые рецензии из data/reports (блок статистики отчёта).")
         self.base_report_view = tk.Text(rrow, wrap="word", font=self._text_font())
         self.base_report_view.pack(side="left", fill="both", expand=True, padx=6)
+        add_tooltip(self.base_report_view,
+                    "Просмотр сохранённой рецензии (блок категорий и цитат).")
         rbot = tk.Frame(reports_tab)
         rbot.pack(fill="x", padx=6, pady=(0, 4))
-        tk.Button(rbot, text="Копировать в буфер", command=self._reports_copy).pack(side="left", padx=2)
-        tk.Button(rbot, text="Экспорт заново…", command=self._reports_export_again).pack(side="left", padx=2)
-        tk.Button(rbot, text="Удалить отчёт", command=self._reports_delete).pack(side="right", padx=2)
+        b_copy = tk.Button(rbot, text="Копировать в буфер", command=self._reports_copy)
+        b_copy.pack(side="left", padx=2)
+        add_tooltip(b_copy, "Копировать в буфер — скопировать выбранную рецензию.")
+        b_again = tk.Button(rbot, text="Экспорт заново…", command=self._reports_export_again)
+        b_again.pack(side="left", padx=2)
+        add_tooltip(b_again, "Экспорт заново — сохранить рецензию в новый файл .txt.")
+        b_pdf = tk.Button(rbot, text="Экспорт PDF", command=self._reports_pdf_export)
+        b_pdf.pack(side="left", padx=2)
+        add_tooltip(b_pdf, "PDF — создать печатную версию выбранного отчёта.")
+        b_del = tk.Button(rbot, text="Удалить отчёт", command=self._reports_delete)
+        b_del.pack(side="right", padx=2)
+        add_tooltip(b_del, "Удалить отчёт — убрать рецензию из data/reports.")
+        self.base_reports_pdf_btn = b_pdf
 
         self._base_fill_list()
         self._reports_fill()
@@ -4987,6 +5328,37 @@ class App:
             return
         Path(path).write_text(rec.get("review") or "", encoding="utf-8")
         self._flash_status("Рецензия сохранена: %s" % Path(path).name)
+
+    def _reports_pdf_export(self):
+        """PDF из сохранённой рецензии (вкладка «Отчёты» окна «База»)."""
+        rec = self._reports_current()
+        if rec is None:
+            messagebox.showinfo("Экспорт PDF", "Выберите отчёт в списке.",
+                                parent=self.base_win or self.root)
+            return None
+        ok, reason = self._pdf_available()
+        if not ok:
+            messagebox.showinfo(
+                "Экспорт PDF",
+                reason + "\n\nАльтернатива: «Экспорт заново…» (HTML) и печать в PDF.",
+                parent=self.base_win or self.root)
+            return None
+        path = filedialog.asksaveasfilename(
+            defaultextension=".pdf",
+            initialfile=(rec.get("slug") or "рецензия") + ".pdf",
+            filetypes=[("PDF", "*.pdf")])
+        if not path:
+            return None
+        content = rec.get("review") or rec.get("social") or ""
+        try:
+            data = self._build_pdf_bytes(content, rec.get("title") or "")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Экспорт PDF", "Не удалось создать PDF: %s" % exc,
+                                 parent=self.base_win or self.root)
+            return None
+        Path(path).write_bytes(data)
+        self._flash_status("PDF сохранён: %s" % Path(path).name)
+        return path
 
     def _reports_delete(self):
         rec = self._reports_current()
@@ -7139,51 +7511,67 @@ class App:
     # --- экспорт, справка, опции -------------------------------------------
 
     def _compose_export(self, title, author, verdict, fmt, length,
-                        comment="", include_comment=False, attach_text=True):
+                        comment="", include_comment=False, attach_text=True,
+                        view=None):
         """Текст для выгрузки: review | social | list | html.
         Все форматы строятся из ОДНОГО набора фактов (build_review_all).
         comment — комментарий рецензента (пусто → блока нет); в соцсети
         попадает только при include_comment=True.
         attach_text — блок «Текст с пометками» в «Рецензии»/HTML (галочка
         «Приложить текст с пометками», по умолчанию ВКЛ).
-        Бренд-подпись (brand_line · crafted by) — последняя строка всех
-        форматов; пустой brand_line → подписи нет."""
+        view — вид отчёта (компактный/расширенный); None → из настроек.
+        Бренд-подпись (brand_line · crafted by ПараТел) — последняя строка
+        всех форматов; статичная часть выводится всегда."""
         brand = self._brand()
         if fmt == "list":
             lines = ["Файл: %s" % (self.current_path.name if self.current_path else "(без файла)"), ""]
             lines.extend(self.report_labels)
-            if brand:
-                lines.append("")
-                lines.append(brand)
+            lines.append("")
+            lines.append(brand)
             return "\n".join(lines) + "\n"
         text = self.text.get("1.0", "end-1c")
         date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        emoji_style, use_emoji = self._social_emoji_opts()
         bundle = build_review_all(
             text, self.words, self.marks, self.pairs, self.cats,
             verdict, title, author, self.var_reviewer.get(), length, date,
             comment=comment, include_comment=include_comment,
-            attach_text=attach_text, brand=brand)
+            attach_text=attach_text, brand=brand,
+            reviewer_info=self._reviewer_info(),
+            reviewer_info_pos=self._reviewer_info_pos(),
+            view=view if view else self._report_view(),
+            emoji_style=emoji_style, use_emoji=use_emoji,
+            meta=getattr(self, "mark_meta", None))
         if fmt == "html":
             return bundle["html"]
         return bundle["review"] if fmt == "review" else bundle["social"]
 
     def _store_report_record(self, title, author, verdict, length,
-                             comment="", include_comment=False, attach_text=True):
+                             comment="", include_comment=False, attach_text=True,
+                             view=None):
         """Сохраняет произведение в data\\reports\\<slug>.json и <slug>.html
         (текст, соцсети и HTML — из одного набора фактов). В записи хранится
         полный текст, marks/pairs (индексы слов), char_spans (офсеты слов) и
         mark_spans (офсеты размеченных фрагментов) — достаточны для
         восстановления пометок; reviewer_comment — комментарий рецензента;
-        attach_text — был ли блок «Текст с пометками»; brand — бренд-подпись."""
+        attach_text — был ли блок «Текст с пометками»; brand — бренд-подпись.
+        fragments — структура фрагментов отчёта (мультикатегорийность,
+        позиции, источник метки, число повторов)."""
         text = self.text.get("1.0", "end-1c")
         date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         comment = (comment or "").strip()
         brand = self._brand()
+        emoji_style, use_emoji = self._social_emoji_opts()
         bundle = build_review_all(
             text, self.words, self.marks, self.pairs, self.cats,
             verdict, title, author, self.var_reviewer.get(), length, date,
             comment=comment, include_comment=include_comment,
-            attach_text=attach_text, brand=brand)
+            attach_text=attach_text, brand=brand,
+            reviewer_info=self._reviewer_info(),
+            reviewer_info_pos=self._reviewer_info_pos(),
+            view=view if view else self._report_view(),
+            emoji_style=emoji_style, use_emoji=use_emoji,
+            meta=getattr(self, "mark_meta", None))
         fallback = self.current_path.stem if self.current_path else "report"
         slug = report_slug(title, fallback=fallback)
         # mark_spans — объединённые ВИЗУАЛЬНЫЕ диапазоны (те же границы, что
@@ -7199,6 +7587,17 @@ class App:
             self.cats,
         ):
             ci = seg["cat"]
+            # источник метки: auto, если ВСЕ слова диапазона по всем его
+            # категориям пришли из автоанализа, иначе manual
+            src = SRC_MANUAL
+            if getattr(self, "mark_meta", None):
+                srcs = set()
+                for i in seg["word_indexes"]:
+                    for c2 in seg["cats"]:
+                        m = (self.mark_meta.get((i, cat_key(self.cats[c2]))) or {})
+                        srcs.add(m.get("source") or SRC_MANUAL)
+                if srcs == {SRC_AUTO}:
+                    src = SRC_AUTO
             mark_spans.append({
                 "start": int(seg["start"]),
                 "end": int(seg["end"]),
@@ -7206,7 +7605,10 @@ class App:
                 "name": self.cats[ci]["name"],
                 "categories": [int(c2) for c2 in seg["cats"]],
                 "category_names": list(seg["cat_names"]),
+                "category_ids": [self.cats[c2].get("id") or ""
+                                 for c2 in seg["cats"]],
                 "word_indexes": [int(i) for i in seg["word_indexes"]],
+                "source": src,
             })
         rec = {
             "slug": slug,
@@ -7230,6 +7632,15 @@ class App:
             "reviewer_comment_in_social": bool(include_comment),
             "attach_text": bool(attach_text),
             "brand": brand,
+            # задача 13.1: структура фрагментов (все категории, позиции,
+            # источник метки, число повторов), информация о рецензенте,
+            # вид отчёта и смайлики версии для соцсетей
+            "fragments": list(bundle["facts"].get("fragments") or []),
+            "reviewer_info": self._reviewer_info(),
+            "reviewer_info_pos": self._reviewer_info_pos(),
+            "view": view if view else self._report_view(),
+            "social_emoji": bool(use_emoji),
+            "social_emoji_style": emoji_style,
         }
         save_report_record(rec)
         save_report_html(slug, bundle["html"])
@@ -7240,17 +7651,25 @@ class App:
     def _export_report(self):
         """Диалог выгрузки: название, автор, вердикт, формат, длина,
         комментарий, галочки «Приложить текст с пометками» (ВКЛ) и «Включить
-        комментарий в соцсети» (ВЫКЛ), зона предпросмотра (живьём)."""
+        комментарий в соцсети» (ВЫКЛ), вид отчёта (компактный/расширенный),
+        зона предпросмотра (живьём). Кнопки: Копировать, .txt, HTML, PDF.
+        Все элементы снабжены подсказками (tooltip)."""
         text = self.text.get("1.0", "end-1c")
         if not text.strip():
             messagebox.showinfo("Экспорт отчёта", "Нет текста для отчёта.", parent=self.root)
             return
         dlg = tk.Toplevel(self.root)
         dlg.title("Экспорт отчёта")
-        dlg.geometry("720x780")
-        dlg.minsize(620, 620)
+        dlg.geometry("720x840")
+        dlg.minsize(620, 660)
         self.export_win = dlg
         activate_window(dlg, self.root)
+        tips = []   # виджеты с подсказками (проверяется тестом)
+
+        def tip(widget, text):
+            add_tooltip(widget, text)
+            tips.append(widget)
+            return widget
 
         default_title = self.last_title or (self.current_path.stem if self.current_path else "")
         default_author = self.last_author or ""
@@ -7259,35 +7678,66 @@ class App:
 
         tk.Label(dlg, text="Название произведения:").pack(anchor="w", padx=10, pady=(8, 0))
         v_title = tk.StringVar(value=default_title)
-        tk.Entry(dlg, textvariable=v_title, width=60).pack(fill="x", padx=10)
+        e_title = tip(tk.Entry(dlg, textvariable=v_title, width=60),
+                      "Название произведения — попадёт в заголовок отчёта и PDF.")
+        e_title.pack(fill="x", padx=10)
         tk.Label(dlg, text="Автор:").pack(anchor="w", padx=10, pady=(6, 0))
         v_author = tk.StringVar(value=default_author)
-        tk.Entry(dlg, textvariable=v_author, width=60).pack(fill="x", padx=10)
+        e_author = tip(tk.Entry(dlg, textvariable=v_author, width=60),
+                       "Автор произведения — попадёт в шапку отчёта.")
+        e_author.pack(fill="x", padx=10)
         tk.Label(dlg, text="Вердикт (можно свой — автодополнение из введённых ранее):").pack(
             anchor="w", padx=10, pady=(6, 0))
         v_verdict = tk.StringVar(value=default_verdict)
-        ttk.Combobox(dlg, textvariable=v_verdict,
-                     values=self._verdict_choices(), width=30).pack(anchor="w", padx=10)
+        tip(ttk.Combobox(dlg, textvariable=v_verdict,
+                         values=self._verdict_choices(), width=30),
+            "Вердикт — итоговая оценка текста (можно вписать свой).").pack(
+            anchor="w", padx=10)
+
+        tk.Label(dlg, text="Вид отчёта:").pack(anchor="w", padx=10, pady=(8, 0))
+        v_view = tk.StringVar(value=self._report_view())
+        vrow = tk.Frame(dlg)
+        vrow.pack(anchor="w", padx=10)
+        for val in REVIEW_VIEWS:
+            rb = tip(tk.Radiobutton(vrow, text=REVIEW_VIEW_LABELS[val], value=val,
+                                    variable=v_view),
+                     REVIEW_VIEW_TOOLTIPS.get(val, REVIEW_VIEW_HINT))
+            rb.pack(side="left", padx=4)
+        lbl_view = tip(tk.Label(dlg, text="Компактный — короткий обзор. "
+                                          "Расширенный — полный отчёт со всеми деталями.",
+                                anchor="w", fg="#777777"),
+                       REVIEW_VIEW_HINT)
+        lbl_view.pack(anchor="w", padx=10)
 
         tk.Label(dlg, text="Формат:").pack(anchor="w", padx=10, pady=(8, 0))
         v_format = tk.StringVar(value="review")
         frow = tk.Frame(dlg)
         frow.pack(anchor="w", padx=10)
-        for val, lab in (("review", "Рецензия"), ("social", "Для соцсетей"),
-                         ("list", "Список меток")):
-            tk.Radiobutton(frow, text=lab, value=val, variable=v_format).pack(side="left", padx=4)
+        for val, lab, hint in (
+                ("review", "Рецензия",
+                 "Вкладка «Рецензия» — полный текстовый отчёт (секции, цитаты)."),
+                ("social", "Для соцсетей",
+                 "Вкладка «Для соцсетей» — компактная версия с эмодзи и разделителями."),
+                ("list", "Список меток",
+                 "Список меток — плоский перечень размеченных фрагментов.")):
+            tip(tk.Radiobutton(frow, text=lab, value=val, variable=v_format),
+                hint).pack(side="left", padx=4)
 
         tk.Label(dlg, text="Длина для соцсетей:").pack(anchor="w", padx=10, pady=(6, 0))
         v_length = tk.StringVar(value="средний")
         lrow = tk.Frame(dlg)
         lrow.pack(anchor="w", padx=10)
         for lab in ("короткий", "средний", "полный"):
-            tk.Radiobutton(lrow, text=lab, value=lab, variable=v_length).pack(side="left", padx=4)
+            tip(tk.Radiobutton(lrow, text=lab, value=lab, variable=v_length),
+                "Длина версии для соцсетей: короткий — без цитат, средний — "
+                "по одной цитате, полный — все цитаты.").pack(side="left", padx=4)
 
         # Комментарий рецензента (необязательно) — отдельная сущность от вердикта.
         # Пустое поле → блока «Комментарий рецензента» нет нигде.
-        tk.Label(dlg, text="Комментарий рецензента (необязательно):").pack(
-            anchor="w", padx=10, pady=(8, 0))
+        lbl_comment = tip(tk.Label(dlg, text="Комментарий рецензента (необязательно):"),
+                          "Комментарий рецензента — личный комментарий, который "
+                          "будет добавлен в экспортируемую рецензию.")
+        lbl_comment.pack(anchor="w", padx=10, pady=(8, 0))
         hrow = tk.Frame(dlg)
         hrow.pack(anchor="w", fill="x", padx=10)
         tk.Label(hrow, text="из истории:").pack(side="left")
@@ -7298,14 +7748,19 @@ class App:
         hist_combo.pack(side="left", padx=(4, 0))
         comment_box = tk.Text(dlg, height=3, width=70, wrap="word")
         comment_box.pack(fill="x", padx=10, pady=(4, 0))
+        tip(comment_box, "Поле комментария — пустое поле: блока в отчёте нет.")
         v_social_comment = tk.BooleanVar(value=False)
-        tk.Checkbutton(dlg, text="Включить комментарий в соцсети",
-                       variable=v_social_comment).pack(anchor="w", padx=10, pady=(2, 0))
+        tip(tk.Checkbutton(dlg, text="Включить комментарий в соцсети",
+                           variable=v_social_comment),
+            "По галочке комментарий попадает и в версию для соцсетей.").pack(
+            anchor="w", padx=10, pady=(2, 0))
         # «Приложить текст с пометками» — блок «Текст с пометками» в «Рецензии»
         # и HTML (между «Разбором» и «Выводом»). По умолчанию ВКЛ.
         v_attach_text = tk.BooleanVar(value=True)
-        tk.Checkbutton(dlg, text="Приложить текст с пометками (>>фрагмент<< (Категория))",
-                       variable=v_attach_text).pack(anchor="w", padx=10)
+        tip(tk.Checkbutton(dlg, text="Приложить текст с пометками (>>фрагмент<< (Категория))",
+                           variable=v_attach_text),
+            "Блок «Текст с пометками» в «Рецензии» и HTML "
+            "(в компактном виде и в соцсетях не выводится).").pack(anchor="w", padx=10)
 
         def _insert_history(event=None):
             val = v_history.get()
@@ -7317,7 +7772,9 @@ class App:
 
         # Зона предпросмотра: мини-Text (8–10 строк), вертикальная прокрутка,
         # живьём показывает итог выбранного формата/длины.
-        tk.Label(dlg, text="Предпросмотр:").pack(anchor="w", padx=10, pady=(8, 0))
+        tip(tk.Label(dlg, text="Предпросмотр:"),
+            "Предпросмотр — итог выбранного формата; обновляется при любых "
+            "изменениях настроек отчёта.").pack(anchor="w", padx=10, pady=(8, 0))
         pv_wrap = tk.Frame(dlg)
         pv_wrap.pack(fill="both", expand=True, padx=10, pady=(2, 0))
         pv_ysb = tk.Scrollbar(pv_wrap, orient="vertical")
@@ -7327,6 +7784,8 @@ class App:
                           yscrollcommand=pv_ysb.set)
         preview.pack(side="left", fill="both", expand=True)
         pv_ysb.configure(command=preview.yview)
+        tip(preview, "Блок предпросмотра — показывает ровно то, что будет "
+                     "скопировано или сохранено.")
 
         info = tk.Label(dlg, text="", anchor="w", fg="#666666")
         info.pack(fill="x", padx=10, pady=(4, 0))
@@ -7360,7 +7819,8 @@ class App:
                 title, author, verdict, comment, include_comment = collect(False)
                 content = self._compose_export(
                     title, author, verdict, v_format.get(), v_length.get(),
-                    comment, include_comment, bool(v_attach_text.get()))
+                    comment, include_comment, bool(v_attach_text.get()),
+                    view=v_view.get())
             except Exception as exc:  # предпросмотр не должен ронять диалог
                 content = "Ошибка предпросмотра: %s" % exc
             preview_state["content"] = content
@@ -7374,8 +7834,8 @@ class App:
                 pass
             return content
 
-        # Живая перегенерация: смена формата/длины/галочек и ввод комментария
-        for var in (v_title, v_author, v_verdict, v_format, v_length,
+        # Живая перегенерация: смена формата/длины/вида/галочек и ввод комментария
+        for var in (v_title, v_author, v_verdict, v_format, v_length, v_view,
                     v_social_comment, v_attach_text):
             try:
                 var.trace_add("write", lambda *a: refresh_preview())
@@ -7397,7 +7857,8 @@ class App:
             if fmt in ("review", "social"):
                 self._store_report_record(title, author, verdict, v_length.get(),
                                           comment, include_comment,
-                                          bool(v_attach_text.get()))
+                                          bool(v_attach_text.get()),
+                                          view=v_view.get())
                 self._reports_fill()
             info.config(text="Скопировано в буфер (%d симв.)" % len(content))
             self._flash_status("Отчёт скопирован в буфер")
@@ -7407,7 +7868,8 @@ class App:
             fmt = v_format.get()
             content = self._compose_export(title, author, verdict, fmt, v_length.get(),
                                            comment, include_comment,
-                                           bool(v_attach_text.get()))
+                                           bool(v_attach_text.get()),
+                                           view=v_view.get())
             path = filedialog.asksaveasfilename(
                 defaultextension=".txt",
                 initialfile=(report_slug(title, fallback="отчёт")) + ".txt",
@@ -7418,7 +7880,8 @@ class App:
             if fmt in ("review", "social"):
                 self._store_report_record(title, author, verdict, v_length.get(),
                                           comment, include_comment,
-                                          bool(v_attach_text.get()))
+                                          bool(v_attach_text.get()),
+                                          view=v_view.get())
                 self._reports_fill()
             info.config(text="Сохранено: %s" % Path(path).name)
             self._flash_status("Отчёт сохранён: %s" % Path(path).name)
@@ -7427,7 +7890,8 @@ class App:
             title, author, verdict, comment, include_comment = collect(True)
             content = self._compose_export(title, author, verdict, "html",
                                            v_length.get(), comment, include_comment,
-                                           bool(v_attach_text.get()))
+                                           bool(v_attach_text.get()),
+                                           view=v_view.get())
             path = filedialog.asksaveasfilename(
                 defaultextension=".html",
                 initialfile=(report_slug(title, fallback="отчёт")) + ".html",
@@ -7437,31 +7901,87 @@ class App:
             Path(path).write_text(content, encoding="utf-8")
             self._store_report_record(title, author, verdict, v_length.get(),
                                       comment, include_comment,
-                                      bool(v_attach_text.get()))
+                                      bool(v_attach_text.get()),
+                                      view=v_view.get())
             self._reports_fill()
             info.config(text="HTML сохранён: %s" % Path(path).name)
             self._flash_status("Отчёт сохранён: %s" % Path(path).name)
 
+        def do_save_pdf():
+            """Экспорт PDF: печатная версия текущего отчёта (рецензия).
+            Бэкенд — собственный генератор (pdf_export); если шрифт с
+            кириллицей не найден — понятное сообщение и подсказка про HTML."""
+            title, author, verdict, comment, include_comment = collect(True)
+            ok, reason = self._pdf_available()
+            if not ok:
+                messagebox.showinfo(
+                    "Экспорт PDF",
+                    reason + "\n\nАльтернатива: «Сохранить HTML» — откройте файл "
+                             "в браузере и распечатайте в PDF (Ctrl+P).",
+                    parent=dlg)
+                info.config(text="PDF недоступен")
+                return None
+            content = self._compose_export(title, author, verdict, "review",
+                                           v_length.get(), comment, include_comment,
+                                           bool(v_attach_text.get()),
+                                           view=v_view.get())
+            path = filedialog.asksaveasfilename(
+                defaultextension=".pdf",
+                initialfile=(report_slug(title, fallback="отчёт")) + ".pdf",
+                filetypes=[("PDF", "*.pdf")])
+            if not path:
+                return None
+            try:
+                data = self._build_pdf_bytes(content, title)
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Экспорт PDF", "Не удалось создать PDF: %s" % exc,
+                                     parent=dlg)
+                info.config(text="Ошибка PDF")
+                return None
+            Path(path).write_bytes(data)
+            self._store_report_record(title, author, verdict, v_length.get(),
+                                      comment, include_comment,
+                                      bool(v_attach_text.get()),
+                                      view=v_view.get())
+            self._reports_fill()
+            info.config(text="PDF сохранён: %s" % Path(path).name)
+            self._flash_status("PDF сохранён: %s" % Path(path).name)
+            return path
+
         brow = tk.Frame(dlg)
         brow.pack(fill="x", padx=10, pady=10)
-        tk.Button(brow, text="Копировать в буфер", command=do_copy).pack(side="left", padx=2)
-        tk.Button(brow, text="Сохранить .txt", command=do_save).pack(side="left", padx=2)
-        tk.Button(brow, text="Сохранить HTML", command=do_save_html).pack(side="left", padx=2)
-        tk.Button(brow, text="Закрыть", command=dlg.destroy).pack(side="right", padx=2)
+        tip(tk.Button(brow, text="Копировать в буфер", command=do_copy),
+            "Копировать в буфер — скопировать ровно то, что в предпросмотре.").pack(
+            side="left", padx=2)
+        tip(tk.Button(brow, text="Сохранить .txt", command=do_save),
+            "Сохранить .txt — записать текущий отчёт в текстовый файл.").pack(
+            side="left", padx=2)
+        tip(tk.Button(brow, text="Сохранить HTML", command=do_save_html),
+            "Сохранить HTML — самодостаточный файл для просмотра в браузере.").pack(
+            side="left", padx=2)
+        tip(tk.Button(brow, text="Экспорт PDF", command=do_save_pdf),
+            "PDF — создать печатную версию текущего отчёта.").pack(side="left", padx=2)
+        tip(tk.Button(brow, text="Закрыть", command=dlg.destroy),
+            "Закрыть окно экспорта (отчёт остаётся в предпросмотре).").pack(
+            side="right", padx=2)
 
         refresh_preview()
 
         # ссылки на переменные для тестов/автоматизации
         dlg.v_title, dlg.v_author = v_title, v_author
         dlg.v_verdict, dlg.v_format, dlg.v_length = v_verdict, v_format, v_length
+        dlg.v_view = v_view
         dlg.do_copy, dlg.do_save = do_copy, do_save
         dlg.do_save_html = do_save_html
+        dlg.do_save_pdf = do_save_pdf
         dlg.comment_box = comment_box
         dlg.v_social_comment = v_social_comment
         dlg.v_attach_text = v_attach_text
         dlg.comment_combo = hist_combo
         dlg.preview = preview
         dlg.refresh_preview = refresh_preview
+        dlg.tooltip_widgets = tips
+        dlg.report_view_label = lbl_view
 
     def _help(self, event=None):
         existing = getattr(self, "help_win", None)
@@ -7677,6 +8197,14 @@ class App:
         self._apply_accent()
 
     def _settings_apply(self):
+        # многострочное поле «Информация о рецензенте» переносим в настройку
+        box = getattr(self, "settings_reviewer_info_box", None)
+        if box is not None:
+            try:
+                if box.winfo_exists():
+                    self.var_reviewer_info.set(box.get("1.0", "end-1c").strip())
+            except Exception:
+                pass
         self._save_settings()
         set_tooltips_enabled(self.var_show_tooltips.get())
         self._apply_accent()
@@ -7697,7 +8225,7 @@ class App:
                 pass
         win = tk.Toplevel(self.root)
         win.title("Настройки")
-        win.geometry("620x720")
+        win.geometry("640x860")
         self.settings_win = win
         activate_window(win, self.root)
 
@@ -7738,20 +8266,59 @@ class App:
         add_tooltip(e_reviewer, "Подставляется в подпись рецензии и HTML.")
 
         # Бренд-подпись: последняя строка всех выгрузок и панели.
-        # Пустой brand_line → подпись не выводится.
-        tk.Label(win, text="Бренд-подпись (brand_line; пусто — подписи нет):").pack(
+        # Пустой brand_line → остаётся только статичная часть «crafted by ПараТел».
+        tk.Label(win, text="Бренд-подпись (brand_line; пусто — только crafted by):").pack(
             anchor="w", padx=10, pady=(8, 0))
         e_brand = tk.Entry(win, textvariable=self.var_brand_line, width=60)
         e_brand.pack(fill="x", padx=10)
         set_placeholder(e_brand, "Например: Рецензия создана в «SLOPOBLUD»")
         add_tooltip(e_brand, "Последняя строка всех выгрузок и панели. "
-                             "Пустое поле — подписи нет.")
-        tk.Label(win, text="crafted by (вторая часть подписи):").pack(
+                             "Пустое поле — остаётся только подпись "
+                             "«crafted by ПараТел».")
+        lbl_crafted = tk.Label(win, anchor="w",
+                               text="Статичная подпись: %s (не изменяется)" % DEFAULT_CRAFTED_BY)
+        lbl_crafted.pack(anchor="w", padx=10, pady=(4, 0))
+        add_tooltip(lbl_crafted, "Подпись «crafted by ПараТел» всегда выводится "
+                                 "внизу отчёта и в PDF, её нельзя изменить.")
+
+        # Информация о рецензенте (многострочная, необязательная).
+        tk.Label(win, text="Информация о рецензенте (необязательно):").pack(
+            anchor="w", padx=10, pady=(8, 0))
+        info_box = tk.Text(win, height=3, width=60, wrap="word")
+        info_box.pack(fill="x", padx=10)
+        try:
+            info_box.insert("1.0", self.var_reviewer_info.get())
+        except Exception:
+            pass
+        add_tooltip(info_box, "Этот текст будет отображаться в экспортируемой рецензии.")
+        self.settings_reviewer_info_box = info_box
+        tk.Label(win, text="Положение информации о рецензенте:").pack(
             anchor="w", padx=10, pady=(4, 0))
-        e_crafted = tk.Entry(win, textvariable=self.var_crafted_by, width=60)
-        e_crafted.pack(fill="x", padx=10)
-        set_placeholder(e_crafted, "Например: crafted by ПараТел")
-        add_tooltip(e_crafted, "Вторая часть бренд-подписи.")
+        rirow = tk.Frame(win)
+        rirow.pack(anchor="w", padx=10)
+        for pos in REVIEWER_INFO_POSITIONS:
+            rb = tk.Radiobutton(rirow, text=REVIEWER_INFO_LABELS[pos], value=pos,
+                                variable=self.var_reviewer_info_pos)
+            rb.pack(side="left", padx=4)
+            add_tooltip(rb, "По умолчанию — снизу рецензии, перед crafted by ПараТел.")
+
+        # Смайлики версии для соцсетей.
+        tk.Label(win, text="Смайлики для соцсетей:").pack(anchor="w", padx=10, pady=(8, 0))
+        cb_emoji = tk.Checkbutton(win, text="Использовать смайлики в версии для соцсетей",
+                                  variable=self.var_social_emoji)
+        cb_emoji.pack(anchor="w", padx=10)
+        add_tooltip(cb_emoji, "Отключение убирает эмодзи только из версии для "
+                              "соцсетей; факты и числа не меняются.")
+        self.settings_emoji_check = cb_emoji
+        tk.Label(win, text="Стиль:").pack(anchor="w", padx=10, pady=(4, 0))
+        erow = tk.Frame(win)
+        erow.pack(anchor="w", padx=10)
+        for st_name in EMOJI_STYLES:
+            rb = tk.Radiobutton(erow, text=st_name, value=st_name,
+                                variable=self.var_social_emoji_style)
+            rb.pack(side="left", padx=4)
+            add_tooltip(rb, "Стиль смайликов версии для соцсетей: минимальный / "
+                            "стандартный / выразительный / без смайликов.")
 
         tk.Label(win, text="Папка датасетов:").pack(anchor="w", padx=10, pady=(8, 0))
         drow = tk.Frame(win)
@@ -8982,24 +9549,10 @@ class App:
                                  parent=self.root)
             return plan
         cat = self.mb_base.get_category(cat_id) or {}
-        summary = ("Файл содержит: %d значений\n"
-                   "Новых фрагментов: %d\n"
-                   "Уже существующих: %d\n"
-                   "Дубликатов внутри файла: %d\n"
-                   "Пустых значений: %d\n"
-                   "Разделитель: %s" % (
-                       plan["total"], len(plan["new"]), len(plan["existing"]),
-                       len(plan["duplicates_inside"]), plan["empty"],
-                       plan["separator"]))
-        if plan.get("other_categories"):
-            lines = ["Фрагмент уже есть в другой категории:"]
-            for item in plan["other_categories"][:10]:
-                lines.append("«%s» — %s" % (item["text"],
-                                            ", ".join(item["categories"])))
-            lines.append("")
-            lines.append("Межкакатегорийные совпадения допустимы и не удаляются "
-                         "автоматически.")
-            summary += "\n\n" + "\n".join(lines)
+        cat_name = cat.get("name", "?")
+        # Дубликат — только одинаковый фрагмент ВНУТРИ одной категории.
+        # Тот же фрагмент в другой категории — НЕ дубликат (мультикатегорийность).
+        summary = import_fragment_summary(plan, cat_name)
         if not messagebox.askyesno(
                 "Импорт фрагментов",
                 "%s\n\nДобавить новые фрагменты в категорию «%s»?" % (

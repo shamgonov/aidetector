@@ -629,9 +629,10 @@ def test_textmarks_brand_preview():
     brand = mt.brand_signature('Рецензия создана в "SLOPOBLUD"', "ПараТел")
     check("бренд-подпись: формат по умолчанию",
           brand == 'Рецензия создана в "SLOPOBLUD" · crafted by ПараТел', brand)
-    check("бренд-подпись: пустой brand_line → пустая строка",
-          mt.brand_signature("", "ПараТел") == ""
-          and mt.brand_signature("   ", "ПараТел") == "")
+    check("бренд-подпись: пустой brand_line → только статичная crafted by ПараТел",
+          mt.brand_signature("", "ПараТел") == mt.DEFAULT_CRAFTED_BY
+          and mt.brand_signature("   ", "") == mt.DEFAULT_CRAFTED_BY
+          and "crafted by ПараТел" in mt.DEFAULT_CRAFTED_BY)
 
     b = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
                             "Критик", "полный", "2026-12-31", brand=brand)
@@ -675,10 +676,13 @@ def test_textmarks_brand_preview():
           and "color:#999" in html)
     b_nb = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
                                "Критик", "полный", "2026-12-31", brand="")
-    check("пустой brand_line: подписи нет в .txt, соцсетях, HTML",
-          "SLOPOBLUD" not in b_nb["review"] and "crafted by" not in b_nb["review"]
+    check("пустой brand_line: SLOPOBLUD нет, crafted by ПараТел есть везде",
+          "SLOPOBLUD" not in b_nb["review"]
+          and "crafted by ПараТел" in b_nb["review"]
           and "SLOPOBLUD" not in b_nb["social"]
-          and "SLOPOBLUD" not in b_nb["html"])
+          and "crafted by ПараТел" in b_nb["social"]
+          and "SLOPOBLUD" not in b_nb["html"]
+          and "crafted by ПараТел" in b_nb["html"])
     # --- пункт 6: согласование числа (ещё раз, с одной и двумя неотмеченными)
     check("одна неотмеченная — «не отмечена»",
           "Категория Моветон не отмечена." in rev)
@@ -1792,9 +1796,10 @@ def gui_textmarks_brand_preview(tmp):
     app.var_crafted_by.set("ПараТел")
     app._save_settings()
     st = json.loads(mt.SETTINGS_FILE.read_text(encoding="utf-8"))
-    check("settings.json: brand_line и crafted_by сохраняются",
+    check("settings.json: brand_line сохраняется, crafted_by — статичная подпись",
           st.get("brand_line") == mt.DEFAULT_BRAND_LINE
-          and st.get("crafted_by") == "ПараТел")
+          and st.get("crafted_by") == mt.DEFAULT_CRAFTED_BY
+          and "crafted by ПараТел" in mt.DEFAULT_CRAFTED_BY)
     check("изоляция: settings пишутся в tmp, реальные data не тронуты",
           str(mt.SETTINGS_FILE).startswith(str(Path(tempfile.gettempdir()))))
     dlg.destroy()
@@ -4643,6 +4648,372 @@ def gui_sync_baseline(tmp):
           if _REAL_DATASETS_DIR.exists() else True)
 
 
+def test_task13_reports(tmp):
+    """Задача 13.1 (логика): мультикатегорийность, дубликаты, отчёты,
+    рецензент, компактный/расширенный вид, PDF, смайлики (A–H, J–L, N–R)."""
+    print("\n[20] Задача 13.1: мультикатегории, отчёты, рецензент, PDF, смайлики (A–R)")
+    import marker_base as mb
+    import pdf_export as pe
+
+    cats = [{"id": "cat-cliche", "name": "Клише", "color": "#FFD54F"},
+            {"id": "cat-ai", "name": "ИИ-маркер", "color": "#EF5350"},
+            {"id": "cat-rhyme", "name": "Тупая рифма", "color": "#74C0FC"}]
+    text = ("В неоновом свете серые здания молчат\n"
+            "И неон зовёт меня опять\n")
+    words = text.split()
+    idx_neon = words.index("неон")
+    # один и тот же фрагмент «неон» — сразу в двух категориях
+    marks = {idx_neon: [0, 1]}
+
+    # --- A: фрагмент принадлежит двум категориям
+    facts = mt.review_facts(text, words, marks, [], cats)
+    fr = [f for f in facts["fragments"] if "неон" in f["text"]]
+    check("A: фрагмент может принадлежать двум категориям",
+          bool(fr) and fr[0]["category_names"] == ["Клише", "ИИ-маркер"]
+          and fr[0]["category_ids"] == ["cat-cliche", "cat-ai"]
+          and fr[0]["multi"] is True, str(fr[:1]))
+    check("A: структура фрагмента: позиции, источник, число повторов",
+          fr and fr[0]["start"] >= 0 and fr[0]["end"] > fr[0]["start"]
+          and fr[0]["source"] in (mt.SRC_MANUAL, mt.SRC_AUTO)
+          and fr[0]["repeat_count"] >= 1)
+
+    # --- E/F: в отчёте отображаются все категории фрагмента
+    b = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Тест", "Автор",
+                            "Критик", "полный", "2026-12-31")
+    rev, soc, html = b["review"], b["social"], b["html"]
+    check("E: в отчёте отображаются все категории фрагмента",
+          "«неон» — Клише, ИИ-маркер" in rev, rev[:400])
+    check("F: отображается «Клише, ИИ-маркер»", "Клише, ИИ-маркер" in rev)
+    check("F: повтор фрагмента в другой категории — с пояснением",
+          "тот же фрагмент" in rev)
+    check("F: в HTML у мультикатегорийного фрагмента перечислены категории",
+          "Категории: Клише, ИИ-маркер" in html)
+
+    # --- B/C: дубликаты — только внутри одной категории
+    base = mb.MarkerBase.create(tmp / "bases13" / "b1", name="b1")
+    c1 = base.add_category("Клише")
+    c2 = base.add_category("ИИ-маркер")
+    base.add_fragment(c1["id"], "неон")
+    base.add_fragment(c2["id"], "неон")
+    check("B: одинаковый фрагмент в разных категориях — не дубликат",
+          len(base.fragments(c1["id"])) == 1
+          and len(base.fragments(c2["id"])) == 1
+          and len(mb.fragment_categories(base, "неон")) == 2)
+    d = mb.fragment_duplicate_check(base, c1["id"], "НЕОН")
+    check("C: дубликат внутри одной категории определяется",
+          d["duplicate"] is True and d["fragment"] is not None)
+    check("B: межкатегорийное совпадение не считается дубликатом",
+          [o["category_name"] for o in d["other_categories"]] == ["ИИ-маркер"])
+    rec = mb.fragment_record(base, base.find_fragment(c1["id"], "неон"), 10, 14)
+    check("A/B: структура фрагмента базы со всеми категориями",
+          set(rec["category_ids"]) == {c1["id"], c2["id"]}
+          and {c["name"] for c in rec["categories"]} == {"Клише", "ИИ-маркер"}
+          and rec["start"] == 10 and rec["end"] == 14 and rec["fragment_id"])
+
+    # --- D: импорт показывает дубликаты и межкатегорийные совпадения
+    fpath = tmp / "frag13.txt"
+    fpath.write_text("бетон\nнеон\nмоветон\nбетон\n", encoding="utf-8")
+    plan = mb.fragment_plan(base, c1["id"], fpath)
+    check("D: план импорта: новые/существующие/дубликаты/межкатегорийные",
+          plan["new"] == ["бетон", "моветон"]
+          and plan["existing"] == ["неон"]
+          and plan["duplicates_inside"] == ["бетон"]
+          and any(x["text"] == "неон" for x in plan["other_categories"]),
+          str(plan))
+    summ = mt.import_fragment_summary(plan, "Клише")
+    check("D: сообщение импорта показывает дубликаты и межкатегорийные совпадения",
+          "Новых фрагментов: 2" in summ
+          and "Уже существующих в категории «Клише»: 1" in summ
+          and "Совпадений с другими категориями: 1" in summ
+          and "Дубликатов внутри файла: 1" in summ
+          and "«неон» также есть в категории «ИИ-маркер»." in summ
+          and "не считается дубликатом" in summ, summ)
+    res = mb.apply_fragment_plan(base, c1["id"], plan)
+    check("D: импортированы только новые фрагменты (неон не задублирован)",
+          res["added"] == 2 and len(base.fragments(c1["id"])) == 3)
+
+    # --- G/H: статичная подпись crafted by ПараТел
+    check("G: crafted by ПараТел всегда присутствует",
+          all("crafted by ПараТел" in b[k] for k in ("review", "social", "html")))
+    b_empty = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Т", "А",
+                                  "Рецензент-Взломщик", "средний", "2026-12-31",
+                                  brand="")
+    check("H: crafted by ПараТел нельзя заменить данными рецензента",
+          "crafted by ПараТел" in b_empty["review"]
+          and "crafted by Рецензент-Взломщик" not in b_empty["review"]
+          and "crafted by ПараТел" in b_empty["social"]
+          and "crafted by ПараТел" in b_empty["html"])
+    check("H: crafted_by из настроек игнорируется (статичная подпись)",
+          mt.brand_signature(mt.DEFAULT_BRAND_LINE, "Другой") ==
+          mt.DEFAULT_BRAND_LINE + " · crafted by ПараТел"
+          and mt.brand_signature("", "Другой") == mt.DEFAULT_CRAFTED_BY)
+    check("G: подпись — последняя строка рецензии и соцсетей",
+          rev.strip().splitlines()[-1] == "crafted by ПараТел"
+          and soc.strip().splitlines()[-1] == "crafted by ПараТел")
+
+    # --- I/J: информация о рецензенте
+    info = "Привет. Я Дима — музыкант.\nРешил оценить этот текст."
+    b_bottom = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Т", "А",
+                                   "Критик", "средний", "2026-12-31",
+                                   reviewer_info=info,
+                                   reviewer_info_pos=mt.REVIEWER_INFO_BOTTOM)
+    b_top = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Т", "А",
+                                "Критик", "средний", "2026-12-31",
+                                reviewer_info=info,
+                                reviewer_info_pos=mt.REVIEWER_INFO_TOP)
+    rev_b, rev_t = b_bottom["review"], b_top["review"]
+    check("I: информация рецензента отображается в рецензии",
+          "Информация о рецензенте" in rev_b
+          and "Привет. Я Дима — музыкант." in rev_b
+          and "Решил оценить этот текст." in rev_b)
+    check("J: положение «снизу» — после «Вывода», перед crafted by",
+          rev_b.index("Вывод") < rev_b.index("Информация о рецензенте")
+          < rev_b.index("crafted by ПараТел"))
+    check("J: положение «сверху» — первая секция рецензии",
+          rev_t.index("Информация о рецензенте") < rev_t.index("Общая характеристика"))
+    check("J: информация о рецензенте не заменяет crafted by ПараТел",
+          "crafted by ПараТел" in rev_b and "crafted by ПараТел" in rev_t)
+    b_noinfo = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Т", "А", "Р",
+                                   "средний", "2026-12-31", reviewer_info="   ")
+    check("J: пустая информация о рецензенте — секции нет",
+          "Информация о рецензенте" not in b_noinfo["review"])
+
+    # --- K/L: компактный и расширенный вид отчёта
+    b_full = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Т", "А", "Р",
+                                 "полный", "2026-12-31", attach_text=True,
+                                 view=mt.REVIEW_VIEW_EXTENDED)
+    b_comp = mt.build_review_all(text, words, marks, [], cats, "ИИ", "Т", "А", "Р",
+                                 "полный", "2026-12-31", attach_text=True,
+                                 view=mt.REVIEW_VIEW_COMPACT)
+    check("K: компактный отчёт короче расширенного",
+          len(b_comp["review"]) < len(b_full["review"]))
+    check("K: компактный — счётчики, категории и краткое основание без цитат",
+          "Объём:" in b_comp["review"]
+          and "Клише — 1 фрагм." in b_comp["review"]
+          and "Основание:" in b_comp["review"]
+          and "«неон»" not in b_comp["review"]
+          and "Текст с пометками" not in b_comp["review"])
+    check("L: расширенный содержит подробные блоки (цитаты и текст с пометками)",
+          "«неон»" in b_full["review"]
+          and "Текст с пометками" in b_full["review"]
+          and ">>неон<< (Клише; ИИ-маркер)" in b_full["review"])
+    check("K: в компактном HTML нет цитат и описаний",
+          "«неон»" not in b_comp["html"] and "— 1 фрагм." in b_comp["html"])
+
+    # --- R: смайлики версии для соцсетей
+    secs = b_full["sections"]
+    soc_on = mt.render_review_social(secs, "Тест", "Автор", "Критик", "ИИ",
+                                     "средний", emoji_style=mt.EMOJI_STYLE_STANDARD,
+                                     use_emoji=True)
+    soc_off = mt.render_review_social(secs, "Тест", "Автор", "Критик", "ИИ",
+                                      "средний", emoji_style=mt.EMOJI_STYLE_STANDARD,
+                                      use_emoji=False)
+    check("R: отключение смайликов убирает эмодзи только из соцсетей",
+          "🎼" in soc_on and "🎼" not in soc_off
+          and "Объём:" in soc_off and "Объём:" in soc_on
+          and "crafted by ПараТел" in soc_off)
+    soc_none = mt.render_review_social(secs, "Тест", "Автор", "Критик", "ИИ",
+                                       "средний", emoji_style=mt.EMOJI_STYLE_NONE)
+    check("R: стиль «без смайликов» = отключение",
+          not any(e in soc_none for e in ("🎼", "⚖️", "📋", "🔴", "✅", "💭"))
+          and "ВЕРДИКТ: ИИ" in soc_none)
+    soc_min = mt.render_review_social(secs, "Тест", "Автор", "Критик", "ИИ",
+                                      "средний", emoji_style=mt.EMOJI_STYLE_MINIMAL)
+    soc_exp = mt.render_review_social(secs, "Тест", "Автор", "Критик", "ИИ",
+                                      "средний",
+                                      emoji_style=mt.EMOJI_STYLE_EXPRESSIVE)
+    check("R: стили смайликов: минимальный / выразительный",
+          "🎼" in soc_min and "📋" not in soc_min and "🔴" not in soc_min
+          and "🎼🎵" in soc_exp and "⚖️📊" in soc_exp)
+    check("R: факты от смайликов не меняются",
+          "Объём:" in soc_min and "Объём:" in soc_exp
+          and "crafted by ПараТел" in soc_exp)
+    check("R: встроенный набор SOCIAL_EMOJI содержит нужные группы",
+          all(k in mt.SOCIAL_EMOJI for k in ("music", "positive", "warning",
+                                             "analysis", "ai", "human",
+                                             "comment", "result"))
+          and "🎼" in mt.SOCIAL_EMOJI["music"])
+
+    # --- N/O/P: PDF
+    ok, reason = pe.pdf_backend_info()
+    check("N: PDF-бэкенд либо доступен, либо даёт понятную причину",
+          ok or ("PDF" in reason and len(reason) > 20), reason)
+    if ok:
+        pdf = pe.build_pdf(b_full["review"], title="Тест 13.1")
+        check("N: PDF начинается с %PDF и имеет формат A4",
+              pdf.startswith(b"%PDF-1.4")
+              and b"/MediaBox [0 0 595.28 841.89]" in pdf)
+        pdf_text = pe.extract_pdf_text(pdf)
+        check("O: PDF поддерживает кириллицу (обратное чтение текста)",
+              "Рецензия" in pdf_text and "Объём:" in pdf_text
+              and "Клише" in pdf_text, pdf_text[:120])
+        check("P: PDF содержит crafted by ПараТел",
+              "crafted by ПараТел" in pdf_text)
+        font = pe._load_font(pe.find_cyrillic_font())
+        max_w = pe.A4_WIDTH - 2 * pe.DEFAULT_MARGIN_MM * pe.MM_TO_PT
+        lines = pe.layout_lines(font, pe.sanitize_for_font(font, b_full["review"]),
+                                11.0, max_w)
+        check("N: PDF без горизонтального переполнения (перенос по словам)",
+              bool(lines) and all(font.text_width(l, 11.0) <= max_w + 0.01
+                                  for l in lines))
+        long_pdf = pe.build_pdf("строка отчёта\n" * 200, title="Много страниц")
+        pages = int(re.search(rb"/Count (\d+)", long_pdf).group(1))
+        check("N: длинный отчёт разбивается на несколько страниц", pages > 1,
+              "pages=%d" % pages)
+        check("N: PDF содержит заголовок и автора (кириллица)",
+              "Рецензия:" in pdf_text and "Автор:" in pdf_text)
+    else:
+        check("O: PDF кириллица (backend недоступен — пропущено)", True, reason)
+        check("P: PDF crafted by ПараТел (backend недоступен — пропущено)", True, reason)
+
+    # --- S: реальная data/ не изменялась
+    check("S: реальная data/datasets не изменена тестами",
+          (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) == _REAL_DS_SNAPSHOT
+           if _REAL_DATASETS_DIR.exists() else True))
+
+
+def gui_task13_reports(tmp):
+    """Задача 13.1 (GUI): настройки рецензента и смайликов сохраняются,
+    вид отчёта, tooltip в окнах отчётов, кнопка PDF (I, M, N, Q)."""
+    print("\n[21] Задача 13.1 GUI: настройки, вид отчёта, tooltip, кнопка PDF")
+    import tkinter as tk
+    import pdf_export as pe
+
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+    make_workspace()
+    root = tk.Tk()
+    root.geometry("1280x760")
+    app = mt.App(root)
+    app.opt_clip.set(False)
+    root.update_idletasks()
+    root.update()
+
+    song = ("В неоновом свете серые здания молчат\n"
+            "И неон зовёт меня опять\n")
+    app._load_text(song, None)
+    root.update()
+    app.marks = {7: [0, 1]}
+    app.pairs = []
+    app._render_marks()
+    app._refresh_report()
+    root.update()
+
+    # --- I/Q: настройки сохраняются и читаются после перезапуска
+    app.var_reviewer_info.set("Привет. Я Дима — музыкант.")
+    app.var_reviewer_info_pos.set(mt.REVIEWER_INFO_TOP)
+    app.var_social_emoji.set(False)
+    app.var_social_emoji_style.set(mt.EMOJI_STYLE_MINIMAL)
+    app.var_report_view.set(mt.REVIEW_VIEW_COMPACT)
+    app._save_settings()
+    st = json.loads(mt.SETTINGS_FILE.read_text(encoding="utf-8"))
+    check("I: информация рецензента сохраняется в settings.json",
+          st.get("reviewer_info") == "Привет. Я Дима — музыкант."
+          and st.get("reviewer_info_pos") == mt.REVIEWER_INFO_TOP, str(st.get("reviewer_info")))
+    check("Q: настройка смайликов сохраняется",
+          st.get("social_emoji") is False
+          and st.get("social_emoji_style") == mt.EMOJI_STYLE_MINIMAL)
+    check("Q: вид отчёта сохраняется", st.get("report_view") == mt.REVIEW_VIEW_COMPACT)
+    app._on_close()
+    root.update()
+    root2 = tk.Tk()
+    app2 = mt.App(root2)
+    app2.opt_clip.set(False)
+    root2.update()
+    check("I: после перезапуска информация рецензента читается",
+          app2.var_reviewer_info.get() == "Привет. Я Дима — музыкант."
+          and app2.var_reviewer_info_pos.get() == mt.REVIEWER_INFO_TOP)
+    check("Q: после перезапуска смайлики и вид отчёта читаются",
+          app2.var_social_emoji.get() is False
+          and app2.var_social_emoji_style.get() == mt.EMOJI_STYLE_MINIMAL
+          and app2.var_report_view.get() == mt.REVIEW_VIEW_COMPACT)
+
+    # --- окно настроек: поля и подсказки
+    app2._open_settings()
+    root2.update()
+    sw = app2.settings_win
+    check("I: в настройках есть поле «Информация о рецензенте»",
+          getattr(app2, "settings_reviewer_info_box", None) is not None
+          and "Дима" in app2.settings_reviewer_info_box.get("1.0", "end-1c"))
+    check("M: у поля рецензента есть tooltip",
+          "рецензии" in (mt.get_tooltip_text(app2.settings_reviewer_info_box) or ""))
+    check("Q: в настройках есть переключатель смайликов и стиля",
+          getattr(app2, "settings_emoji_check", None) is not None
+          and mt.get_tooltip_text(app2.settings_emoji_check))
+    sw.destroy()
+    root2.update()
+
+    # --- диалог экспорта: вид отчёта, tooltips, PDF
+    app2._load_text(song, None)
+    root2.update()
+    app2.marks = {7: [0, 1]}
+    app2.pairs = []
+    app2._render_marks()
+    root2.update()
+    app2.var_report_view.set(mt.REVIEW_VIEW_EXTENDED)
+    app2._export_report()
+    root2.update()
+    dlg = app2.export_win
+    tw = list(getattr(dlg, "tooltip_widgets", []))
+    check("M: в окне экспорта есть tooltip-виджеты",
+          len(tw) >= 10 and all(mt.get_tooltip_text(w) for w in tw), str(len(tw)))
+    check("M: tooltip на виде отчёта и кнопке PDF",
+          any("Компактный режим" in (mt.get_tooltip_text(w) or "") for w in tw)
+          and any("PDF" in (mt.get_tooltip_text(w) or "") for w in tw))
+    check("M: переключатель вида отчёта в диалоге",
+          hasattr(dlg, "v_view") and dlg.v_view.get() in mt.REVIEW_VIEWS)
+    dlg.v_format.set("review")
+    dlg.v_view.set(mt.REVIEW_VIEW_COMPACT)
+    root2.update()
+    pv_comp = dlg.preview.get("1.0", "end-1c")
+    dlg.v_view.set(mt.REVIEW_VIEW_EXTENDED)
+    root2.update()
+    pv_ext = dlg.preview.get("1.0", "end-1c")
+    check("K: предпросмотр: компактный короче расширенного",
+          len(pv_comp) < len(pv_ext))
+    check("I: предпросмотр содержит информацию о рецензенте",
+          "Информация о рецензенте" in pv_ext)
+
+    out_pdf = tmp / "task13_report.pdf"
+    real_save = mt.filedialog.asksaveasfilename
+    mt.filedialog.asksaveasfilename = lambda *a, **k: str(out_pdf)
+    _AutoBox.infos = []
+    dlg.do_save_pdf()
+    mt.filedialog.asksaveasfilename = real_save
+    root2.update()
+    ok_pdf, reason = app2._pdf_available()
+    if ok_pdf:
+        check("N(GUI): кнопка «Экспорт PDF» создаёт PDF",
+              out_pdf.exists() and out_pdf.read_bytes().startswith(b"%PDF-1.4"))
+        check("P(GUI): PDF содержит crafted by ПараТел",
+              "crafted by ПараТел" in pe.extract_pdf_text(out_pdf.read_bytes()))
+    else:
+        check("N(GUI): PDF недоступен — понятное сообщение",
+              any("PDF" in s for s in _AutoBox.infos), str(_AutoBox.infos[-1:]))
+    dlg.destroy()
+    root2.update()
+
+    # --- вкладка «Отчёты» окна «База»: кнопка PDF и подсказки
+    app2._open_base()
+    root2.update()
+    btn = getattr(app2, "base_reports_pdf_btn", None)
+    check("M: во вкладке «Отчёты» есть кнопка PDF с tooltip",
+          btn is not None and bool(mt.get_tooltip_text(btn))
+          and bool(mt.get_tooltip_text(app2.base_reports_list)))
+    check("N(GUI): метод экспорта PDF из вкладки «Отчёты» есть",
+          callable(getattr(app2, "_reports_pdf_export", None)))
+    try:
+        app2.base_win.destroy()
+    except Exception:
+        pass
+    app2._on_close()
+    root2.update()
+    check("S(GUI): реальная data/datasets не изменена тестами",
+          (sorted(p.name for p in _REAL_DATASETS_DIR.iterdir()) == _REAL_DS_SNAPSHOT
+           if _REAL_DATASETS_DIR.exists() else True))
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -4677,6 +5048,8 @@ def main():
         gui_data_sync(tmp)
         test_sync_baseline_and_deletions(tmp)
         gui_sync_baseline(tmp)
+        test_task13_reports(tmp)
+        gui_task13_reports(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

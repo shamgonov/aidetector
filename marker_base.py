@@ -2558,6 +2558,69 @@ def cross_category_matches(base, text):
     return out
 
 
+def fragment_categories(base, text):
+    """Все категории фрагмента (мультикатегорийность, задача 13.1).
+
+    Один и тот же фрагмент (по normalized / алиасам) может находиться в
+    НЕСКОЛЬКИХ категориях — это НЕ дубликат. Дубликат — только одинаковый
+    normalized ВНУТРИ одной категории.
+
+    Возвращает [{"id", "name"}] — стабильные category_id и имена категорий
+    (в порядке категорий базы)."""
+    norm = normalize_fragment(text)
+    if not norm:
+        return []
+    out = []
+    for cat, _f in base.find_fragment_anywhere(text):
+        cid = cat.get("id") or ""
+        if any(c["id"] == cid for c in out):
+            continue
+        out.append({"id": cid, "name": cat.get("name", "?")})
+    return out
+
+
+def fragment_record(base, frag, start=None, end=None):
+    """Структура фрагмента для отчёта (задача 13.1):
+    {text, fragment_id, category_ids, categories, start, end}.
+
+    Все категории фрагмента берутся из базы по normalized (стабильные
+    category_id), а не только из категории, где лежит запись."""
+    text = str((frag or {}).get("text") or "")
+    cats = fragment_categories(base, text)
+    if not cats:
+        cats = [{"id": (frag or {}).get("category_id") or "",
+                 "name": (frag or {}).get("category_name") or ""}]
+    return {
+        "text": text,
+        "fragment_id": (frag or {}).get("id") or "",
+        "category_ids": [c["id"] for c in cats],
+        "categories": cats,
+        "start": start,
+        "end": end,
+    }
+
+
+def fragment_duplicate_check(base, cat_id, text):
+    """Проверка дубликата ВНУТРИ одной категории.
+
+    Возвращает {"duplicate": bool, "fragment": запись|None,
+    "other_categories": [{"category_id","category_name","fragment_id"}...]}.
+    Одинаковый фрагмент в другой категории — НЕ дубликат."""
+    norm = normalize_fragment(text)
+    if not norm:
+        return {"duplicate": False, "fragment": None, "other_categories": []}
+    dup = base.find_fragment(cat_id, text)
+    others = []
+    for cat, f in base.find_fragment_anywhere(text):
+        if cat.get("id") == cat_id:
+            continue
+        others.append({"category_id": cat.get("id"),
+                       "category_name": cat.get("name"),
+                       "fragment_id": f.get("id")})
+    return {"duplicate": dup is not None, "fragment": dup,
+            "other_categories": others}
+
+
 def cleanup_fragment_file(path, backups_root, keep_values=None,
                           operation="cleanup_duplicates", session=""):
     """Очистить исходный файл фрагментов от дубликатов. ПЕРЕД изменением
