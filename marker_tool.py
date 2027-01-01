@@ -305,14 +305,51 @@ def load_marks(name):
     return {}, []
 
 
-def save_marks(name, marks, pairs):
+def save_marks(name, marks, pairs, mark_meta=None, auto_exclusions=None):
     """Сохранение разметки. Формат marks — {word_index: [cat_index, ...]};
     старые файлы с {word_index: cat_index} читаются norm_marks при загрузке,
-    при сохранении всегда пишется новый формат."""
+    при сохранении всегда пишется новый формат.
+
+    mark_meta и auto_exclusions — НЕОБЯЗАТЕЛЬНЫЕ дополнительные ключи файла
+    (источник метки manual/auto и ручные исключения авторазметки). Старые
+    файлы без них читаются как раньше; старые версии станка просто
+    игнорируют новые ключи."""
     MARKS_DIR.mkdir(parents=True, exist_ok=True)
     d = {"marks": {str(k): list(v) for k, v in norm_marks(marks).items()},
          "pairs": [list(pr) for pr in pairs]}
+    if mark_meta:
+        d["mark_meta"] = {"%d|%s" % (int(k[0]), k[1]): dict(v)
+                          for k, v in mark_meta.items()
+                          if isinstance(k, (tuple, list)) and len(k) == 2}
+    if auto_exclusions:
+        d["auto_exclusions"] = list(auto_exclusions)
     marks_path(name).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def load_marks_extras(name):
+    """Дополнительные данные разметки: {"mark_meta": {...},
+    "auto_exclusions": [...]}. У старых файлов их нет — возвращаются пустые
+    структуры (обратная совместимость)."""
+    out = {"mark_meta": {}, "auto_exclusions": []}
+    p = marks_path(name)
+    if not p.exists():
+        return out
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    meta = {}
+    for k, v in (d.get("mark_meta") or {}).items():
+        try:
+            wi, key = str(k).split("|", 1)
+            meta[(int(wi), key)] = dict(v or {})
+        except Exception:
+            continue
+    out["mark_meta"] = meta
+    ex = d.get("auto_exclusions")
+    if isinstance(ex, list):
+        out["auto_exclusions"] = [dict(e) for e in ex if isinstance(e, dict)]
+    return out
 
 
 def drop_marks(name):
@@ -929,6 +966,81 @@ def text_with_marks(text, words, spans, marks, cats):
         pos = e
     out.append(text[pos:])
     return "".join(out)
+
+
+# ---------------------------------------------------------------- автоанализ
+
+# Режимы повторного автоанализа (ТЗ раздел 6). По умолчанию — безопасный:
+# добавляются только новые совпадения, ручные метки и ручные исключения
+# не трогаются.
+AUTO_MODE_NEW = "Добавить только новые совпадения"
+AUTO_MODE_AUTO = "Пересчитать только автоматические метки"
+AUTO_MODE_ALL = "Пересчитать всю разметку"
+AUTO_MODES = (AUTO_MODE_NEW, AUTO_MODE_AUTO, AUTO_MODE_ALL)
+
+# Источники метки: ручная, автоматическая, ручная отмена автоматической.
+SRC_MANUAL = "manual"
+SRC_AUTO = "auto"
+SRC_EXCLUDED = "manual_exclusion"
+
+
+def cat_key(cat):
+    """Стабильный ключ категории станка: id базы маркеров, иначе имя.
+    Ключом (а не индексом) помечаются источники меток, поэтому удаление
+    другой категории и сдвиг индексов не ломают привязку."""
+    if not isinstance(cat, dict):
+        return ""
+    return str(cat.get("id") or cat.get("name") or "")
+
+
+def marks_to_ranges(text, words, spans, marks, cats, meta=None):
+    """marks {индекс слова: [индексы категорий]} -> список mark_ranges.
+
+    mark_ranges — представление разметки через символьные офсеты:
+    [{start, end, text, category_id, category_name, category_index,
+      fragment_id, source, active}]. source: 'auto' — ВСЕ слова диапазона
+    помечены автоанализом, иначе 'manual'. fragments_id — id фрагмента
+    базы, если метка пришла из автоанализа."""
+    meta = meta or {}
+    out = []
+    for g in marked_groups(text, words, spans, marks, cats):
+        ci = g["cat"]
+        cat = cats[ci] if 0 <= ci < len(cats) else {}
+        key = cat_key(cat)
+        srcs, fid = set(), None
+        for i in g["word_indexes"]:
+            m = meta.get((i, key)) or {}
+            srcs.add(m.get("source") or SRC_MANUAL)
+            if m.get("fragment_id"):
+                fid = m["fragment_id"]
+        out.append({
+            "start": g["start"], "end": g["end"], "text": g["text"],
+            "category_id": cat.get("id") or "",
+            "category_name": cat.get("name") or "",
+            "category_index": ci,
+            "fragment_id": fid,
+            "source": SRC_AUTO if srcs == {SRC_AUTO} else SRC_MANUAL,
+            "active": True,
+        })
+    return out
+
+
+def ranges_to_marks(ranges, words, spans):
+    """mark_ranges -> {индекс слова: [индексы категорий]} (обратное
+    преобразование, совместимость с текущей разметкой по словам)."""
+    out = {}
+    for r in (ranges or []):
+        try:
+            s, e = int(r["start"]), int(r["end"])
+            ci = int(r["category_index"])
+        except Exception:
+            continue
+        for i, (ws, we) in enumerate(spans or []):
+            if ws >= s and we <= e:
+                cs = out.setdefault(i, [])
+                if ci not in cs:
+                    cs.append(ci)
+    return out
 
 
 def review_facts(text, words, marks, pairs, cats):
@@ -1996,6 +2108,12 @@ class App:
         # маркеров (без дубликатов, в категорию разметки). По умолчанию ВКЛ.
         self.var_auto_add_fragments = tk.BooleanVar(
             value=bool(st.get("auto_add_fragments", True)))
+        # Режим повторного автоанализа (по умолчанию — безопасный: только
+        # новые совпадения, ручные метки и ручные исключения не трогаются).
+        _auto_mode = str(st.get("autoanalysis_mode") or "").strip()
+        if _auto_mode not in AUTO_MODES:
+            _auto_mode = AUTO_MODE_NEW
+        self.var_auto_mode = tk.StringVar(value=_auto_mode)
         # Подсказки интерфейса (tooltip при наведении). По умолчанию ВКЛ.
         self.var_show_tooltips = tk.BooleanVar(
             value=bool(st.get("show_tooltips", True)))
@@ -2026,6 +2144,15 @@ class App:
         self.marks = {}
         self.pairs = []
         self.undo_stack = []
+        # Источник каждой метки: (индекс слова, ключ категории) -> {"source",
+        # "fragment_id", "category_id"}. Ключ категории — её стабильный id,
+        # поэтому сдвиг индексов категорий привязку не рвёт.
+        self.mark_meta = {}
+        # Ручные исключения авторазметки для ТЕКУЩЕГО текста: автоанализ не
+        # возвращает их при обычном повторном запуске (ТЗ раздел 7).
+        self.auto_exclusions = []
+        # Флаг «автоанализ уже идёт» — второй запуск не стартует.
+        self._auto_busy = False
         self.report_items = []
         self.report_labels = []
         self.pending_pair = None
@@ -2218,6 +2345,7 @@ class App:
             "dataset_dir": self.var_dataset_dir.get(),
             "tray": bool(self.var_tray.get()),
             "auto_add_fragments": bool(self.var_auto_add_fragments.get()),
+            "autoanalysis_mode": self.var_auto_mode.get(),
             "show_tooltips": bool(self.var_show_tooltips.get()),
             "custom_verdicts": self.custom_verdicts,
             "last_title": self.last_title,
@@ -2759,6 +2887,29 @@ class App:
         mid.pack(side="left", fill="both", expand=True, padx=4, pady=4)
         self.queue_label = tk.Label(mid, text="")
         self.queue_label.pack(anchor="w")
+        # Автоанализ: кнопка + выбор режима повторного запуска. Кнопка
+        # доступна всегда; при пустом тексте она просто сообщает, что
+        # сначала нужно вставить или открыть текст (ТЗ раздел 1).
+        auto_row = tk.Frame(mid)
+        auto_row.pack(side="top", fill="x", pady=(2, 2))
+        self.auto_btn = self._accent(tk.Button(
+            auto_row, text="Автоанализ", font=("TkDefaultFont", 10, "bold"),
+            command=self._run_autoanalysis))
+        self.auto_btn.pack(side="left")
+        add_tooltip(self.auto_btn,
+                    "Найти в текущем тексте слова и фразы из активной базы "
+                    "маркеров и подсветить их по соответствующим категориям.")
+        tk.Label(auto_row, text="режим:").pack(side="left", padx=(8, 2))
+        self.auto_mode_combo = ttk.Combobox(
+            auto_row, textvariable=self.var_auto_mode, width=36,
+            state="readonly", values=list(AUTO_MODES))
+        self.auto_mode_combo.pack(side="left")
+        self.auto_mode_combo.bind("<<ComboboxSelected>>",
+                                  lambda e: self._save_settings())
+        add_tooltip(self.auto_mode_combo,
+                    "Что делать при повторном автоанализе: добавить только "
+                    "новые совпадения (безопасно), пересчитать только "
+                    "автоматические метки или пересчитать всю разметку.")
         self.text = tk.Text(mid, wrap="word", font=self._text_font(), undo=False)
         self.text.pack(fill="both", expand=True)
         self.text.bind("<Button-1>", self._on_click)
@@ -2922,12 +3073,17 @@ class App:
 
     def _mb_save_marked_fragments(self, silent=False):
         """Сохранить размеченные фрагменты текущего текста в активную базу
-        маркеров. Категория берётся по стабильному category_id (при его
-        отсутствии — по имени; категория создаётся), фрагмент — исходный
-        текст размеченного диапазона. Дубликаты не создаются (дедуп базы:
-        category_id + normalized). Возвращает {"added": N, "skipped": M}."""
+        маркеров (кнопка «Сохранить фрагменты в базу» во вкладке «БАЗА»).
+
+        Для каждого размеченного фрагмента: точный текст, category_id,
+        category_name, normalized, kind (word/phrase). Дубликаты не
+        создаются; если фрагмент уже есть в другой категории — добавляется
+        связь с ней (мультикатегорийность). После сохранения индекс
+        помечается устаревшим (тяжёлая переиндексация не запускается).
+
+        Возвращает {"added": N, "skipped": M, "messages": [...]}."""
         if self.mb_base is None or not self.marks or not self.words:
-            return {"added": 0, "skipped": 0}
+            return {"added": 0, "skipped": 0, "messages": []}
         text = self.text.get("1.0", "end-1c")
         try:
             groups = marked_groups(text, self.words, self.spans,
@@ -2935,6 +3091,7 @@ class App:
         except Exception:
             groups = []
         added = skipped = 0
+        messages = []
         for g in groups:
             frag_text = (g.get("text") or "").strip()
             if not frag_text:
@@ -2942,37 +3099,19 @@ class App:
             for ci in (g.get("cats") or [g.get("cat")]):
                 if not isinstance(ci, int) or not (0 <= ci < len(self.cats)):
                     continue
-                cat = self.cats[ci]
-                base_cat = (self.mb_base.get_category(cat.get("id"))
-                            if cat.get("id") else None)
-                if base_cat is None:
-                    base_cat = self.mb_base.find_category_by_name(
-                        cat.get("name", ""))
-                if base_cat is None:
-                    try:
-                        base_cat = self.mb_base.add_category(
-                            cat.get("name", "Без имени"),
-                            cat.get("color", "#CCCCCC"), cat_id=cat.get("id"))
-                    except Exception:
-                        continue
-                if base_cat is None:
-                    continue
-                if not cat.get("id"):
-                    cat["id"] = base_cat["id"]  # стабильный ID и в станке
-                res = self.mb_base.add_fragment(base_cat["id"], frag_text,
-                                                source="markup")
-                if res:
+                res = self._save_fragment_to_base(frag_text, ci, ask=False,
+                                                  quiet=True)
+                if res.get("status") == "added":
                     added += 1
-                else:
+                elif res.get("status") in ("exists_same", "exists_other"):
                     skipped += 1
-        if added:
-            self._mb_mark_index_dirty()
+                if res.get("message"):
+                    messages.append(res["message"])
+        if not silent and messages:
             try:
-                self._mb_index_ensure_fresh()
-            except Exception:
-                pass
-            try:
-                self._mb_refresh_all()
+                messagebox.showinfo("Фрагменты в базу",
+                                    chr(10).join(messages),
+                                    parent=self.root)
             except Exception:
                 pass
         if not silent and (added or skipped):
@@ -2981,7 +3120,7 @@ class App:
                                    % (added, skipped))
             except Exception:
                 pass
-        return {"added": added, "skipped": skipped}
+        return {"added": added, "skipped": skipped, "messages": messages}
 
     def _mb_mirror_new_category(self, cat):
         """Создать категорию в активной базе маркеров с тем же ID."""
@@ -3135,6 +3274,7 @@ class App:
             self.words.append(m.group(0))
             self.spans.append((m.start(), m.end()))
         self.marks, self.pairs = {}, []
+        self.mark_meta, self.auto_exclusions = {}, []
         self.undo_stack = []
         self.pending_pair = None
         self.current_path = path
@@ -3146,6 +3286,9 @@ class App:
             m, p = load_marks(path.name)
             if m or p:
                 self.marks, self.pairs = m, p
+                extras = load_marks_extras(path.name)
+                self.mark_meta = extras.get("mark_meta") or {}
+                self.auto_exclusions = extras.get("auto_exclusions") or []
                 verdict = load_labels().get(path.name)
                 self.current_verdict = verdict
         self._render_marks()
@@ -3188,9 +3331,13 @@ class App:
 
     def _push_undo(self):
         # marks теперь {индекс: [категории]} — нужна ГЛУБОКАЯ копия списков,
-        # иначе откат затрёт изменения тех же слов.
+        # иначе откат затрёт изменения тех же слов. Вместе с метками в снимок
+        # идут источник меток (mark_meta) и ручные исключения авторазметки:
+        # автоанализ должен откатываться ОДНОЙ операцией Ctrl+Z.
         snap = {i: list(cs) for i, cs in norm_marks(self.marks).items()}
-        self.undo_stack.append((snap, list(self.pairs)))
+        self.undo_stack.append((snap, list(self.pairs),
+                                {k: dict(v) for k, v in self.mark_meta.items()},
+                                [dict(e) for e in self.auto_exclusions]))
         if len(self.undo_stack) > 200:
             self.undo_stack.pop(0)
 
@@ -3210,14 +3357,30 @@ class App:
         return "break"
 
     def _on_right_click(self, event):
-        w = self._word_at(event.x, event.y)
-        if w is None:
+        """ПКМ по тексту: контекстное меню (сохранение фрагмента в базу,
+        удаление метки из ТЕКУЩЕГО текста, поиск в базе и т.п.).
+
+        Связывание пары переехало на Ctrl+ПКМ и кнопку «⇄ Связать пару»."""
+        if getattr(event, "state", 0) & 0x0004:  # Control нажат
+            return self._on_ctrl_right_click(event)
+        menu = self._build_text_menu(event.x, event.y)
+        if menu is None:
             return
-        if w not in self.marks:
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        except Exception:
+            pass
+        return "break"
+
+    def _on_ctrl_right_click(self, event):
+        """Ctrl+ПКМ — прежнее поведение: связать два отмеченных слова в пару."""
+        w = self._word_at(event.x, event.y)
+        if w is None or w not in self.marks:
             return
         if self._pair_first is None:
             self._pair_first = w
-            self._flash_status("Выбрано 1-е слово пары: «%s» — правый клик по второму" % self.words[w])
+            self._flash_status("Выбрано 1-е слово пары: «%s» — Ctrl+ПКМ по второму"
+                               % self.words[w])
         else:
             self._push_undo()
             a, b = sorted((self._pair_first, w))
@@ -3233,15 +3396,21 @@ class App:
     def _toggle_mark(self, w):
         """Клик по слову: добавить активную категорию / снять ТОЛЬКО её.
         Остальные категории слова сохраняются (мультикатегорийность);
-        если категорий не осталось — ключ удаляется из разметки."""
+        если категорий не осталось — ключ удаляется из разметки.
+
+        Ручное снятие АВТОМАТИЧЕСКОЙ метки запоминается как исключение
+        этого текста: повторный автоанализ её не вернёт."""
         self._push_undo()
         cs = mark_cats(self.marks, w)
         if self.active_cat in cs:
+            self._record_auto_exclusion([w], self.active_cat)
             remove_mark(self.marks, w, self.active_cat)
+            self._drop_mark_meta(w, self.active_cat)
             if w not in self.marks:
                 self.pairs = [pr for pr in self.pairs if w not in pr]
         else:
             add_mark(self.marks, w, self.active_cat)
+            self._set_mark_meta(w, self.active_cat, SRC_MANUAL)
         self._render_marks()
         self._refresh_report()
 
@@ -3249,10 +3418,623 @@ class App:
         """Ctrl+клик: снять со слова ВСЕ категории."""
         if w in self.marks:
             self._push_undo()
+            for ci in mark_cats(self.marks, w):
+                self._record_auto_exclusion([w], ci)
             remove_mark(self.marks, w, None)
+            self._drop_mark_meta(w)
             self.pairs = [pr for pr in self.pairs if w not in pr]
             self._render_marks()
             self._refresh_report()
+
+    # --- источник метки и ручные исключения авторазметки -------------------
+
+    def _cat_key_at(self, ci):
+        """Ключ категории по её индексу в self.cats (id базы, иначе имя)."""
+        if 0 <= ci < len(self.cats):
+            return cat_key(self.cats[ci])
+        return ""
+
+    def _mark_source(self, w, ci):
+        """Источник метки слова w по категории ci: 'auto' | 'manual'."""
+        m = self.mark_meta.get((w, self._cat_key_at(ci)))
+        return (m or {}).get("source") or SRC_MANUAL
+
+    def _set_mark_meta(self, w, ci, source, fragment_id=None):
+        key = self._cat_key_at(ci)
+        if not key:
+            return
+        cat = self.cats[ci] if 0 <= ci < len(self.cats) else {}
+        self.mark_meta[(w, key)] = {"source": source,
+                                    "fragment_id": fragment_id,
+                                    "category_id": cat.get("id") or ""}
+
+    def _drop_mark_meta(self, w, ci=None):
+        if ci is None:
+            for k in [k for k in self.mark_meta if k[0] == w]:
+                self.mark_meta.pop(k, None)
+        else:
+            self.mark_meta.pop((w, self._cat_key_at(ci)), None)
+
+    def _record_auto_exclusion(self, word_indexes, ci):
+        """Ручное снятие АВТОМАТИЧЕСКОЙ метки -> локальное исключение этого
+        текста: обычный повторный автоанализ совпадение не вернёт. Глобальная
+        база маркеров при этом НЕ меняется (ТЗ раздел 7)."""
+        idxs = [i for i in (word_indexes or []) if 0 <= i < len(self.spans)]
+        if not idxs or not (0 <= ci < len(self.cats)):
+            return None
+        auto_words = [i for i in idxs if self._mark_source(i, ci) == SRC_AUTO]
+        if not auto_words:
+            return None
+        cat = self.cats[ci]
+        fid = None
+        for i in auto_words:
+            m = self.mark_meta.get((i, cat_key(cat))) or {}
+            if m.get("fragment_id"):
+                fid = m["fragment_id"]
+        s = self.spans[min(auto_words)][0]
+        e = self.spans[max(auto_words)][1]
+        text = self.text.get("1.0", "end-1c")
+        rec = {"text_id": (self.current_path.name if self.current_path else ""),
+               "start": s, "end": e, "text": text[s:e],
+               "fragment_id": fid,
+               "category_id": cat.get("id") or "",
+               "category_name": cat.get("name") or "",
+               "action": SRC_EXCLUDED,
+               "created_at": datetime.datetime.now().strftime(
+                   "%Y-%m-%d %H:%M:%S")}
+        for ex in self.auto_exclusions:
+            if (ex.get("start") == s and ex.get("end") == e
+                    and ex.get("category_id") == rec["category_id"]):
+                return ex
+        self.auto_exclusions.append(rec)
+        return rec
+
+    # --- автоанализ текста по активной базе маркеров -----------------------
+
+    def _auto_fragments(self):
+        """Активные фрагменты активных категорий активной базы — плоские
+        словари для поиска совпадений (id, text, normalized, category_id,
+        category_name). Архивные категории и неактивные фрагменты НЕ берутся."""
+        out = []
+        if self.mb_base is None:
+            return out
+        try:
+            active = self.mb_base.active_fragments()
+        except Exception:
+            return out
+        for cat, f in active:
+            out.append({
+                "id": f.get("id") or "",
+                "text": f.get("text") or "",
+                "normalized": f.get("normalized")
+                or mb.normalize_fragment(f.get("text", "")),
+                "category_id": cat.get("id") or f.get("category_id") or "",
+                "category_name": cat.get("name") or f.get("category_name") or "",
+            })
+        return out
+
+    def _cat_index_for_base_id(self, cat_id, name=""):
+        """Индекс категории станка для категории базы маркеров. Связь — по
+        стабильному category_id (не по отображаемому имени); если категории
+        в станке нет, она добавляется в список (файлы базы не меняются)."""
+        if cat_id:
+            for i, c in enumerate(self.cats):
+                if c.get("id") == cat_id:
+                    return i
+        if name:
+            for i, c in enumerate(self.cats):
+                if c.get("name") == name:
+                    return i
+        base_cat = None
+        if self.mb_base is not None and cat_id:
+            try:
+                base_cat = self.mb_base.get_category(cat_id)
+            except Exception:
+                base_cat = None
+        rec = {"name": (base_cat or {}).get("name") or name or "Без имени",
+               "color": (base_cat or {}).get("color")
+               or PALETTE[len(self.cats) % len(PALETTE)],
+               "id": cat_id or mb.new_id("cat")}
+        self.cats.append(rec)
+        try:
+            self._save_settings()
+        except Exception:
+            pass
+        return len(self.cats) - 1
+
+    def _auto_analysis(self, mode=None, force=False):
+        """Автоанализ текущего текста по активной базе маркеров.
+
+        mode: AUTO_MODE_NEW (по умолчанию — только новые совпадения),
+              AUTO_MODE_AUTO (пересчитать только автоматические метки),
+              AUTO_MODE_ALL (пересчитать всю разметку, с подтверждением).
+        force=True — не спрашивать подтверждение для режима ALL.
+
+        Весь проход — ОДНА операция undo. Ручные метки не снимаются.
+        Ручные исключения (снятые пользователем авто-метки) при обычном
+        повторном запуске не возвращаются. База маркеров не меняется.
+        Возвращает {"matches", "ranges", "added", "excluded", "mode"} или None,
+        если анализ не выполнялся."""
+        if getattr(self, "_auto_busy", False):
+            self._flash_status("Автоанализ уже выполняется.")
+            return None
+        text = self.text.get("1.0", "end-1c")
+        if not text.strip() or not self.words:
+            messagebox.showinfo("Автоанализ",
+                                "Сначала вставьте или откройте текст для анализа.",
+                                parent=self.root)
+            return None
+        if self.mb_base is None:
+            messagebox.showinfo("Автоанализ",
+                                "Активная база маркеров не подключена.\n"
+                                "Подключите базу во вкладке «БАЗА».",
+                                parent=self.root)
+            return None
+        frags = self._auto_fragments()
+        if not frags:
+            messagebox.showinfo("Автоанализ",
+                                "В активной базе нет фрагментов для анализа.",
+                                parent=self.root)
+            return None
+        mode = mode or self.var_auto_mode.get() or AUTO_MODE_NEW
+        if mode == AUTO_MODE_ALL and not force:
+            ok = messagebox.askyesno(
+                "Автоанализ заново",
+                "Ранее вручную удалённые автоматические совпадения могут быть "
+                "восстановлены.\nРучные метки будут сняты.\nПродолжить?",
+                parent=self.root)
+            if not ok:
+                return None
+        self._auto_busy = True
+        try:
+            self._flash_status("Автоанализ: найдено 0 фрагментов…")
+            exclusions = [] if mode == AUTO_MODE_ALL else list(self.auto_exclusions)
+            matches = mb.find_text_matches(text, frags, exclusions)
+            self._push_undo()  # весь автоанализ — одна операция Ctrl+Z
+            if mode == AUTO_MODE_AUTO:
+                for i in list(norm_marks(self.marks).keys()):
+                    for ci in list(mark_cats(self.marks, i)):
+                        if self._mark_source(i, ci) == SRC_AUTO:
+                            remove_mark(self.marks, i, ci)
+                            self._drop_mark_meta(i, ci)
+                    if i not in self.marks:
+                        self.pairs = [pr for pr in self.pairs if i not in pr]
+            elif mode == AUTO_MODE_ALL:
+                self.marks, self.pairs = {}, []
+                self.mark_meta, self.auto_exclusions = {}, []
+            added = 0
+            for m in matches:
+                ci = self._cat_index_for_base_id(m.get("category_id"),
+                                                 m.get("category_name"))
+                idxs = [i for i, (ws, we) in enumerate(self.spans)
+                        if ws >= m["start"] and we <= m["end"]]
+                for i in idxs:
+                    if ci in mark_cats(self.marks, i):
+                        continue  # уже отмечено — не дублируем и не трогаем
+                    add_mark(self.marks, i, ci)
+                    self._set_mark_meta(i, ci, SRC_AUTO, m.get("fragment_id"))
+                    added += 1
+            self._render_marks()
+            self._refresh_report()
+            try:
+                self._update_counters()
+            except Exception:
+                pass
+            n_matches = len(matches)
+            n_ranges = len({(m["start"], m["end"]) for m in matches})
+            if n_matches:
+                msg = ("Автоанализ завершён: найдено %d совпадений в %d диапазонах."
+                       % (n_matches, n_ranges))
+            else:
+                msg = "Автоанализ завершён: совпадений с базой не найдено."
+            if added:
+                msg += " Новых меток: %d." % added
+            self._flash_status(msg)
+            return {"matches": n_matches, "ranges": n_ranges, "added": added,
+                    "excluded": len(self.auto_exclusions), "mode": mode}
+        finally:
+            self._auto_busy = False
+
+    def _run_autoanalysis(self):
+        """Кнопка «Автоанализ»: запуск в выбранном режиме."""
+        return self._auto_analysis()
+
+    # --- сохранение фрагмента в базу (меню ПКМ и вкладка «БАЗА») -----------
+
+    def _base_cat_for_app_cat(self, ci):
+        """Категория базы маркеров для категории станка ci (по стабильному
+        category_id, иначе по имени; при отсутствии создаётся)."""
+        if self.mb_base is None or not (0 <= ci < len(self.cats)):
+            return None
+        cat = self.cats[ci]
+        base_cat = self.mb_base.get_category(cat.get("id")) if cat.get("id") else None
+        if base_cat is None:
+            base_cat = self.mb_base.find_category_by_name(cat.get("name", ""))
+        if base_cat is None:
+            try:
+                base_cat = self.mb_base.add_category(cat.get("name", "Без имени"),
+                                                     cat.get("color", "#CCCCCC"),
+                                                     cat_id=cat.get("id"))
+            except Exception:
+                return None
+        if base_cat is not None and not cat.get("id"):
+            cat["id"] = base_cat["id"]
+        return base_cat
+
+    def _mb_after_fragment_saved(self):
+        """После добавления фрагмента: обновить списки базы и пометить индекс
+        устаревшим. Тяжёлая переиндексация НЕ запускается — её делает кнопка
+        «Обновить индекс» во вкладке «БАЗА»."""
+        self._mb_mark_index_dirty()
+        self._mb_skip_index_refresh = True
+        try:
+            self._mb_fill_categories()
+        except Exception:
+            pass
+        try:
+            self._mb_fill_fragments()
+        except Exception:
+            pass
+        finally:
+            self._mb_skip_index_refresh = False
+
+    def _save_fragment_to_base(self, frag_text, ci=None, ask=True, quiet=False):
+        """Сохранить слово/фразу в активную базу маркеров.
+
+        Дедупликация: тот же фрагмент в той же категории не создаётся —
+        сообщение «Фрагмент «…» уже существует в категории «…». Дубликат не
+        создан.». Если фрагмент есть в ДРУГОЙ категории — предлагается
+        добавить связь с новой категорией (мультикатегорийность).
+
+        quiet=True — не показывать messagebox (пакетное сохранение из вкладки
+        «База» собирает сообщения само).
+        Возвращает {"status": added|exists_same|exists_other|error|empty|
+        cancelled, "fragment_id", "category", "other", "message"}."""
+        def say(msg):
+            if not quiet:
+                messagebox.showinfo("Фрагмент", msg, parent=self.root)
+
+        frag_text = str(frag_text or "").strip()
+        if not frag_text:
+            say("Нельзя сохранить пустой фрагмент.")
+            return {"status": "empty", "message": "Нельзя сохранить пустой фрагмент."}
+        if self.mb_base is None:
+            say("Активная база маркеров не подключена.\n"
+                "Подключите базу во вкладке «БАЗА».")
+            return {"status": "error",
+                    "message": "Активная база маркеров не подключена."}
+        if ci is None:
+            ci = self._choose_category_for_save()
+            if ci is None:
+                return {"status": "cancelled"}
+        if not (0 <= ci < len(self.cats)):
+            return {"status": "error"}
+        cat = self.cats[ci]
+        cat_name = cat.get("name", "?")
+        base_cat = self._base_cat_for_app_cat(ci)
+        if base_cat is None:
+            say("Не удалось сохранить фрагмент.\n"
+                "Проверьте доступ к базе маркеров.")
+            return {"status": "error",
+                    "message": "Не удалось сохранить фрагмент. "
+                               "Проверьте доступ к базе маркеров."}
+        try:
+            found = self.mb_base.find_fragment_anywhere(frag_text)
+        except Exception:
+            found = []
+        same = [f for c, f in found if c.get("id") == base_cat["id"]]
+        if same:
+            msg = ("Фрагмент «%s» уже существует в категории «%s».\n"
+                   "Дубликат не создан." % (frag_text, cat_name))
+            say(msg)
+            self._flash_status("Фрагмент «%s» уже есть в категории «%s»"
+                               % (frag_text, cat_name))
+            return {"status": "exists_same", "fragment_id": same[0].get("id"),
+                    "category": cat_name, "message": msg}
+        others = [(c, f) for c, f in found if c.get("id") != base_cat["id"]]
+        if others and ask and not quiet:
+            other_names = ", ".join("«%s»" % (c.get("name") or "?")
+                                    for c, _f in others)
+            ok = messagebox.askyesno(
+                "Фрагмент уже есть в другой категории",
+                "Фрагмент «%s» уже есть в категории %s.\n"
+                "Добавить его также в категорию «%s»?"
+                % (frag_text, other_names, cat_name),
+                parent=self.root)
+            if not ok:
+                return {"status": "exists_other", "category": cat_name,
+                        "other": other_names,
+                        "message": "Фрагмент «%s» уже есть в категории %s. "
+                                   "Связь не добавлена."
+                                   % (frag_text, other_names)}
+        try:
+            rec = self.mb_base.add_fragment(base_cat["id"], frag_text,
+                                            source="manual")
+        except Exception:
+            rec = None
+        if rec is None:
+            say("Не удалось сохранить фрагмент.\n"
+                "Проверьте доступ к базе маркеров.")
+            return {"status": "error",
+                    "message": "Не удалось сохранить фрагмент. "
+                               "Проверьте доступ к базе маркеров."}
+        self._mb_after_fragment_saved()
+        if others:
+            other_names = ", ".join("«%s»" % (c.get("name") or "?")
+                                    for c, _f in others)
+            msg = ("Фрагмент сохранён в категории «%s».\n"
+                   "Связь с категорией %s добавлена." % (cat_name, other_names))
+            say(msg)
+            self._flash_status("Фрагмент «%s» → «%s» (связь с %s)"
+                               % (frag_text, cat_name, other_names))
+        else:
+            msg = ("Фрагмент «%s» сохранён в категорию «%s»."
+                   % (frag_text, cat_name))
+            say(msg)
+            self._flash_status("Фрагмент «%s» сохранён в категорию «%s»"
+                               % (frag_text, cat_name))
+        self._flash_status("Индекс помечен устаревшим — обновите его во "
+                           "вкладке «База» (кнопка «Обновить индекс»).")
+        return {"status": "added", "fragment_id": rec.get("id"),
+                "category": cat_name, "message": msg,
+                "other": ", ".join(c.get("name") or "?"
+                                   for c, _f in others) or ""}
+
+    def _choose_category_for_save(self, default_ci=None):
+        """Компактное меню «Сохранить в:» — активные категории станка +
+        «Новая категория…» + «Отмена». Возвращает индекс категории или None.
+        Категория НЕ создаётся без подтверждения пользователя."""
+        win = tk.Toplevel(self.root)
+        win.title("Сохранить фрагмент в категорию")
+        result = {"ci": None}
+        # wait_window на Tk с withdrawn-мастером сам «нажимает» первую кнопку
+        # (диалог закрывается без пользователя). Поэтому ждём переменную,
+        # которую выставляют только обработчики кнопок.
+        done = tk.BooleanVar(master=win, value=False)
+        tk.Label(win, text="Сохранить в:").pack(anchor="w", padx=10, pady=(8, 2))
+        box = tk.Frame(win)
+        box.pack(fill="both", expand=True, padx=10)
+
+        def pick(ci=None):
+            result["ci"] = ci
+            try:
+                done.set(True)
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        for i, c in enumerate(self.cats):
+            label = c.get("name", "?")
+            if default_ci is not None and i == default_ci:
+                label = "> " + label
+            b = tk.Button(box, text=label, anchor="w",
+                          command=lambda k=i: pick(k))
+            b.pack(fill="x", pady=1)
+        tk.Button(box, text="Новая категория…", anchor="w",
+                  command=lambda: pick(self._new_category_for_save(win))
+                  ).pack(fill="x", pady=(6, 1))
+        tk.Button(box, text="Отмена", command=lambda: pick(None)).pack(
+            fill="x", pady=(6, 8))
+        try:
+            win.protocol("WM_DELETE_WINDOW", lambda: pick(None))
+        except Exception:
+            pass
+        # Модальный диалог: grab_set делает только activate_window(modal=True)
+        activate_window(win, self.root, modal=True)
+        try:
+            win.wait_variable(done)
+        except Exception:
+            pass
+        return result["ci"]
+
+    def _new_category_for_save(self, parent=None):
+        """Создать категорию по подтверждению пользователя. Возвращает её
+        индекс или None."""
+        name = simpledialog.askstring("Новая категория", "Название:",
+                                      parent=parent or self.root)
+        if not name or not name.strip():
+            return None
+        cat = {"name": name.strip(),
+               "color": PALETTE[len(self.cats) % len(PALETTE)],
+               "id": mb.new_id("cat")}
+        self.cats.append(cat)
+        self._mb_mirror_new_category(cat)
+        try:
+            self._save_settings()
+        except Exception:
+            pass
+        self._refresh_categories()
+        return len(self.cats) - 1
+
+    # --- контекстное меню по ПКМ в тексте ----------------------------------
+
+    def _marked_group_at(self, w):
+        """Логический размеченный фрагмент, внутри которого стоит слово w
+        (те же группы, что у подсветки и отчёта), или None."""
+        if w is None or not self.words:
+            return None
+        text = self.text.get("1.0", "end-1c")
+        for g in marked_groups(text, self.words, self.spans,
+                               self.marks, self.cats):
+            if w in g["word_indexes"]:
+                return g
+        return None
+
+    def _selected_span(self):
+        """Выделенный в редакторе диапазон {"start","end","text"} или None."""
+        try:
+            if not self.text.tag_ranges("sel"):
+                return None
+            s = self._char_index(self.text.index("sel.first"))
+            e = self._char_index(self.text.index("sel.last"))
+        except Exception:
+            return None
+        if e <= s:
+            return None
+        text = self.text.get("1.0", "end-1c")
+        return {"start": s, "end": e, "text": text[s:e]}
+
+    def _add_word_to_category(self, w, ci):
+        """Добавить категорию ci слову w как РУЧНУЮ метку."""
+        if w is None or not (0 <= ci < len(self.cats)):
+            return
+        self._push_undo()
+        add_mark(self.marks, w, ci)
+        self._set_mark_meta(w, ci, SRC_MANUAL)
+        self._render_marks()
+        self._refresh_report()
+
+    def _delete_mark_from_text(self, w, ci=None):
+        """Удалить метку ИЗ ТЕКУЩЕГО текста (база маркеров не меняется).
+        ci=None — снять все категории слова/фрагмента."""
+        if w is None:
+            return
+        idxs = [w]
+        g = self._marked_group_at(w) if ci is not None else None
+        if g is not None:
+            idxs = list(g["word_indexes"])
+        self._push_undo()
+        for i in idxs:
+            for c in list(mark_cats(self.marks, i)):
+                if ci is not None and c != ci:
+                    continue
+                self._record_auto_exclusion([i], c)
+                remove_mark(self.marks, i, c)
+                self._drop_mark_meta(i, c)
+            if i not in self.marks:
+                self.pairs = [pr for pr in self.pairs if i not in pr]
+        self._render_marks()
+        self._refresh_report()
+        self._flash_status("Метка снята с текущего текста. База маркеров "
+                           "не изменялась.")
+
+    def _build_text_menu(self, x=None, y=None, word=None):
+        """Контекстное меню ПКМ. Возвращает tk.Menu или None, если курсор
+        вне текста и выделения нет (меню тогда не показывается).
+
+        word — индекс слова под курсором (для тестов и прямых вызовов);
+        если не передан, слово определяется по координатам x, y."""
+        if word is not None:
+            w = word
+        elif x is None or y is None:
+            w = None
+        else:
+            w = self._word_at(x, y)
+        sel = self._selected_span()
+        if w is None and sel is None:
+            return None
+        menu = tk.Menu(self.root, tearoff=0)
+        group = self._marked_group_at(w)
+        if group is not None:
+            gtext = (group.get("text") or "").strip()
+            menu.add_command(
+                label="Сохранить фрагмент в базу",
+                command=lambda: self._save_fragment_to_base(gtext, group.get("cat")))
+            if w is not None and self.words and len(group.get("word_indexes") or []) > 1:
+                menu.add_command(
+                    label="Сохранить только слово под курсором",
+                    command=lambda: self._save_fragment_to_base(
+                        self.words[w], group.get("cat")))
+            else:
+                menu.add_command(
+                    label="Сохранить слово в базу",
+                    command=lambda: self._save_fragment_to_base(
+                        self.words[w] if w is not None else "", group.get("cat")))
+        elif w is not None:
+            menu.add_command(
+                label="Сохранить слово в базу",
+                command=lambda: self._save_fragment_to_base(self.words[w]))
+        if sel is not None:
+            menu.add_command(
+                label="Сохранить выделение в базу",
+                command=lambda: self._save_fragment_to_base(sel["text"],
+                                                            group.get("cat") if group else None))
+        if w is not None:
+            menu.add_separator()
+            sub = tk.Menu(menu, tearoff=0)
+            for i, c in enumerate(self.cats):
+                sub.add_command(label=c.get("name", "?"),
+                                command=lambda k=i: self._add_word_to_category(w, k))
+            sub.add_separator()
+            sub.add_command(label="Новая категория…",
+                            command=lambda: self._new_category_for_save())
+            menu.add_cascade(label="Добавить в категорию", menu=sub)
+        if group is not None and w is not None:
+            menu.add_command(
+                label="Удалить метку из текущего текста",
+                command=lambda: self._delete_mark_from_text(w))
+            cats_in_group = list(dict.fromkeys(
+                ci for i in group["word_indexes"]
+                for ci in mark_cats(self.marks, i)))
+            if len(cats_in_group) > 1:
+                subdel = tk.Menu(menu, tearoff=0)
+                for ci in cats_in_group:
+                    nm = self.cats[ci]["name"] if ci < len(self.cats) else "?"
+                    subdel.add_command(
+                        label=nm,
+                        command=lambda k=ci: self._delete_mark_from_text(w, k))
+                menu.add_cascade(label="Удалить категорию с фрагмента",
+                                 menu=subdel)
+        if group is not None:
+            gtext = (group.get("text") or "").strip()
+            menu.add_command(label="Найти фрагмент в базе",
+                             command=lambda: self._find_fragment_in_base(gtext))
+            menu.add_command(label="Показать использование",
+                             command=lambda: self._show_fragment_usage(gtext))
+        menu.add_separator()
+        menu.add_command(
+            label="Копировать текст",
+            command=lambda: self._copy_text_selection(sel["text"] if sel else
+                                                      (self.words[w] if w is not None else "")))
+        return menu
+
+    def _copy_text_selection(self, text):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text or "")
+            self._flash_status("Скопировано: %s" % (text or "")[:40])
+            return True
+        except Exception:
+            return False
+
+    def _find_fragment_in_base(self, frag_text):
+        """Открыть «Базу» и найти фрагмент в списке фрагментов."""
+        try:
+            self._open_base()
+            if getattr(self, "mb_frag_search_var", None) is not None:
+                self.mb_frag_search_var.set(frag_text)
+            self._mb_fill_fragments()
+            self._flash_status("Поиск в базе: «%s»" % frag_text)
+            return True
+        except Exception:
+            return False
+
+    def _show_fragment_usage(self, frag_text):
+        """Открыть окно статистики использования фрагмента (если он есть в
+        активной базе)."""
+        if self.mb_base is None:
+            messagebox.showinfo("Использование",
+                                "Активная база маркеров не подключена.",
+                                parent=self.root)
+            return None
+        try:
+            found = self.mb_base.find_fragment_anywhere(frag_text)
+        except Exception:
+            found = []
+        if not found:
+            messagebox.showinfo("Использование",
+                                "Фрагмент «%s» не найден в активной базе."
+                                % frag_text, parent=self.root)
+            return None
+        _cat, frag = found[0]
+        try:
+            self._mb_stats_window(frag)
+            return frag
+        except Exception:
+            return None
 
     def _link_pair_btn(self):
         marked = sorted(self.marks)
@@ -3335,7 +4117,11 @@ class App:
     def _undo(self):
         if not self.undo_stack:
             return
-        self.marks, self.pairs = self.undo_stack.pop()
+        entry = self.undo_stack.pop()
+        if len(entry) >= 4:
+            self.marks, self.pairs, self.mark_meta, self.auto_exclusions = entry[:4]
+        else:
+            self.marks, self.pairs = entry[:2]
         self._render_marks()
         self._refresh_report()
 
@@ -3400,10 +4186,16 @@ class App:
             cname = self.cats[ci]["name"] if ci < len(self.cats) else "?"
             # ключ записи: (первое слово, категория, все слова диапазона) —
             # удаление из отчёта снимает ЭТУ категорию со ВСЕГО фрагмента
+            # Индикатор источника: «· авто» — все слова диапазона пришли
+            # из автоанализа (ручная метка сильнее авто).
+            src_auto = bool(group["word_indexes"]) and all(
+                self._mark_source(i, ci) == SRC_AUTO
+                for i in group["word_indexes"])
             items.append((
                 "mark",
                 (group["i0"], ci, list(group["word_indexes"])),
-                "%s: %s" % (cname, group["text"]),
+                "%s: %s%s" % (cname, group["text"],
+                              " · авто" if src_auto else ""),
             ))
         for a, b in self.pairs:
             wa = self.words[a] if a < len(self.words) else "?"
@@ -3443,14 +4235,21 @@ class App:
         touched = []
         if isinstance(key, tuple) and len(key) == 3:
             i0, ci, widxs = key
+            # ручное снятие автоматической метки -> локальное исключение
+            # этого текста (база маркеров не меняется)
+            self._record_auto_exclusion(widxs, ci)
             for i in widxs:
                 if i in self.marks:
                     remove_mark(self.marks, i, ci)
+                    self._drop_mark_meta(i, ci)
                     touched.append(i)
         elif isinstance(key, int):
             # старый формат ключа (индекс слова) — совместимость
             if key in self.marks:
+                for ci in mark_cats(self.marks, key):
+                    self._record_auto_exclusion([key], ci)
                 remove_mark(self.marks, key, None)
+                self._drop_mark_meta(key)
                 touched.append(key)
         if touched:
             self.pairs = [pr for pr in self.pairs
@@ -3503,7 +4302,9 @@ class App:
             upsert_label(name, verdict)
             self._collect_phrases()
             self._mb_after_markup_saved()
-            save_marks(name, self.marks, self.pairs)
+            save_marks(name, self.marks, self.pairs,
+                       mark_meta=self.mark_meta,
+                       auto_exclusions=self.auto_exclusions)
             self._flash_status("Сохранено: %s → %s" % (name, verdict))
             self._update_counters()
             return
@@ -3520,7 +4321,9 @@ class App:
             upsert_label(name, verdict)
         self._collect_phrases()
         self._mb_after_markup_saved()
-        save_marks(name, self.marks, self.pairs)
+        save_marks(name, self.marks, self.pairs,
+                       mark_meta=self.mark_meta,
+                       auto_exclusions=self.auto_exclusions)
         self._flash_status("Разметка сохранена: %s" % name)
         self._update_queue_label()
 
@@ -4215,6 +5018,10 @@ class App:
 
     def _mb_index_ensure_fresh(self):
         if self.mb_dataset is None or self.mb_base is None:
+            return
+        if getattr(self, "_mb_skip_index_refresh", False):
+            # сохранение фрагмента помечает индекс устаревшим, но НЕ тянет
+            # тяжёлую переиндексацию — её запускает кнопка «Обновить индекс»
             return
         try:
             if getattr(self, "_mb_index_dirty", False) \

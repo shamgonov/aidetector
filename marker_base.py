@@ -692,6 +692,22 @@ class MarkerBase:
                 return f
         return None
 
+    def find_fragment_anywhere(self, text):
+        """Ищет фрагмент по нормализованному тексту (и алиасам) во ВСЕХ
+        категориях, включая архивные. Возвращает список пар (категория,
+        фрагмент) — по нему видно, в каких категориях фрагмент уже есть."""
+        norm = normalize_fragment(text)
+        out = []
+        if not norm:
+            return out
+        for cat in self.categories(include_archived=True):
+            for f in self.fragments(cat["id"]):
+                if f.get("normalized") == norm or any(
+                        normalize_fragment(a) == norm
+                        for a in (f.get("aliases") or [])):
+                    out.append((cat, f))
+        return out
+
     def active_fragments(self):
         """Все активные фрагменты всех активных категорий."""
         out = []
@@ -1743,6 +1759,99 @@ def export_training_csv(records, path):
                             ";".join(a.get("categories", [])),
                             ";".join(a.get("fragment_ids", []))])
     return sum(len(r.get("annotations", [])) for r in records)
+
+
+# ---------------------------------------------------------------- автоанализ
+
+def collect_matches(text, fragments):
+    """Все вхождения фрагментов базы в тексте.
+
+    fragments — список словарей (или пар (категория, фрагмент)) с полями
+    id/text/normalized/category_id/category_name. Возвращает список
+    совпадений {start, end, text, category_id, category_name, fragment_id,
+    source='auto'} в координатах ИСХОДНОГО текста (текст не меняется).
+    Один и тот же диапазон одной категории дважды не попадает в результат."""
+    text = text or ""
+    out = []
+    seen = set()
+    for item in (fragments or []):
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            cat, f = item
+            frag = dict(f or {})
+            frag.setdefault("category_id", (cat or {}).get("id", ""))
+            frag.setdefault("category_name", (cat or {}).get("name", ""))
+        else:
+            frag = dict(item or {})
+        needle = frag.get("normalized") or normalize_fragment(frag.get("text", ""))
+        if not needle:
+            continue
+        fid = frag.get("id") or frag.get("fragment_id") or ""
+        cid = frag.get("category_id") or ""
+        cname = frag.get("category_name") or ""
+        for (s, e) in find_matches(text, needle):
+            key = (s, e, cid, fid)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"start": s, "end": e, "text": text[s:e],
+                        "category_id": cid, "category_name": cname,
+                        "fragment_id": fid, "source": "auto"})
+    return out
+
+
+def resolve_matches(matches):
+    """Приоритет пересекающихся совпадений.
+
+    - Внутри ОДНОЙ категории длинная фраза побеждает короткую: «серые
+      бетонные стены» вытесняет «бетонные стены» и «бетон».
+    - Разные категории не теряют информацию: совпадения разных категорий
+      сохраняются оба (мультикатегорийность).
+    - Совпадение, уже накрытое более длинным совпадением той же категории,
+      отбрасывается."""
+    ordered = sorted(matches or [],
+                     key=lambda m: (-(m["end"] - m["start"]), m["start"]))
+    kept = []
+    for m in ordered:
+        dominated = False
+        for k in kept:
+            if k.get("category_id") != m.get("category_id"):
+                continue
+            if k["start"] <= m["start"] and m["end"] <= k["end"]:
+                dominated = True
+                break
+        if not dominated:
+            kept.append(m)
+    kept.sort(key=lambda m: (m["start"], m["end"]))
+    return kept
+
+
+def match_excluded(match, exclusions):
+    """Совпадение вручную исключено для ЭТОГО текста?
+
+    exclusions — список записей {start, end, category_id, fragment_id}.
+    Исключение действует на ту же категорию и на пересекающийся диапазон;
+    если в исключении указан fragment_id — только на этот фрагмент."""
+    for ex in (exclusions or []):
+        try:
+            if ex.get("category_id") and ex["category_id"] != match.get("category_id"):
+                continue
+            if (ex.get("fragment_id") and match.get("fragment_id")
+                    and ex["fragment_id"] != match["fragment_id"]):
+                continue
+            if ex["start"] < match["end"] and match["start"] < ex["end"]:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def find_text_matches(text, fragments, exclusions=None):
+    """Полный проход автоанализа: собрать совпадения, разрешить пересечения,
+    выкинуть вручную исключённые (exclusions). Возвращает список совпадений."""
+    matches = resolve_matches(collect_matches(text, fragments))
+    if exclusions:
+        matches = [m for m in matches if not match_excluded(m, exclusions)]
+    return matches
 
 
 def list_datasets(datasets_dir):

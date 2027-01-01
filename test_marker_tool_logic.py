@@ -3132,6 +3132,454 @@ def gui_tooltips_activation(tmp):
         pass
 
 
+class _AutoBox(FakeBox):
+    """messagebox с записью всех сообщений и подтверждений."""
+    asks = []
+    infos = []
+    answer = True
+
+    def showinfo(self, title, msg="", *a, **k):
+        _AutoBox.last = (title, msg)
+        _AutoBox.infos.append(str(msg))
+
+    def showerror(self, title, msg="", *a, **k):
+        _AutoBox.last = (title, msg)
+        _AutoBox.infos.append(str(msg))
+
+    def askyesno(self, title, msg="", *a, **k):
+        _AutoBox.asks.append((title, str(msg)))
+        return _AutoBox.answer
+
+
+def _menu_labels(menu):
+    """Подписи команд/подменю tk.Menu по порядку."""
+    out = []
+    try:
+        last = menu.index("end")
+    except Exception:
+        return out
+    for i in range(0, (last if last is not None else -1) + 1):
+        try:
+            t = menu.type(i)
+        except Exception:
+            continue
+        if t in ("command", "cascade", "checkbutton", "radiobutton"):
+            out.append(menu.entrycget(i, "label"))
+    return out
+
+
+def gui_autoanalysis(tmp):
+    """Тесты A–AF: автоанализ по активной базе, ручные исключения, откат,
+    сохранение фрагментов (вкладка «База» и ПКМ), дедупликация."""
+    print("\n[19] Автоанализ, ручные исключения и сохранение фрагментов (A–AF)")
+    import tkinter as tk
+
+    _AutoBox.asks = []
+    _AutoBox.infos = []
+    _AutoBox.answer = True
+    mt.messagebox = _AutoBox()
+    mt.simpledialog = FakeDialog()
+    mt._kb = None
+
+    root = tk.Tk()
+    root.withdraw()
+    app = mt.App(root)
+    root.update()
+
+    base = app.mb_base
+    check("A: активная база маркеров подключена", base is not None)
+    cat_k = base.add_category("АвтоКлише", "#FFBBBB")
+    cat_i = base.add_category("АвтоИИ", "#BBDDFF")
+    base.add_fragment(cat_k["id"], "бетон")
+    base.add_fragment(cat_k["id"], "серые здания")
+    base.add_fragment(cat_k["id"], "бетонные стены")
+    base.add_fragment(cat_k["id"], "серые бетонные стены")
+    base.add_fragment(cat_i["id"], "неон")
+    ci_k = app._cat_index_for_base_id(cat_k["id"], "АвтоКлише")
+    ci_i = app._cat_index_for_base_id(cat_i["id"], "АвтоИИ")
+    root.update()
+
+    def widx(word, nth=0):
+        hits = [i for i, w in enumerate(app.words)
+                if w.strip(".,!?:;").lower() == word.lower()]
+        return hits[nth] if len(hits) > nth else None
+
+    # --- A: кнопка «Автоанализ» на главном экране + подсказка
+    auto_btn = find_button(app.root, "Автоанализ")
+    check("A: кнопка «Автоанализ» есть на главном экране", auto_btn is not None)
+    tip = mt.get_tooltip_text(auto_btn) if auto_btn is not None else ""
+    check("A: у кнопки «Автоанализ» есть подсказка",
+          "активной базы" in tip and "подсветить" in tip, tip)
+    check("A: есть выбор режима повторного автоанализа",
+          getattr(app, "auto_mode_combo", None) is not None
+          and app.var_auto_mode.get() == mt.AUTO_MODE_NEW,
+          app.var_auto_mode.get())
+
+    # --- B: пустой текст не запускает анализ
+    app._load_text("", None)
+    root.update()
+    _AutoBox.infos = []
+    res_empty = app._auto_analysis(force=True)
+    check("B: пустой текст — анализ не запущен", res_empty is None)
+    check("B: показано понятное сообщение",
+          any("Сначала вставьте или откройте текст для анализа" in m
+              for m in _AutoBox.infos), str(_AutoBox.infos))
+
+    # --- C: автоанализ находит слово из базы
+    app._load_text("тут бетон лежит\n", None)
+    root.update()
+    src_text_before = app.text.get("1.0", "end-1c")
+    res = app._auto_analysis(force=True)
+    root.update()
+    wb = widx("бетон")
+    check("C: слово из базы найдено и отмечено",
+          res is not None and wb is not None
+          and ci_k in mt.mark_cats(app.marks, wb), str(res))
+    check("C: статус автоанализа — «Автоанализ завершён»",
+          "Автоанализ завершён" in str(app.hint_bar.cget("text")),
+          str(app.hint_bar.cget("text")))
+    check("H: автофрагмент получил source=auto",
+          app._mark_source(wb, ci_k) == mt.SRC_AUTO, app._mark_source(wb, ci_k))
+    check("AC: автоанализ не изменяет исходный текст",
+          app.text.get("1.0", "end-1c") == src_text_before)
+    check("G: найденный диапазон попал в отчёт",
+          any("АвтоКлише" in lab and "бетон" in lab
+              for lab in app.report_labels), str(app.report_labels))
+    check("G: в отчёте есть индикатор «авто»",
+          any("· авто" in lab for lab in app.report_labels),
+          str(app.report_labels))
+    check("G: «Текст с пометками» обновлён (панель заполнена)",
+          "бетон" in app.text_marks_view.get("1.0", "end-1c"))
+
+    # --- D: фраза из нескольких слов
+    app._load_text("Над нами серые здания стоят\n", None)
+    root.update()
+    app._auto_analysis(force=True)
+    w1, w2 = widx("серые"), widx("здания")
+    check("D: фраза из двух слов найдена целиком",
+          w1 is not None and w2 is not None
+          and ci_k in mt.mark_cats(app.marks, w1)
+          and ci_k in mt.mark_cats(app.marks, w2))
+
+    # --- E: все повторные вхождения подсвечиваются
+    app._load_text("бетон вокруг и снова бетон\n", None)
+    root.update()
+    app._auto_analysis(force=True)
+    hits = [i for i, w in enumerate(app.words)
+            if w.lower() == "бетон" and ci_k in mt.mark_cats(app.marks, i)]
+    check("E: подсвечены все повторные вхождения (2)", len(hits) == 2, str(hits))
+
+    # --- F: пробелы и пунктуация внутри фразы сохраняются
+    app._load_text("Тут Серые   здания и серые, здания\n", None)
+    root.update()
+    app._auto_analysis(force=True)
+    ranges = mt.marks_to_ranges(app.text.get("1.0", "end-1c"), app.words,
+                               app.spans, app.marks, app.cats, app.mark_meta)
+    texts = [r["text"] for r in ranges if r["category_name"] == "АвтоКлише"]
+    check("F: точный текст диапазона с пробелами сохранён",
+          any(t == "Серые   здания" for t in texts), str(texts))
+    check("F: вторая фраза с запятой тоже найдена",
+          any("серые, здания" == t for t in texts), str(texts))
+
+    # --- I: повторный автоанализ не создаёт дубликаты
+    marks_before = {i: list(cs) for i, cs in mt.norm_marks(app.marks).items()}
+    res2 = app._auto_analysis(mode=mt.AUTO_MODE_NEW, force=True)
+    check("I: повторный автоанализ не дублирует метки",
+          {i: list(cs) for i, cs in mt.norm_marks(app.marks).items()} == marks_before
+          and res2.get("added") == 0, str(res2))
+
+    # --- J: ручная метка не уничтожается автоанализом
+    app._load_text("бетон вокруг\n", None)
+    root.update()
+    app.active_cat = ci_i
+    app._toggle_mark(widx("бетон"))
+    check("J: ручная метка поставлена",
+          ci_i in mt.mark_cats(app.marks, widx("бетон")))
+    app._auto_analysis(mode=mt.AUTO_MODE_AUTO, force=True)
+    root.update()
+    check("J: ручная метка сохранилась после автоанализа",
+          ci_i in mt.mark_cats(app.marks, widx("бетон"))
+          and app._mark_source(widx("бетон"), ci_i) == mt.SRC_MANUAL)
+    check("J: авто-метка добавлена рядом (мультикатегорийность)",
+          ci_k in mt.mark_cats(app.marks, widx("бетон")))
+
+    # --- K/L/M: ручное удаление авто-метки
+    app._load_text("бетон вокруг\n", None)
+    root.update()
+    app._auto_analysis(force=True)
+    wb = widx("бетон")
+    frags_before = len(base.fragments(cat_k["id"]))
+    app.active_cat = ci_k
+    app._toggle_mark(wb)  # ручное снятие авто-метки
+    root.update()
+    check("K: метка снята с текущего текста",
+          ci_k not in mt.mark_cats(app.marks, wb))
+    check("K: фрагмент исчез из отчёта",
+          not any("АвтоКлише" in lab and "бетон" in lab
+                  for lab in app.report_labels), str(app.report_labels))
+    check("K: фрагмент исчез из «Текста с пометками»",
+          ">>бетон<< (АвтоКлише)" not in app.text_marks_view.get("1.0", "end-1c"))
+    check("L: фрагмент НЕ удалён из глобальной базы",
+          len(base.fragments(cat_k["id"])) == frags_before
+          and "бетон" in [f["text"] for f in base.fragments(cat_k["id"])])
+    check("M: ручное исключение записано",
+          len(app.auto_exclusions) >= 1
+          and app.auto_exclusions[-1]["action"] == mt.SRC_EXCLUDED,
+          str(app.auto_exclusions[-1:]))
+    app._auto_analysis(mode=mt.AUTO_MODE_NEW, force=True)
+    root.update()
+    check("M: обычный повторный автоанализ исключение не вернул",
+          ci_k not in mt.mark_cats(app.marks, wb))
+    app._auto_analysis(mode=mt.AUTO_MODE_AUTO, force=True)
+    root.update()
+    check("M: режим «пересчитать авто-метки» тоже уважает исключение",
+          ci_k not in mt.mark_cats(app.marks, wb))
+
+    # --- N: принудительный пересчёт — с предупреждением
+    _AutoBox.asks = []
+    _AutoBox.answer = False
+    res_no = app._auto_analysis(mode=mt.AUTO_MODE_ALL)
+    check("N: принудительный пересчёт спрашивает подтверждение",
+          len(_AutoBox.asks) == 1
+          and "вручную удалённые автоматические совпадения" in _AutoBox.asks[0][1],
+          str(_AutoBox.asks))
+    check("N: при отказе разметка не меняется",
+          res_no is None and ci_k not in mt.mark_cats(app.marks, wb))
+    _AutoBox.answer = True
+    res_all = app._auto_analysis(mode=mt.AUTO_MODE_ALL)
+    root.update()
+    check("N: после подтверждения пересчёт выполнен",
+          res_all is not None and ci_k in mt.mark_cats(app.marks, wb), str(res_all))
+
+    # --- AA: undo откатывает весь автоанализ одной операцией
+    app._load_text("бетон и неон рядом\n", None)
+    root.update()
+    before_marks = {i: list(cs) for i, cs in mt.norm_marks(app.marks).items()}
+    app._auto_analysis(force=True)
+    after_marks = {i: list(cs) for i, cs in mt.norm_marks(app.marks).items()}
+    check("AA: автоанализ добавил несколько меток",
+          len(after_marks) > len(before_marks))
+    app._undo()
+    check("AA: один Ctrl+Z убирает ВСЕ метки автоанализа",
+          {i: list(cs) for i, cs in mt.norm_marks(app.marks).items()}
+          == before_marks)
+
+    # --- AB: старые marks и отчёты продолжают открываться
+    mt.save_marks("старый_авто.txt", {0: 1, 3: 2}, [(0, 3)])
+    m_old, p_old = mt.load_marks("старый_авто.txt")
+    ex_old = mt.load_marks_extras("старый_авто.txt")
+    check("AB: старый формат marks читается", m_old == {0: [1], 3: [2]}
+          and p_old == [(0, 3)])
+    check("AB: у старого файла нет mark_meta/исключений",
+          ex_old.get("mark_meta") == {} and ex_old.get("auto_exclusions") == [])
+    mt.save_marks("новый_авто.txt", {0: [0]}, [],
+                  mark_meta={(0, cat_k["id"]): {"source": "auto",
+                                                "fragment_id": "frag-1"}},
+                  auto_exclusions=[{"start": 0, "end": 5,
+                                    "category_id": cat_k["id"]}])
+    ex_new = mt.load_marks_extras("новый_авто.txt")
+    m_new, _p = mt.load_marks("новый_авто.txt")
+    check("AB: новые ключи файла читаются",
+          m_new == {0: [0]}
+          and ex_new["mark_meta"].get((0, cat_k["id"]), {}).get("source") == "auto"
+          and len(ex_new["auto_exclusions"]) == 1, str(ex_new))
+
+    # --- O/P/Q/R: сохранение нового фрагмента через вкладку «База»
+    app._open_base()
+    root.update()
+    app._load_text("гранит вокруг\n", None)
+    root.update()
+    app.active_cat = ci_k
+    app._toggle_mark(widx("гранит"))
+    app.mb_cat_sel = cat_k["id"]
+    app._mb_fill_categories()
+    n_before = len(base.fragments(cat_k["id"]))
+    _AutoBox.infos = []
+    res_save = app._mb_save_marked_fragments()
+    root.update()
+    check("O: новый фрагмент сохранён через вкладку «База»",
+          res_save.get("added") == 1
+          and "гранит" in [f["text"] for f in base.fragments(cat_k["id"])],
+          str(res_save))
+    check("O: сообщение об успешном сохранении",
+          any("сохранён в категорию" in m and "гранит" in m
+              for m in res_save.get("messages", [])),
+          str(res_save.get("messages")))
+    res_save2 = app._mb_save_marked_fragments()
+    check("P: повторное сохранение не создаёт дубликат",
+          res_save2.get("added") == 0 and res_save2.get("skipped") == 1,
+          str(res_save2))
+    check("Q: показано сообщение о дубликате",
+          any("уже существует" in m and "Дубликат не создан" in m
+              for m in res_save2.get("messages", [])),
+          str(res_save2.get("messages")))
+    check("R: фрагмент лежит именно в нужной категории",
+          "гранит" in [f["text"] for f in base.fragments(cat_k["id"])]
+          and len(base.fragments(cat_k["id"])) == n_before + 1)
+    check("Y: счётчик категории в дереве обновился",
+          ("%d фрагм." % len(base.fragments(cat_k["id"])))
+          in app.mb_cat_list.item("cat:" + cat_k["id"], "text"),
+          app.mb_cat_list.item("cat:" + cat_k["id"], "text"))
+    check("Z: индекс помечен устаревшим", bool(getattr(app, "_mb_index_dirty", False)))
+
+    # --- AE: понятные сообщения об ошибках и пустом значении
+    _AutoBox.infos = []
+    r_empty = app._save_fragment_to_base("   ", ci_k)
+    check("AE: пустой фрагмент не сохраняется",
+          r_empty.get("status") == "empty"
+          and any("Нельзя сохранить пустой фрагмент" in m
+                  for m in _AutoBox.infos), str(_AutoBox.infos))
+    saved_base, app.mb_base = app.mb_base, None
+    _AutoBox.infos = []
+    r_err = app._save_fragment_to_base("слово", ci_k)
+    app.mb_base = saved_base
+    check("AE: без базы — понятное сообщение об ошибке",
+          r_err.get("status") == "error"
+          and any("Проверьте доступ к базе маркеров" in m
+                  or "не подключена" in m for m in _AutoBox.infos),
+          str(_AutoBox.infos))
+
+    # --- S/T/U/V: контекстное меню ПКМ
+    app._load_text("Тут серые здания стоят, и неон тоже\n", None)
+    root.update()
+    app._auto_analysis(force=True)
+    root.update()
+    w_phrase = widx("серые")
+    menu = app._build_text_menu(word=w_phrase)
+    labels = _menu_labels(menu)
+    check("S: в меню ПКМ есть «Сохранить фрагмент в базу»",
+          "Сохранить фрагмент в базу" in labels, str(labels))
+    check("V: внутри закрашенной фразы предлагается и слово под курсором",
+          "Сохранить только слово под курсором" in labels, str(labels))
+    check("S: в меню есть «Удалить метку из текущего текста»",
+          "Удалить метку из текущего текста" in labels, str(labels))
+    check("S: в меню есть «Найти фрагмент в базе» и «Показать использование»",
+          "Найти фрагмент в базе" in labels and "Показать использование" in labels,
+          str(labels))
+    check("S: в меню есть «Добавить в категорию»",
+          "Добавить в категорию" in labels, str(labels))
+    check("S: в меню есть «Копировать текст»",
+          "Копировать текст" in labels, str(labels))
+    # сохранение фрагмента через ПКМ
+    _AutoBox.infos = []
+    idx_save = labels.index("Сохранить фрагмент в базу")
+    menu.invoke(idx_save)
+    root.update()
+    check("S: фрагмент сохранён через ПКМ (сообщение получено)",
+          any("серые здания" in m for m in _AutoBox.infos), str(_AutoBox.infos))
+    # слово под курсором — отдельной командой (слово НЕ размечено и его нет в базе)
+    app._load_text("Тут серые здания стоят, и тишина тоже\n", None)
+    root.update()
+    app._auto_analysis(force=True)
+    root.update()
+    _AutoBox.infos = []
+    w_plain = widx("тишина")
+    check("T: «тишина» не размечена автоанализом",
+          w_plain is not None and w_plain not in app.marks, str(app.marks))
+    menu2 = app._build_text_menu(word=w_plain)
+    labels2 = _menu_labels(menu2)
+    check("T: для обычного слова — «Сохранить слово в базу»",
+          "Сохранить слово в базу" in labels2
+          and "Сохранить фрагмент в базу" not in labels2, str(labels2))
+    check("T: у обычного слова нет пункта удаления метки",
+          "Удалить метку из текущего текста" not in labels2, str(labels2))
+    r_word = app._save_fragment_to_base(app.words[w_plain], ci_k)
+    check("T: слово под курсором определяется корректно («тишина»)",
+          r_word.get("status") == "added"
+          and "тишина" in [f["text"] for f in base.fragments(cat_k["id"])],
+          str(r_word))
+    # выделение сохраняется целиком
+    app._load_text("Тут серые здания стоят\n", None)
+    root.update()
+    app.text.tag_add("sel", "1.4", "1.17")
+    root.update()
+    sel = app._selected_span()
+    check("U: выделение определено целиком",
+          sel is not None and sel["text"].strip() == "серые здания",
+          str(sel))
+    menu3 = app._build_text_menu(word=widx("серые"))
+    labels3 = _menu_labels(menu3)
+    check("U: в меню есть «Сохранить выделение в базу»",
+          "Сохранить выделение в базу" in labels3, str(labels3))
+    r_sel = app._save_fragment_to_base(sel["text"], ci_k)
+    check("U: выделенная фраза сохраняется целиком (не одно слово)",
+          r_sel.get("status") == "exists_same"
+          and "серые здания" in r_sel.get("message", ""), str(r_sel))
+    # диалог выбора категории: сам не «нажимает» первую кнопку
+    picked = {}
+    def _click_first_category():
+        try:
+            tops = [w for w in root.winfo_children()
+                    if isinstance(w, tk.Toplevel)
+                    and str(w.title()) == "Сохранить фрагмент в категорию"]
+            if tops:
+                btns = [b for b in _all_widgets(tops[0])
+                        if b.winfo_class() == "Button"]
+                target = next((b for b in btns
+                               if b.cget("text") == app.cats[ci_k]["name"]), None)
+                picked["text"] = target.cget("text") if target else None
+                if target is not None:
+                    target.invoke()
+        except Exception as exc:
+            picked["err"] = str(exc)
+    root.after(60, _click_first_category)
+    ci_chosen = app._choose_category_for_save()
+    check("U: диалог «Сохранить в:» возвращает выбранную категорию",
+          ci_chosen == ci_k, "%s / %s" % (ci_chosen, picked))
+    check("U: диалог не закрылся сам по себе",
+          picked.get("text") == app.cats[ci_k]["name"], str(picked))
+
+    # --- AD: меню не появляется вне текста
+    app.text.tag_remove("sel", "1.0", "end")
+    orig_word_at = app._word_at
+    app._word_at = lambda x, y: None
+    try:
+        check("AD: клик вне текста — меню не создаётся",
+              app._build_text_menu(x=5, y=5) is None)
+    finally:
+        app._word_at = orig_word_at
+
+    # --- W/X: фрагмент уже есть в другой категории
+    base.add_fragment(cat_i["id"], "кварц")
+    _AutoBox.asks = []
+    _AutoBox.answer = True
+    _AutoBox.infos = []
+    r_other = app._save_fragment_to_base("кварц", ci_k, ask=True)
+    check("W: вопрос о добавлении в другую категорию задан",
+          len(_AutoBox.asks) == 1
+          and "уже есть в категории" in _AutoBox.asks[0][1],
+          str(_AutoBox.asks))
+    check("W: связь с новой категорией добавлена",
+          r_other.get("status") == "added"
+          and any("Связь с категорией" in m for m in _AutoBox.infos),
+          str(_AutoBox.infos))
+    both = [c["name"] for c, _f in base.find_fragment_anywhere("кварц")]
+    check("X: один фрагмент сохранён в двух категориях",
+          sorted(both) == sorted(["АвтоИИ", "АвтоКлише"]), str(both))
+    _AutoBox.answer = False
+    r_other_no = app._save_fragment_to_base("кварц", ci_i, ask=True)
+    check("W: при отказе связь не добавляется",
+          r_other_no.get("status") == "exists_same", str(r_other_no))
+    _AutoBox.answer = True
+
+    # --- AF: тесты работают во временной папке, не в реальной data/
+    check("AF: база маркеров — во временной папке (не реальная data/)",
+          "mt_test_" in str(mt.MARKER_BASES_DIR)
+          and mt.MARKER_BASES_DIR != _REAL_MARKER_BASES_DIR,
+          str(mt.MARKER_BASES_DIR))
+
+    for w in list(root.winfo_children()):
+        try:
+            if isinstance(w, tk.Toplevel):
+                w.destroy()
+        except Exception:
+            pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
 def main():
     test_clip_filter()
     test_normalize_categories()
@@ -3161,6 +3609,7 @@ def main():
         gui_counts_sources(tmp)
         gui_layout_theme_tray(tmp)
         gui_tooltips_activation(tmp)
+        gui_autoanalysis(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
